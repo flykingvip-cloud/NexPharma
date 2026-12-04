@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Database,
   Download,
   History,
@@ -16,6 +17,7 @@ import type { MoleculeCandidate, ReviewAnnotation } from '../types/discovery';
 import type {
   GatewayMode,
   HashChainedAuditEvent,
+  IntegrationProbeResult,
   KnowledgeAssetHit,
   OpenBotIdentity,
   PipelineSpaceState,
@@ -42,6 +44,7 @@ interface AuditDrawerProps {
   onUnfreezeSpace: (reason: string) => Promise<void>;
   onExportComplianceBundle: () => Promise<void>;
   onResetBaseline: () => Promise<void>;
+  onProbeIntegration?: () => Promise<IntegrationProbeResult>;
 }
 
 export const AuditDrawer: React.FC<AuditDrawerProps> = ({
@@ -65,6 +68,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   onUnfreezeSpace,
   onExportComplianceBundle,
   onResetBaseline,
+  onProbeIntegration,
 }) => {
   const [tab, setTab] = useState<'annotations' | 'audit' | 'governance'>('audit');
   const [auditFilter, setAuditFilter] = useState<
@@ -85,6 +89,8 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const [freezeErr, setFreezeErr] = useState<string>('');
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
   const [exporting, setExporting] = useState<boolean>(false);
+  const [probing, setProbing] = useState<boolean>(false);
+  const [probeResult, setProbeResult] = useState<IntegrationProbeResult | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -440,6 +446,53 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                     <div className="text-[10px] opacity-80 mt-0.5">直连 KNOWLEDGE_SDK_BASE_URL</div>
                   </button>
                 </div>
+
+                {onProbeIntegration && (
+                  <div className="pt-2 border-t border-slate-200 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-600">
+                        三端联调连通性与 HMAC / MCP 鉴权自检
+                      </span>
+                      <button
+                        type="button"
+                        disabled={probing}
+                        onClick={async () => {
+                          setProbing(true);
+                          try {
+                            const res = await onProbeIntegration();
+                            setProbeResult(res);
+                          } finally {
+                            setProbing(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-medium whitespace-nowrap"
+                      >
+                        <Activity className="w-3 h-3 text-sky-700" />
+                        {probing ? '探测中...' : '执行联调探针'}
+                      </button>
+                    </div>
+                    {probeResult && (
+                      <div
+                        className={`p-2.5 rounded border text-[11px] space-y-1 ${
+                          probeResult.ok
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                            : 'bg-white border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="font-medium">{probeResult.message}</div>
+                        <div className="font-mono text-[10px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                          <span>HMAC: {probeResult.hmacConfigured ? '已启用' : '未配置'}</span>
+                          <span>MCP Auth: {probeResult.mcpAuthConfigured ? '已启用' : '开放测试'}</span>
+                          <span>CORS 白名单: {probeResult.corsAllowedOriginsCount} 项</span>
+                          {probeResult.httpStatus !== null && (
+                            <span>HTTP {probeResult.httpStatus} · {probeResult.latencyMs}ms</span>
+                          )}
+                          <span>检测于 {probeResult.checkedAt}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Compliance Freeze Control (:freeze) */}

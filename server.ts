@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,12 +9,85 @@ import {
   type GatewayMode,
   type KnowledgeAssetRecord,
 } from './src/server/knowledgeGateway.ts';
+import {
+  normalizeAssetIngestPayload,
+  normalizeAssetsPayload,
+  normalizeAuditEventsPayload,
+  normalizeCitationVerifyPayload,
+  normalizeSearchPayload,
+  normalizeSpaceMutationPayload,
+  normalizeSpacesPayload,
+} from './src/server/liveAdapters.ts';
 import { workbenchStore } from './src/server/workbenchStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+function parseAllowedOrigins(raw: string | undefined): Set<string> {
+  const set = new Set<string>();
+  if (!raw) return set;
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        set.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origins
+    }
+  }
+  return set;
+}
+
+const ALLOWED_ORIGINS = parseAllowedOrigins(process.env.OPENBOT_ALLOWED_ORIGINS);
+const OPENBOT_MCP_TOKEN = (process.env.OPENBOT_MCP_TOKEN || '').trim();
+
+function constantTimeTokenMatch(provided: string, expected: string): boolean {
+  const digestA = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function isSameOriginBrowserRequest(req: express.Request): boolean {
+  const secFetchSite = (req.header('Sec-Fetch-Site') || '').toLowerCase();
+  if (secFetchSite === 'same-origin') return true;
+  const origin = req.header('Origin');
+  const host = (req.header('X-Forwarded-Host') || req.header('Host') || '').split(',')[0]?.trim();
+  if (origin && host && req.header('X-Requested-With') === 'NexPharma-UI') {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function verifyMcpCallerAuth(
+  req: express.Request,
+  options: { allowSameOriginUi: boolean },
+): { ok: boolean; error?: string; message?: string } {
+  if (!OPENBOT_MCP_TOKEN) return { ok: true };
+  if (options.allowSameOriginUi && isSameOriginBrowserRequest(req)) {
+    return { ok: true };
+  }
+  const authHeader = req.header('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const tokenHeader = (req.header('X-OpenBot-Token') || '').trim();
+  const provided = bearer || tokenHeader;
+  if (!provided || !constantTimeTokenMatch(provided, OPENBOT_MCP_TOKEN)) {
+    return {
+      ok: false,
+      error: 'MCP_UNAUTHORIZED',
+      message: '缺少或无效的 OpenBot MCP 访问令牌（请提供 Authorization: Bearer 或 X-OpenBot-Token）。',
+    };
+  }
+  return { ok: true };
+}
 
 function safeDecodeHeader(raw: string | undefined): string {
   if (!raw) return '';
@@ -40,12 +114,75 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
-  // BioNexus Persistent Workbench State
-  app.get('/api/bionexus/state', (_req, res) => {
-    res.json(workbenchStore.getState());
+  // Explicit allowlist CORS middleware for OpenBot cross-origin integration (never wildcard *)
+  app.use('/api', (req, res, next) => {
+    const origin = req.header('Origin');
+    if (origin && ALLOWED_ORIGINS.has(origin.replace(/\/+$/, ''))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-KB-Actor, X-OpenBot-Role, X-OpenBot-Token, X-Requested-With',
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    } else if (req.method === 'OPTIONS') {
+      res.status(403).json({ error: 'CORS_ORIGIN_FORBIDDEN', message: '来源域名未列入 OPENBOT_ALLOWED_ORIGINS 白名单' });
+      return;
+    }
+    next();
   });
 
-  app.put('/api/bionexus/state', (req, res) => {
+  // Service Health & Integration Readiness
+  app.get('/api/health', (_req, res) => {
+    const status = knowledgeGateway.getStatus();
+    res.json({
+      ok: true,
+      service: '灵犀药枢-NexPharma',
+      package: 'nexpharma-discovery-platform',
+      version: '0.2.0',
+      uptimeSec: Math.round(process.uptime()),
+      gateway: {
+        mode: status.mode,
+        liveConfigured: status.liveConfigured,
+        hmacConfigured: status.hmacConfigured,
+        tenantId: status.tenantId,
+        chainValid: status.chainValid,
+        auditCount: status.auditCount,
+      },
+      openBot: {
+        industryModule: 'pharma_rd',
+        mcpRestEndpoints: ['/api/mcp/tools', '/api/mcp/invoke'],
+        mcpJsonRpcEndpoint: '/api/mcp/rpc',
+        mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
+        corsAllowedOriginsCount: ALLOWED_ORIGINS.size,
+      },
+      workbenchEndpoints: {
+        primary: '/api/nexpharma/state',
+        legacyAlias: '/api/bionexus/state',
+      },
+    });
+  });
+
+  // Live KnowledgeOS Connectivity & HMAC Handshake Probe (server-configured URL only)
+  app.post('/api/integration/probe', async (req, res) => {
+    const probe = await knowledgeGateway.probeLiveUpstream(getActor(req));
+    res.json({
+      ...probe,
+      mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
+      corsAllowedOriginsCount: ALLOWED_ORIGINS.size,
+    });
+  });
+
+  // Persistent Workbench State (mounted on both /api/nexpharma/* and legacy /api/bionexus/*)
+  const handleGetWorkbenchState: express.RequestHandler = (_req, res) => {
+    res.json(workbenchStore.getState());
+  };
+
+  const handlePutWorkbenchState: express.RequestHandler = (req, res) => {
     if (getRole(req) === 'QA 合规官') {
       res.status(403).json({
         error: 'SOD_READ_ONLY_QA',
@@ -92,10 +229,10 @@ async function startServer() {
       dmtaRounds,
     });
     res.json(saved);
-  });
+  };
 
-  // 21 CFR Part 11 Dual-Approval Co-Sign (allows QA & independent reviewers; enforces Four-Eyes 403 & Frozen 409)
-  app.post('/api/bionexus/signatures/:sigId/cosign', (req, res) => {
+  // 21 CFR Part 11 Dual-Approval Co-Sign (enforces Four-Eyes 403 & Frozen 409)
+  const handleCoSignSignature: express.RequestHandler = (req, res) => {
     const sigId = String(req.params.sigId || '').trim();
     const coSignNote = typeof req.body?.coSignNote === 'string' ? req.body.coSignNote.trim() : '';
     const coSignerActor = getActor(req);
@@ -149,20 +286,31 @@ async function startServer() {
     const nextSigs = currentSigs.map((s) => (s.id === sigId ? updatedSig : s));
     workbenchStore.saveState({ electronicSignatures: nextSigs });
     res.json({ signature: updatedSig, audit });
-  });
+  };
 
-  app.post('/api/bionexus/state/reset', (_req, res) => {
+  const handleResetWorkbenchState: express.RequestHandler = (_req, res) => {
     const state = workbenchStore.reset();
     knowledgeGateway.resetToSeed();
     res.json({
       state,
       gateway: knowledgeGateway.getStatus(),
     });
-  });
+  };
+
+  for (const prefix of ['/api/nexpharma', '/api/bionexus']) {
+    app.get(`${prefix}/state`, handleGetWorkbenchState);
+    app.put(`${prefix}/state`, handlePutWorkbenchState);
+    app.post(`${prefix}/signatures/:sigId/cosign`, handleCoSignSignature);
+    app.post(`${prefix}/state/reset`, handleResetWorkbenchState);
+  }
 
   // Health & Gateway status
   app.get('/api/knowledge/status', (_req, res) => {
-    res.json(knowledgeGateway.getStatus());
+    res.json({
+      ...knowledgeGateway.getStatus(),
+      mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
+      corsAllowedOriginsCount: ALLOWED_ORIGINS.size,
+    });
   });
 
   // Toggle simulation vs live HTTP proxy mode
@@ -181,7 +329,8 @@ async function startServer() {
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled('GET', '/v2/spaces', getActor(req));
       if (proxied.proxied) {
-        res.status(proxied.status || 200).json(proxied.data);
+        const status = proxied.status || 200;
+        res.status(status).json(status >= 200 && status < 300 ? normalizeSpacesPayload(proxied.data) : proxied.data);
         return;
       }
       res.json({ spaces: knowledgeGateway.listSpaces() });
@@ -205,11 +354,11 @@ async function startServer() {
         { reason },
       );
       if (proxied.proxied) {
-        res.status(proxied.status || 200).json(proxied.data);
+        const status = proxied.status || 200;
+        res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
         return;
       }
     } catch {
-      // fall through to local error if live mode fails
       res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游 knowledge-sdk 冻结请求失败' });
       return;
     }
@@ -219,10 +368,30 @@ async function startServer() {
   });
 
   // POST /api/knowledge/v2/spaces/:spaceId/unfreeze
-  app.post('/api/knowledge/v2/spaces/:spaceId/unfreeze', (req, res) => {
+  app.post('/api/knowledge/v2/spaces/:spaceId/unfreeze', async (req, res) => {
     const spaceId = String(req.params.spaceId || '');
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
-    const result = knowledgeGateway.unfreezeSpace(spaceId, reason, getActor(req), getRole(req));
+    const actor = getActor(req);
+    const role = getRole(req);
+
+    try {
+      const proxied = await knowledgeGateway.proxyLiveIfEnabled(
+        'POST',
+        `/v2/spaces/${encodeURIComponent(spaceId)}:unfreeze`,
+        actor,
+        { reason, role },
+      );
+      if (proxied.proxied) {
+        const status = proxied.status || 200;
+        res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
+        return;
+      }
+    } catch {
+      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游 knowledge-sdk 解冻请求失败' });
+      return;
+    }
+
+    const result = knowledgeGateway.unfreezeSpace(spaceId, reason, actor, role);
     res.status(result.status).json(result.body);
   });
 
@@ -238,10 +407,13 @@ async function startServer() {
         'POST',
         '/v2/retrieval:search',
         actor,
-        { space_id: spaceId, query },
+        { space_id: spaceId, query, ...(moleculeId ? { molecule_id: moleculeId } : {}) },
       );
       if (proxied.proxied) {
-        res.status(proxied.status || 200).json(proxied.data);
+        const status = proxied.status || 200;
+        res.status(status).json(
+          status >= 200 && status < 300 ? normalizeSearchPayload(proxied.data, spaceId) : proxied.data,
+        );
         return;
       }
     } catch {
@@ -274,7 +446,10 @@ async function startServer() {
         { doc_id: docId, version, chunk_id: chunkId, sha256 },
       );
       if (proxied.proxied) {
-        res.status(proxied.status || 200).json(proxied.data);
+        const status = proxied.status || 200;
+        res.status(status).json(
+          status >= 200 && status < 300 ? normalizeCitationVerifyPayload(proxied.data) : proxied.data,
+        );
         return;
       }
     } catch {
@@ -287,8 +462,25 @@ async function startServer() {
   });
 
   // GET /api/knowledge/v2/assets
-  app.get('/api/knowledge/v2/assets', (req, res) => {
+  app.get('/api/knowledge/v2/assets', async (req, res) => {
     const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined;
+    try {
+      const proxied = await knowledgeGateway.proxyLiveIfEnabled(
+        'GET',
+        spaceId ? `/v2/assets?space_id=${encodeURIComponent(spaceId)}` : '/v2/assets',
+        getActor(req),
+      );
+      if (proxied.proxied) {
+        const status = proxied.status || 200;
+        res.status(status).json(
+          status >= 200 && status < 300 ? normalizeAssetsPayload(proxied.data, spaceId || '') : proxied.data,
+        );
+        return;
+      }
+    } catch {
+      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游受控资产查询失败' });
+      return;
+    }
     res.json({ assets: knowledgeGateway.listAssets(spaceId) });
   });
 
@@ -319,7 +511,8 @@ async function startServer() {
         { space_id: spaceId, title, content, metadata: { category, moleculeIds, snapshotRef } },
       );
       if (proxied.proxied) {
-        res.status(proxied.status || 201).json(proxied.data);
+        const status = proxied.status || 201;
+        res.status(status).json(normalizeAssetIngestPayload(proxied.data, spaceId));
         return;
       }
     } catch {
@@ -351,7 +544,10 @@ async function startServer() {
         getActor(req),
       );
       if (proxied.proxied) {
-        res.status(proxied.status || 200).json(proxied.data);
+        const status = proxied.status || 200;
+        res.status(status).json(
+          status >= 200 && status < 300 ? normalizeAuditEventsPayload(proxied.data) : proxied.data,
+        );
         return;
       }
     } catch {
@@ -369,12 +565,22 @@ async function startServer() {
     res.json(bundle);
   });
 
-  // OpenBot Dual-Brain MCP Tool Registry & Invocation
-  app.get('/api/mcp/tools', (_req, res) => {
+  // OpenBot Dual-Brain MCP Tool Registry & Invocation (REST)
+  app.get('/api/mcp/tools', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
     res.json({ tools: knowledgeGateway.getMcpToolManifest() });
   });
 
   app.post('/api/mcp/invoke', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
     const toolName = typeof req.body?.toolName === 'string' ? req.body.toolName : '';
     const args =
       req.body?.args && typeof req.body.args === 'object' && !Array.isArray(req.body.args)
@@ -392,6 +598,118 @@ async function startServer() {
       molecules: workbenchStore.getState().molecules,
     });
     res.status(result.status).json(result.body);
+  });
+
+  // OpenBot Standard MCP JSON-RPC 2.0 Endpoint (initialize / tools/list / tools/call)
+  app.post('/api/mcp/rpc', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: false });
+    if (!auth.ok) {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32001, message: auth.message },
+      });
+      return;
+    }
+
+    const body = req.body;
+    if (!body || typeof body !== 'object' || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id: body?.id ?? null,
+        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 Request' },
+      });
+      return;
+    }
+
+    const rpcId = body.id ?? null;
+    const method = body.method;
+    const params =
+      body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : {};
+
+    if (method === 'initialize') {
+      res.json({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: {
+            name: 'nexpharma-mcp-server',
+            version: '0.2.0',
+          },
+        },
+      });
+      return;
+    }
+
+    if (method === 'notifications/initialized') {
+      res.status(204).end();
+      return;
+    }
+
+    if (method === 'tools/list') {
+      res.json({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: {
+          tools: knowledgeGateway.getMcpJsonRpcToolDefinitions(),
+        },
+      });
+      return;
+    }
+
+    if (method === 'tools/call') {
+      const toolName = typeof params.name === 'string' ? params.name : '';
+      const toolArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      if (!toolName) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: rpcId,
+          error: { code: -32602, message: 'Missing required params.name for tools/call' },
+        });
+        return;
+      }
+      const invokeRes = knowledgeGateway.invokeMcpTool({
+        toolName,
+        args: toolArgs,
+        actor: getActor(req),
+        role: getRole(req),
+        molecules: workbenchStore.getState().molecules,
+      });
+      if (invokeRes.status !== 200) {
+        res.status(invokeRes.status).json({
+          jsonrpc: '2.0',
+          id: rpcId,
+          error: {
+            code: -32602,
+            message: (invokeRes.body as { message?: string }).message || 'Tool execution failed',
+          },
+        });
+        return;
+      }
+      res.json({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(invokeRes.body, null, 2) }],
+          structuredContent: invokeRes.body,
+          isError: false,
+        },
+      });
+      return;
+    }
+
+    res.status(404).json({
+      jsonrpc: '2.0',
+      id: rpcId,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    });
   });
 
   if (!IS_PROD) {

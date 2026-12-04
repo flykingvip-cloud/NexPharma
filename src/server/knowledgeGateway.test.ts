@@ -4,6 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { KnowledgeGateway } from './knowledgeGateway.ts';
+import {
+  normalizeAuditEventsPayload,
+  normalizeCitationVerifyPayload,
+  normalizeSearchPayload,
+  normalizeSpacesPayload,
+} from './liveAdapters.ts';
 import { WorkbenchStore } from './workbenchStore.ts';
 import { INITIAL_MOLECULES } from '../data/seedData.ts';
 
@@ -375,4 +381,89 @@ test('KnowledgeGateway enforces 21 CFR Part 11 Four-Eyes Co-Sign (403 self-cosig
   });
   assert.equal(frozenAttempt.status, 409);
   assert.equal((frozenAttempt.body as { error?: string }).error, 'SPACE_COMPLIANCE_FROZEN');
+});
+
+test('liveAdapters normalize snake_case KnowledgeOS v2 payloads into camelCase workbench schemas', () => {
+  const spacesRes = normalizeSpacesPayload({
+    items: [
+      {
+        space_id: 'SPC-KRAS-G12D',
+        pipeline_code: 'PRJ-KRAS-G12D',
+        name: 'KRAS G12D 空间',
+        is_frozen: true,
+        freeze_reason: 'IND legal hold',
+        asset_count: 12,
+      },
+    ],
+  });
+  assert.equal(spacesRes.spaces.length, 1);
+  assert.equal(spacesRes.spaces[0].spaceId, 'SPC-KRAS-G12D');
+  assert.equal(spacesRes.spaces[0].frozen, true);
+  assert.equal(spacesRes.spaces[0].freezeReason, 'IND legal hold');
+  assert.equal(spacesRes.spaces[0].assetCount, 12);
+
+  const searchRes = normalizeSearchPayload(
+    {
+      space_id: 'SPC-KRAS-G12D',
+      results: [
+        {
+          doc_id: 'DOC-LIVE-01',
+          chunk_id: 'chunk-09',
+          title: '竞品专利 FTO 摘要',
+          snippet: 'WO2025123456 权利要求未覆盖当前环丙基取代位点。',
+          content_sha256: 'abc123',
+          relevance_score: 0.94,
+        },
+      ],
+    },
+    'SPC-KRAS-G12D',
+  );
+  assert.equal(searchRes.total, 1);
+  assert.equal(searchRes.hits[0].docId, 'DOC-LIVE-01');
+  assert.equal(searchRes.hits[0].chunkId, 'chunk-09');
+  assert.equal(searchRes.hits[0].sha256, 'abc123');
+  assert.equal(searchRes.hits[0].relevanceScore, 0.94);
+
+  const verifyRes = normalizeCitationVerifyPayload({
+    verified: true,
+    canonical_uri: 'kb://live/SPC-KRAS-G12D/DOC-LIVE-01@v1.0#chunk-09',
+    sha256_match: true,
+    audit_event_id: 'EVT-999',
+  });
+  assert.equal(verifyRes.verified, true);
+  assert.equal(verifyRes.status, 'verified');
+  assert.equal(verifyRes.canonicalUri, 'kb://live/SPC-KRAS-G12D/DOC-LIVE-01@v1.0#chunk-09');
+  assert.equal(verifyRes.auditEventId, 'EVT-999');
+
+  const auditRes = normalizeAuditEventsPayload({
+    chain_valid: true,
+    items: [
+      {
+        event_id: 'EVT-LIVE-1',
+        space_id: 'SPC-KRAS-G12D',
+        event_type: 'COMPLIANCE_WRITE_BLOCKED_409',
+        http_status: 409,
+        target_id: 'MF-108',
+        entry_hash: 'deadbeef',
+        v21_trace: { policy_decision: 'DENY_FROZEN_409', tenant_id: 't1' },
+      },
+    ],
+  });
+  assert.equal(auditRes.chainValid, true);
+  assert.equal(auditRes.events[0].eventId, 'EVT-LIVE-1');
+  assert.equal(auditRes.events[0].httpStatus, 409);
+  assert.equal(auditRes.events[0].v21Trace.policy_decision, 'DENY_FROZEN_409');
+});
+
+test('KnowledgeGateway exposes MCP JSON-RPC tool definitions and safe unconfigured live probe', async () => {
+  const gw = new KnowledgeGateway(null);
+  const rpcTools = gw.getMcpJsonRpcToolDefinitions();
+  assert.equal(rpcTools.length, 5);
+  assert.ok(rpcTools.every((t) => t.inputSchema.type === 'object' && Array.isArray(t.inputSchema.required)));
+
+  const probe = await gw.probeLiveUpstream('陈明远 博士');
+  assert.equal(probe.mode, 'simulation');
+  assert.equal(probe.liveConfigured, false);
+  assert.equal(probe.ok, false);
+  assert.ok(probe.message.includes('KNOWLEDGE_SDK_BASE_URL'));
 });

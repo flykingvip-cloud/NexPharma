@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { INITIAL_MOLECULES, PROJECTS } from '../data/seedData.ts';
 import type { MoleculeCandidate } from '../types/discovery.ts';
+import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 
 export type GatewayMode = 'simulation' | 'live';
@@ -408,13 +409,115 @@ export class KnowledgeGateway {
     return {
       mode: this.mode,
       liveConfigured: Boolean(this.liveBaseUrl),
+      hmacConfigured: Boolean(this.hmacSecret),
       tenantId: this.tenantId,
       openBotModule: 'pharma_rd',
-      protocolVersion: 'KnowledgeOS Schema v7 / v2 REST + MCP',
+      protocolVersion: 'KnowledgeOS Schema v7 / v2 REST + MCP JSON-RPC 2.0',
       spaces: Array.from(this.spaces.values()),
       chainValid: this.verifyAuditChain().valid,
       auditCount: this.auditChain.length,
     };
+  }
+
+  private getSafeLiveOriginInfo(): { valid: boolean; targetHost: string | null; reason?: string } {
+    if (!this.liveBaseUrl) {
+      return { valid: false, targetHost: null, reason: '未配置 KNOWLEDGE_SDK_BASE_URL' };
+    }
+    try {
+      const parsed = new URL(this.liveBaseUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { valid: false, targetHost: null, reason: 'KNOWLEDGE_SDK_BASE_URL 仅支持 http/https 协议' };
+      }
+      return { valid: true, targetHost: parsed.host };
+    } catch {
+      return { valid: false, targetHost: null, reason: 'KNOWLEDGE_SDK_BASE_URL 格式无效' };
+    }
+  }
+
+  public async probeLiveUpstream(actor: string): Promise<{
+    ok: boolean;
+    mode: GatewayMode;
+    liveConfigured: boolean;
+    hmacConfigured: boolean;
+    targetHost: string | null;
+    httpStatus: number | null;
+    latencyMs: number;
+    upstreamSpacesCount: number | null;
+    checkedAt: string;
+    message: string;
+  }> {
+    const checkedAt = formatNow();
+    const originInfo = this.getSafeLiveOriginInfo();
+    if (!originInfo.valid) {
+      return {
+        ok: false,
+        mode: this.mode,
+        liveConfigured: Boolean(this.liveBaseUrl),
+        hmacConfigured: Boolean(this.hmacSecret),
+        targetHost: originInfo.targetHost,
+        httpStatus: null,
+        latencyMs: 0,
+        upstreamSpacesCount: null,
+        checkedAt,
+        message: originInfo.reason || '未配置上游 KnowledgeOS 地址，当前运行在内置高仿真协议核模式。',
+      };
+    }
+
+    const startedAt = Date.now();
+    try {
+      const v2Path = '/v2/spaces';
+      const url = `${this.liveBaseUrl}${v2Path}`;
+      const headers = this.buildSignedHeaders(actor, 'GET', v2Path, '');
+      const response = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      });
+      const latencyMs = Date.now() - startedAt;
+      const raw = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          ok: false,
+          mode: this.mode,
+          liveConfigured: true,
+          hmacConfigured: Boolean(this.hmacSecret),
+          targetHost: originInfo.targetHost,
+          httpStatus: response.status,
+          latencyMs,
+          upstreamSpacesCount: null,
+          checkedAt,
+          message: `上游 KnowledgeOS 返回 HTTP ${response.status}（请检查 HMAC 密钥、Tenant ID 或白名单权限）`,
+        };
+      }
+      const normalized = normalizeSpacesPayload(raw);
+      return {
+        ok: true,
+        mode: this.mode,
+        liveConfigured: true,
+        hmacConfigured: Boolean(this.hmacSecret),
+        targetHost: originInfo.targetHost,
+        httpStatus: response.status,
+        latencyMs,
+        upstreamSpacesCount: normalized.spaces.length,
+        checkedAt,
+        message: `握手成功：已连通 ${originInfo.targetHost}，发现 ${normalized.spaces.length} 个受控管线空间（${latencyMs} ms）`,
+      };
+    } catch (err) {
+      const latencyMs = Date.now() - startedAt;
+      const reason = err instanceof Error ? err.message : '网络超时或不可达';
+      return {
+        ok: false,
+        mode: this.mode,
+        liveConfigured: true,
+        hmacConfigured: Boolean(this.hmacSecret),
+        targetHost: originInfo.targetHost,
+        httpStatus: null,
+        latencyMs,
+        upstreamSpacesCount: null,
+        checkedAt,
+        message: `无法连接上游 ${originInfo.targetHost}：${reason}`,
+      };
+    }
   }
 
   public setMode(nextMode: GatewayMode): { ok: boolean; mode: GatewayMode; message: string } {
@@ -987,6 +1090,73 @@ export class KnowledgeGateway {
         source: 'NexPharma + KnowledgeOS',
         description: '结合干湿缺口与 SOP 要求自动生成 CRO 湿实验验证方案与预填派发单参数',
         inputSchema: { moleculeId: 'string', spaceId: 'string' },
+      },
+    ];
+  }
+
+  public getMcpJsonRpcToolDefinitions() {
+    return [
+      {
+        name: 'get_molecule_evidence',
+        description: '查询候选分子的 2D/3D 结合证据、ADMET 置信区间与当前门控状态',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            moleculeId: { type: 'string', description: '候选分子 ID，例如 MF-108' },
+          },
+          required: ['moleculeId'],
+        },
+      },
+      {
+        name: 'query_dmta_deviation',
+        description: '计算候选分子所有指标的干湿实验偏差倍数，识别需触发主动学习重训的高偏差项',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            moleculeId: { type: 'string', description: '候选分子 ID，例如 MF-108' },
+          },
+          required: ['moleculeId'],
+        },
+      },
+      {
+        name: 'compare_candidates',
+        description: '对比两个候选分子的帕累托评分、IC50、可合成性与 FTO 风险差异',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            moleculeIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '待对比的分子 ID 列表，例如 ["MF-108", "MF-097"]',
+            },
+          },
+          required: ['moleculeIds'],
+        },
+      },
+      {
+        name: 'verify_fto_and_sop',
+        description: '在当前管线隔离空间内检索专利 FTO 与内部毒理/多肽 SOP，并返回句级引用核验结果',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            spaceId: { type: 'string', description: '管线空间 ID，例如 SPC-KRAS-G12D' },
+            query: { type: 'string', description: '检索关键词，例如 hERG 或 专利 FTO' },
+            moleculeId: { type: 'string', description: '可选分子 ID 过滤' },
+          },
+          required: ['spaceId', 'query'],
+        },
+      },
+      {
+        name: 'draft_cro_dispatch',
+        description: '结合干湿缺口与 SOP 要求自动生成 CRO 湿实验验证方案与预填派发单参数',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            moleculeId: { type: 'string', description: '候选分子 ID' },
+            spaceId: { type: 'string', description: '管线空间 ID' },
+          },
+          required: ['moleculeId'],
+        },
       },
     ];
   }

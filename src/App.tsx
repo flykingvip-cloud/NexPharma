@@ -100,16 +100,83 @@ function nowTimestamp(): string {
 }
 
 const VALID_VIEWS: ViewId[] = ['overview', 'candidates', 'evidence', 'dmta', 'architecture'];
+const VALID_OPENBOT_ROLES: OpenBotIdentity['role'][] = [
+  '药物化学',
+  '计算化学',
+  '药理',
+  '毒理',
+  '项目负责人',
+  'QA 合规官',
+];
 
-function readInitialHashState(): { view: ViewId; projectId: string; moleculeId: string } {
-  const fallback = { view: 'evidence' as ViewId, projectId: PROJECTS[0].id, moleculeId: 'MF-108' };
+function sanitizeOpenBotIdentity(raw: {
+  actor?: unknown;
+  role?: unknown;
+  tenantId?: unknown;
+}): OpenBotIdentity | null {
+  if (typeof raw.actor !== 'string') return null;
+  const actor = raw.actor.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 80);
+  if (!actor) return null;
+  const role: OpenBotIdentity['role'] =
+    typeof raw.role === 'string' && VALID_OPENBOT_ROLES.includes(raw.role as OpenBotIdentity['role'])
+      ? (raw.role as OpenBotIdentity['role'])
+      : '药物化学';
+  const tenantRaw = typeof raw.tenantId === 'string' ? raw.tenantId.trim() : '';
+  const tenantId = /^[A-Za-z0-9._-]{2,64}$/.test(tenantRaw) ? tenantRaw : 'pharma-demo-tenant';
+  return {
+    actor,
+    role,
+    tenantId,
+    industryModule: 'pharma_rd',
+    readOnlyQa: role === 'QA 合规官',
+  };
+}
+
+function getAllowedPostMessageOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  if (typeof window !== 'undefined') {
+    allowed.add(window.location.origin);
+  }
+  const envRaw =
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_OPENBOT_ALLOWED_ORIGINS || '';
+  for (const item of envRaw.split(',')) {
+    const trimmed = item.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        allowed.add(u.origin);
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  return allowed;
+}
+
+function readInitialUrlContext(): {
+  view: ViewId;
+  projectId: string;
+  moleculeId: string;
+  ssoIdentity: OpenBotIdentity | null;
+  embedded: boolean;
+} {
+  const fallback = {
+    view: 'evidence' as ViewId,
+    projectId: PROJECTS[0].id,
+    moleculeId: 'MF-108',
+    ssoIdentity: null as OpenBotIdentity | null,
+    embedded: false,
+  };
   if (typeof window === 'undefined') return fallback;
-  const raw = window.location.hash.replace(/^#/, '');
-  if (!raw) return fallback;
-  const params = new URLSearchParams(raw);
-  const viewParam = params.get('view') as ViewId | null;
-  const projParam = params.get('project');
-  const molParam = params.get('mol');
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const pick = (key: string) => searchParams.get(key) ?? hashParams.get(key);
+
+  const viewParam = pick('view') as ViewId | null;
+  const projParam = pick('project');
+  const molParam = pick('mol');
 
   const view = viewParam && VALID_VIEWS.includes(viewParam) ? viewParam : fallback.view;
   const projectId =
@@ -120,11 +187,17 @@ function readInitialHashState(): { view: ViewId; projectId: string; moleculeId: 
     molParam && INITIAL_MOLECULES.some((m) => m.id === molParam && m.projectId === projectId)
       ? molParam
       : firstProjectMol;
-  return { view, projectId, moleculeId };
+  const ssoIdentity = sanitizeOpenBotIdentity({
+    actor: pick('actor'),
+    role: pick('role'),
+    tenantId: pick('tenantId'),
+  });
+  const embedded = pick('embedded') === '1' || pick('embedded') === 'true';
+  return { view, projectId, moleculeId, ssoIdentity, embedded };
 }
 
 export default function App() {
-  const initNav = useMemo(() => readInitialHashState(), []);
+  const initNav = useMemo(() => readInitialUrlContext(), []);
   const [activeView, setActiveView] = useState<ViewId>(initNav.view);
   const [activeProjectId, setActiveProjectId] = useState<string>(initNav.projectId);
   const [modalityFilter, setModalityFilter] = useState<Modality | 'all'>('all');
@@ -146,7 +219,16 @@ export default function App() {
   const [dmtaRounds, setDmtaRounds] = useState<DmtaRoundStat[]>(DMTA_ROUNDS);
 
   // OpenBot SSO Identity & KnowledgeOS v2 Gateway State
-  const [identity, setIdentity] = useState<OpenBotIdentity>(OPENBOT_PROFILES[0]);
+  const [identity, setIdentity] = useState<OpenBotIdentity>(
+    initNav.ssoIdentity ?? OPENBOT_PROFILES[0],
+  );
+  const [ssoExternalProfile, setSsoExternalProfile] = useState<OpenBotIdentity | null>(
+    initNav.ssoIdentity &&
+      !OPENBOT_PROFILES.some((p) => p.actor === initNav.ssoIdentity?.actor)
+      ? initNav.ssoIdentity
+      : null,
+  );
+  const [isEmbeddedMode] = useState<boolean>(initNav.embedded);
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('simulation');
   const [liveConfigured, setLiveConfigured] = useState<boolean>(false);
   const [spaces, setSpaces] = useState<PipelineSpaceState[]>([]);
@@ -198,6 +280,28 @@ export default function App() {
       setNotice((prev) => (prev?.text === text ? null : prev));
     }, 4500);
   }, []);
+
+  // Accept origin-validated OpenBot SSO identity sync when embedded via iframe
+  useEffect(() => {
+    const allowedOrigins = getAllowedPostMessageOrigins();
+    const handleMessage = (event: MessageEvent) => {
+      if (!allowedOrigins.has(event.origin)) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object' || data.type !== 'OPENBOT_IDENTITY_SYNC') return;
+      const parsed = sanitizeOpenBotIdentity(data.payload ?? data);
+      if (!parsed) return;
+      setIdentity(parsed);
+      if (!OPENBOT_PROFILES.some((p) => p.actor === parsed.actor)) {
+        setSsoExternalProfile(parsed);
+      }
+      if (typeof data.projectId === 'string' && PROJECTS.some((p) => p.id === data.projectId)) {
+        setActiveProjectId(data.projectId);
+      }
+      showNotice(`已同步 OpenBot SSO 身份：${parsed.actor} (${parsed.role})`);
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [showNotice]);
 
   const refreshKnowledgeState = useCallback(
     async (targetSpaceId?: string) => {
@@ -1131,17 +1235,30 @@ export default function App() {
               id="openbot-actor-select"
               value={identity.actor}
               onChange={(e) => {
-                const found = OPENBOT_PROFILES.find((p) => p.actor === e.target.value);
+                const allProfiles = ssoExternalProfile
+                  ? [ssoExternalProfile, ...OPENBOT_PROFILES]
+                  : OPENBOT_PROFILES;
+                const found = allProfiles.find((p) => p.actor === e.target.value);
                 if (found) setIdentity(found);
               }}
               className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2 py-1 focus:outline-none focus:border-sky-600"
             >
+              {ssoExternalProfile && (
+                <option key={ssoExternalProfile.actor} value={ssoExternalProfile.actor}>
+                  [SSO] {ssoExternalProfile.actor} ({ssoExternalProfile.role})
+                </option>
+              )}
               {OPENBOT_PROFILES.map((p) => (
                 <option key={p.actor} value={p.actor}>
                   {p.actor} ({p.role})
                 </option>
               ))}
             </select>
+            {isEmbeddedMode && (
+              <span className="font-mono text-[11px] text-sky-800 px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200">
+                OpenBot Embed
+              </span>
+            )}
 
             <button
               type="button"
@@ -1476,6 +1593,7 @@ export default function App() {
         onUnfreezeSpace={handleUnfreezeSpace}
         onExportComplianceBundle={handleExportComplianceBundle}
         onResetBaseline={handleResetBaseline}
+        onProbeIntegration={() => knowledgeClient.probeIntegration(identity)}
       />
     </div>
   );

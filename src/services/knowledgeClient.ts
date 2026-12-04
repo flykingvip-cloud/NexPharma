@@ -97,12 +97,30 @@ export interface HashChainedAuditEvent {
 export interface GatewayStatusResponse {
   mode: GatewayMode;
   liveConfigured: boolean;
+  hmacConfigured?: boolean;
+  mcpAuthConfigured?: boolean;
+  corsAllowedOriginsCount?: number;
   tenantId: string;
   openBotModule: string;
   protocolVersion: string;
   spaces: PipelineSpaceState[];
   chainValid: boolean;
   auditCount: number;
+}
+
+export interface IntegrationProbeResult {
+  ok: boolean;
+  mode: GatewayMode;
+  liveConfigured: boolean;
+  hmacConfigured: boolean;
+  mcpAuthConfigured: boolean;
+  corsAllowedOriginsCount: number;
+  targetHost: string | null;
+  httpStatus: number | null;
+  latencyMs: number;
+  upstreamSpacesCount: number | null;
+  checkedAt: string;
+  message: string;
 }
 
 export interface McpToolInfo {
@@ -154,6 +172,7 @@ export interface ComplianceAuditBundle {
 function buildIdentityHeaders(identity: OpenBotIdentity): Record<string, string> {
   return {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'NexPharma-UI',
     'X-KB-Actor': encodeURIComponent(identity.actor),
     'X-OpenBot-Role': encodeURIComponent(identity.role),
   };
@@ -169,9 +188,18 @@ export const knowledgeClient = {
   async setMode(mode: GatewayMode): Promise<{ ok: boolean; mode: GatewayMode; message: string }> {
     const res = await fetch('/api/knowledge/mode', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'NexPharma-UI' },
       body: JSON.stringify({ mode }),
     });
+    return res.json();
+  },
+
+  async probeIntegration(identity: OpenBotIdentity): Promise<IntegrationProbeResult> {
+    const res = await fetch('/api/integration/probe', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity),
+    });
+    if (!res.ok) throw new Error('执行联调探针失败');
     return res.json();
   },
 
@@ -302,7 +330,9 @@ export const knowledgeClient = {
   },
 
   async getMcpTools(): Promise<{ tools: McpToolInfo[] }> {
-    const res = await fetch('/api/mcp/tools');
+    const res = await fetch('/api/mcp/tools', {
+      headers: { 'X-Requested-With': 'NexPharma-UI' },
+    });
     if (!res.ok) throw new Error('加载 MCP 工具列表失败');
     return res.json();
   },
@@ -332,13 +362,13 @@ export const knowledgeClient = {
   },
 
   async getWorkbenchState<T>(): Promise<T> {
-    const res = await fetch('/api/bionexus/state');
+    const res = await fetch('/api/nexpharma/state');
     if (!res.ok) throw new Error('加载持久化工作台状态失败');
     return res.json();
   },
 
   async saveWorkbenchState<T>(identity: OpenBotIdentity, patch: T): Promise<void> {
-    await fetch('/api/bionexus/state', {
+    await fetch('/api/nexpharma/state', {
       method: 'PUT',
       headers: buildIdentityHeaders(identity),
       body: JSON.stringify(patch),
@@ -357,7 +387,7 @@ export const knowledgeClient = {
     error?: string;
     message?: string;
   }> {
-    const res = await fetch(`/api/bionexus/signatures/${encodeURIComponent(sigId)}/cosign`, {
+    const res = await fetch(`/api/nexpharma/signatures/${encodeURIComponent(sigId)}/cosign`, {
       method: 'POST',
       headers: buildIdentityHeaders(identity),
       body: JSON.stringify({ coSignNote }),
@@ -381,7 +411,10 @@ export const knowledgeClient = {
   },
 
   async resetDemoBaseline<T>(): Promise<{ state: T; gateway: GatewayStatusResponse }> {
-    const res = await fetch('/api/bionexus/state/reset', { method: 'POST' });
+    const res = await fetch('/api/nexpharma/state/reset', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'NexPharma-UI' },
+    });
     if (!res.ok) throw new Error('重置基线数据失败');
     return res.json();
   },
