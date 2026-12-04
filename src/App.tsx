@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, Cpu, Lock, MessageSquareText, ShieldCheck, X } from 'lucide-react';
 import {
   ARCHITECTURE_MODULES,
@@ -44,6 +44,16 @@ import {
   syncMoleculeWetLabData,
   type CroAssayPreviewRow,
 } from './utils/discoveryLogic';
+import {
+  buildContextChangedMessage,
+  buildNexPharmaEventMessage,
+  parseAllowedPostMessageOrigins,
+  parseOpenBotInboundMessage,
+  postToVerifiedOpenBotParent,
+  resolveParentTargetOrigin,
+  sanitizeOpenBotIdentity,
+  VALID_NEXPHARMA_VIEWS,
+} from './utils/openBotBridge';
 import {
   knowledgeClient,
   type AgentProposalRecord,
@@ -121,61 +131,20 @@ function nowTimestamp(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const VALID_VIEWS: ViewId[] = ['overview', 'candidates', 'evidence', 'dmta', 'architecture'];
-const VALID_OPENBOT_ROLES: OpenBotIdentity['role'][] = [
-  '药物化学',
-  '计算化学',
-  '药理',
-  '毒理',
-  '项目负责人',
-  'QA 合规官',
-  '外部 CRO',
-];
+const VALID_VIEWS: readonly ViewId[] = VALID_NEXPHARMA_VIEWS;
 
-function sanitizeOpenBotIdentity(raw: {
-  actor?: unknown;
-  role?: unknown;
-  tenantId?: unknown;
-}): OpenBotIdentity | null {
-  if (typeof raw.actor !== 'string') return null;
-  const actor = raw.actor.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 80);
-  if (!actor) return null;
-  const role: OpenBotIdentity['role'] =
-    typeof raw.role === 'string' && VALID_OPENBOT_ROLES.includes(raw.role as OpenBotIdentity['role'])
-      ? (raw.role as OpenBotIdentity['role'])
-      : '药物化学';
-  const tenantRaw = typeof raw.tenantId === 'string' ? raw.tenantId.trim() : '';
-  const tenantId = /^[A-Za-z0-9._-]{2,64}$/.test(tenantRaw) ? tenantRaw : 'pharma-demo-tenant';
-  return {
-    actor,
-    role,
-    tenantId,
-    industryModule: 'pharma_rd',
-    readOnlyQa: role === 'QA 合规官',
-  };
+function getOpenBotAllowedOriginsEnv(): string {
+  return (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_OPENBOT_ALLOWED_ORIGINS || ''
+  );
 }
 
 function getAllowedPostMessageOrigins(): Set<string> {
-  const allowed = new Set<string>();
-  if (typeof window !== 'undefined') {
-    allowed.add(window.location.origin);
-  }
-  const envRaw =
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-      ?.VITE_OPENBOT_ALLOWED_ORIGINS || '';
-  for (const item of envRaw.split(',')) {
-    const trimmed = item.trim().replace(/\/+$/, '');
-    if (!trimmed) continue;
-    try {
-      const u = new URL(trimmed);
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        allowed.add(u.origin);
-      }
-    } catch {
-      // ignore invalid origin
-    }
-  }
-  return allowed;
+  return parseAllowedPostMessageOrigins(
+    getOpenBotAllowedOriginsEnv(),
+    typeof window !== 'undefined' ? window.location.origin : undefined,
+  );
 }
 
 function readInitialUrlContext(): {
@@ -313,27 +282,194 @@ export default function App() {
     }, 4500);
   }, []);
 
-  // Accept origin-validated OpenBot SSO identity sync when embedded via iframe
+  const allowedPostMessageOrigins = useMemo(() => getAllowedPostMessageOrigins(), []);
+  const openBotOriginsEnv = useMemo(() => getOpenBotAllowedOriginsEnv(), []);
+  const verifiedParentOriginRef = useRef<string | null>(
+    resolveParentTargetOrigin({
+      allowedOrigins: allowedPostMessageOrigins,
+      referrer: typeof document !== 'undefined' ? document.referrer : '',
+      envRaw: openBotOriginsEnv,
+    }),
+  );
+  const lastSentContextKeyRef = useRef<string>('');
+  const moleculesRef = useRef<MoleculeCandidate[]>(molecules);
+  const activeProjectIdRef = useRef<string>(activeProjectId);
+  const activeMoleculeIdRef = useRef<string>(activeMolecule?.id ?? activeMoleculeId);
+  const activeViewRef = useRef<ViewId>(activeView);
+  const refreshKnowledgeStateRef = useRef<(targetSpaceId?: string) => Promise<void>>(async () => {});
+
   useEffect(() => {
-    const allowedOrigins = getAllowedPostMessageOrigins();
+    moleculesRef.current = molecules;
+  }, [molecules]);
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+  useEffect(() => {
+    activeMoleculeIdRef.current = activeMolecule?.id ?? activeMoleculeId;
+  }, [activeMolecule?.id, activeMoleculeId]);
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  const emitContextChangedToOpenBot = useCallback(
+    (
+      nextContext: { projectId?: string; moleculeId?: string; view?: ViewId },
+      forceOrigin?: string,
+    ) => {
+      const parentOrigin = forceOrigin ?? verifiedParentOriginRef.current;
+      const key = `${parentOrigin ?? ''}|${nextContext.projectId ?? ''}|${nextContext.moleculeId ?? ''}|${nextContext.view ?? ''}`;
+      if (lastSentContextKeyRef.current === key) return;
+      const result = postToVerifiedOpenBotParent({
+        message: buildContextChangedMessage(nextContext),
+        allowedOrigins: allowedPostMessageOrigins,
+        verifiedParentOrigin: parentOrigin,
+        envRaw: openBotOriginsEnv,
+      });
+      if (result.sent) {
+        if (result.targetOrigin) {
+          verifiedParentOriginRef.current = result.targetOrigin;
+        }
+        lastSentContextKeyRef.current = `${result.targetOrigin ?? ''}|${nextContext.projectId ?? ''}|${nextContext.moleculeId ?? ''}|${nextContext.view ?? ''}`;
+      }
+    },
+    [allowedPostMessageOrigins, openBotOriginsEnv],
+  );
+
+  const emitOpenBotEvent = useCallback(
+    (payload: {
+      eventType: string;
+      summary: string;
+      projectId?: string;
+      moleculeId?: string;
+      traceId?: string;
+    }) => {
+      const result = postToVerifiedOpenBotParent({
+        message: buildNexPharmaEventMessage({
+          ...payload,
+          projectId: payload.projectId ?? activeProjectIdRef.current,
+        }),
+        allowedOrigins: allowedPostMessageOrigins,
+        verifiedParentOrigin: verifiedParentOriginRef.current,
+        envRaw: openBotOriginsEnv,
+      });
+      if (result.sent && result.targetOrigin) {
+        verifiedParentOriginRef.current = result.targetOrigin;
+      }
+    },
+    [allowedPostMessageOrigins, openBotOriginsEnv],
+  );
+
+  // Accept origin-validated OpenBot bidirectional postMessage (OPENBOT_IDENTITY_SYNC & OPENBOT_NAVIGATE)
+  useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      if (!allowedOrigins.has(event.origin)) return;
-      const data = event.data;
-      if (!data || typeof data !== 'object' || data.type !== 'OPENBOT_IDENTITY_SYNC') return;
-      const parsed = sanitizeOpenBotIdentity(data.payload ?? data);
-      if (!parsed) return;
-      setIdentity(parsed);
-      if (!OPENBOT_PROFILES.some((p) => p.actor === parsed.actor)) {
-        setSsoExternalProfile(parsed);
+      const parsedMsg = parseOpenBotInboundMessage(
+        event.origin,
+        event.data,
+        allowedPostMessageOrigins,
+        VALID_VIEWS,
+      );
+      if (!parsedMsg) return;
+
+      verifiedParentOriginRef.current = parsedMsg.origin;
+
+      if (parsedMsg.type === 'OPENBOT_IDENTITY_SYNC') {
+        const nextIdentity = parsedMsg.identity;
+        setIdentity(nextIdentity);
+        if (!OPENBOT_PROFILES.some((p) => p.actor === nextIdentity.actor)) {
+          setSsoExternalProfile(nextIdentity);
+        }
+
+        let resolvedProjectId = activeProjectIdRef.current;
+        if (parsedMsg.projectId && PROJECTS.some((p) => p.id === parsedMsg.projectId)) {
+          resolvedProjectId = parsedMsg.projectId;
+          setActiveProjectId(resolvedProjectId);
+        }
+        let resolvedMoleculeId = activeMoleculeIdRef.current;
+        if (
+          parsedMsg.moleculeId &&
+          moleculesRef.current.some(
+            (m) => m.id === parsedMsg.moleculeId && m.projectId === resolvedProjectId,
+          )
+        ) {
+          resolvedMoleculeId = parsedMsg.moleculeId;
+          setActiveMoleculeId(resolvedMoleculeId);
+        }
+        const resolvedView = parsedMsg.view ?? activeViewRef.current;
+        if (parsedMsg.view) {
+          setActiveView(parsedMsg.view);
+        }
+
+        emitContextChangedToOpenBot(
+          {
+            projectId: resolvedProjectId,
+            moleculeId: resolvedMoleculeId,
+            view: resolvedView,
+          },
+          parsedMsg.origin,
+        );
+        showNotice(`已同步 OpenBot SSO 身份：${nextIdentity.actor} (${nextIdentity.role})`);
+        return;
       }
-      if (typeof data.projectId === 'string' && PROJECTS.some((p) => p.id === data.projectId)) {
-        setActiveProjectId(data.projectId);
+
+      if (parsedMsg.type === 'OPENBOT_NAVIGATE') {
+        const nav = parsedMsg.payload;
+        const allMols = moleculesRef.current;
+        const matchedMol = nav.moleculeId
+          ? allMols.find((m) => m.id === nav.moleculeId)
+          : undefined;
+
+        let targetProjectId = activeProjectIdRef.current;
+        if (nav.projectId && PROJECTS.some((p) => p.id === nav.projectId)) {
+          targetProjectId = nav.projectId;
+        } else if (matchedMol && PROJECTS.some((p) => p.id === matchedMol.projectId)) {
+          targetProjectId = matchedMol.projectId;
+        }
+
+        const projectChanged = targetProjectId !== activeProjectIdRef.current;
+        if (projectChanged) {
+          setActiveProjectId(targetProjectId);
+          setModalityFilter('all');
+          setStageFilter('all');
+        }
+
+        let targetMoleculeId = activeMoleculeIdRef.current;
+        if (matchedMol && matchedMol.projectId === targetProjectId) {
+          targetMoleculeId = matchedMol.id;
+          setActiveMoleculeId(targetMoleculeId);
+        } else if (projectChanged) {
+          const firstInProject = allMols.find((m) => m.projectId === targetProjectId);
+          if (firstInProject) {
+            targetMoleculeId = firstInProject.id;
+            setActiveMoleculeId(targetMoleculeId);
+          }
+        }
+
+        if (nav.view) {
+          setActiveView(nav.view);
+        }
+
+        const targetProject = PROJECTS.find((p) => p.id === targetProjectId) ?? PROJECTS[0];
+        const targetSpaceId = `SPC-${targetProject.code.replace(/^PRJ-/, '')}`;
+        void refreshKnowledgeStateRef.current(targetSpaceId);
+
+        const navTags = [
+          nav.botId ? `数字人 ${nav.botId}` : null,
+          nav.tool ? `工具 ${nav.tool}` : null,
+          nav.traceId ? `Trace ${nav.traceId.slice(0, 12)}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const viewLabel = nav.view
+          ? (NAV_ITEMS.find((item) => item.id === nav.view)?.label ?? nav.view)
+          : (NAV_ITEMS.find((item) => item.id === activeViewRef.current)?.label ?? '工作台');
+        showNotice(
+          `OpenBot 已协同切换至 ${targetProject.code}${targetMoleculeId ? ` / ${targetMoleculeId}` : ''}（${viewLabel}）${navTags ? ` · ${navTags}` : ''}`,
+        );
       }
-      showNotice(`已同步 OpenBot SSO 身份：${parsed.actor} (${parsed.role})`);
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [showNotice]);
+  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, showNotice]);
 
   const refreshKnowledgeState = useCallback(
     async (targetSpaceId?: string) => {
@@ -380,8 +516,21 @@ export default function App() {
   );
 
   useEffect(() => {
+    refreshKnowledgeStateRef.current = refreshKnowledgeState;
+  }, [refreshKnowledgeState]);
+
+  useEffect(() => {
     refreshKnowledgeState(activeSpaceId);
   }, [activeSpaceId, refreshKnowledgeState]);
+
+  // Notify OpenBot parent window whenever scientist switches pipeline, molecule, or view
+  useEffect(() => {
+    emitContextChangedToOpenBot({
+      projectId: activeProjectId,
+      moleculeId: activeMolecule?.id ?? activeMoleculeId,
+      view: activeView,
+    });
+  }, [activeProjectId, activeMolecule?.id, activeMoleculeId, activeView, emitContextChangedToOpenBot]);
 
   // Keep URL hash synchronized so browser refresh preserves exact view, pipeline, and molecule
   useEffect(() => {
@@ -505,20 +654,39 @@ export default function App() {
   );
 
   const handleBlockedIngest = useCallback(
-    async (res: { frozenBlocked?: boolean; sodBlocked?: boolean; message?: string }): Promise<boolean> => {
+    async (res: {
+      frozenBlocked?: boolean;
+      sodBlocked?: boolean;
+      message?: string;
+      audit?: HashChainedAuditEvent;
+    }): Promise<boolean> => {
       if (res.sodBlocked) {
         showNotice(`HTTP 403 权限隔离拦截：${res.message}`, 'error');
+        emitOpenBotEvent({
+          eventType: 'SOD_WRITE_BLOCKED_403',
+          summary: res.message || '当前身份无权执行写操作，已被 SoD 门禁拦截',
+          projectId: activeProjectIdRef.current,
+          moleculeId: activeMoleculeIdRef.current,
+          traceId: res.audit?.v21Trace?.trace_id,
+        });
         await refreshKnowledgeState();
         return true;
       }
       if (res.frozenBlocked) {
         showNotice(`HTTP 409 SPACE_COMPLIANCE_FROZEN：${res.message}`, 'error');
+        emitOpenBotEvent({
+          eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+          summary: res.message || '管线空间处于申报期只读冻结状态，写入已拦截',
+          projectId: activeProjectIdRef.current,
+          moleculeId: activeMoleculeIdRef.current,
+          traceId: res.audit?.v21Trace?.trace_id,
+        });
         await refreshKnowledgeState();
         return true;
       }
       return false;
     },
-    [showNotice, refreshKnowledgeState],
+    [showNotice, emitOpenBotEvent, refreshKnowledgeState],
   );
 
   const handleExportComplianceBundle = async () => {
@@ -536,6 +704,11 @@ export default function App() {
       showNotice(
         `已导出 ${activeSpaceId} GxP 合规核查包（SHA-256: ${bundle.bundleSha256.slice(0, 12)}…，审计链完整）`,
       );
+      emitOpenBotEvent({
+        eventType: 'GXP_BUNDLE_EXPORTED',
+        summary: `已导出 ${activeSpaceId} GxP 合规核查包（SHA-256: ${bundle.bundleSha256.slice(0, 12)}）`,
+        projectId: activeProject.id,
+      });
     } catch {
       showNotice('导出 GxP 合规核查包失败', 'error');
     }
@@ -643,6 +816,12 @@ export default function App() {
       return;
     }
     showNotice(`已对空间 ${activeSpaceId} 启动申报期只读冻结（双端写接口将同步返回 HTTP 409 拦截）`);
+    emitOpenBotEvent({
+      eventType: 'SPACE_FROZEN',
+      summary: `${identity.actor} 已对 ${activeSpaceId} 启用申报期只读冻结：${reason}`,
+      projectId: activeProject.id,
+      traceId: res.audit?.v21Trace?.trace_id,
+    });
     setFreezeModalOpen(false);
     setStepUpConfirmed(false);
     await refreshKnowledgeState();
@@ -655,6 +834,12 @@ export default function App() {
       return;
     }
     showNotice(`QA 审批已解除空间 ${activeSpaceId} 的只读冻结状态`);
+    emitOpenBotEvent({
+      eventType: 'SPACE_UNFROZEN',
+      summary: `${identity.actor} 已解除 ${activeSpaceId} 只读冻结：${reason}`,
+      projectId: activeProject.id,
+      traceId: res.audit?.v21Trace?.trace_id,
+    });
     setFreezeModalOpen(false);
     setStepUpConfirmed(false);
     await refreshKnowledgeState();
@@ -735,6 +920,13 @@ export default function App() {
     showNotice(
       `${moleculeId} 已更新为「${STATUS_LABELS[status]}」并生成电子签核记录 (${ingestRes.asset?.docId ?? 'OK'})`,
     );
+    emitOpenBotEvent({
+      eventType: 'DECISION_RECORDED',
+      summary: `${moleculeId} 门控状态更新为「${STATUS_LABELS[status]}」`,
+      projectId: target.projectId,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -772,6 +964,13 @@ export default function App() {
     showNotice(
       `已${nextLocked ? '锁定' : '解锁'} ${moleculeId} 位点「${site.label}」并写入哈希审计链`,
     );
+    emitOpenBotEvent({
+      eventType: 'SITE_LOCK_UPDATED',
+      summary: `${moleculeId} ${nextLocked ? '锁定' : '解锁'}位点「${site.label}」`,
+      projectId: target.projectId,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -807,6 +1006,13 @@ export default function App() {
     showNotice(
       `${moleculeId} 风险核查项「${riskTitle}」已${nextChecked ? '签章复核' : '撤销复核'}并写入审计链`,
     );
+    emitOpenBotEvent({
+      eventType: 'RISK_VERIFIED',
+      summary: `${moleculeId} 风险核查项「${riskTitle}」已${nextChecked ? '签章复核' : '撤销复核'}`,
+      projectId: activeProject.id,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -845,6 +1051,13 @@ export default function App() {
     setMolecules(nextMolecules);
     persistWorkbench({ molecules: nextMolecules });
     showNotice(`已同步 ${moleculeId} 的 ${pendingCount} 项最新湿实验数据（干湿表与 ADMET 全谱已同步更新）`);
+    emitOpenBotEvent({
+      eventType: 'WET_LAB_SYNCED',
+      summary: `已同步 ${moleculeId} 的 ${pendingCount} 项最新湿实验实测指标`,
+      projectId: target.projectId,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -880,6 +1093,13 @@ export default function App() {
     setMolecules(nextMolecules);
     persistWorkbench({ molecules: nextMolecules });
     showNotice(`已批量更新 ${moleculeIds.length} 个候选分子为「${STATUS_LABELS[status]}」并入库审计`);
+    emitOpenBotEvent({
+      eventType: 'BATCH_DECISION_RECORDED',
+      summary: `批量更新 ${moleculeIds.length} 个候选分子状态为「${STATUS_LABELS[status]}」`,
+      projectId: activeProject.id,
+      moleculeId: moleculeIds[0],
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -963,8 +1183,22 @@ export default function App() {
       showNotice(
         `工单 ${id} 已移交 OpenBot 机器人 (${botHandoff.handoff.assignedBotId}) 接管向 ${payload.croPartner} 外发脱敏邮件与催办${reserveNote}`,
       );
+      emitOpenBotEvent({
+        eventType: 'CRO_TASK_DISPATCHED',
+        summary: `工单 ${id}（${payload.taskType}）已移交 ${botHandoff.handoff.assignedBotId} 外发至 ${payload.croPartner}`,
+        projectId: payload.projectId,
+        moleculeId: payload.moleculeIds[0],
+        traceId: botHandoff.handoff.traceId || ingestRes.audit?.v21Trace?.trace_id,
+      });
     } else {
       showNotice(`实验任务工单 ${id} 已派发至 ${payload.croPartner}${reserveNote}，并留痕于 KnowledgeOS`);
+      emitOpenBotEvent({
+        eventType: 'CRO_TASK_DISPATCHED',
+        summary: `实验工单 ${id}（${payload.taskType}）已派发至 ${payload.croPartner}`,
+        projectId: payload.projectId,
+        moleculeId: payload.moleculeIds[0],
+        traceId: ingestRes.audit?.v21Trace?.trace_id,
+      });
     }
     await refreshKnowledgeState();
     return true;
@@ -990,6 +1224,12 @@ export default function App() {
           ? `已触发 OpenBot Webhook 重试推送（${res.handoff.taskId}）`
           : `OpenBot 机器人 (${res.handoff.assignedBotId}) 已向 ${res.handoff.croPartner} 发送第 ${res.handoff.followUpCount} 次催办邮件`;
     showNotice(label);
+    emitOpenBotEvent({
+      eventType: action === 'cro_ack' ? 'CRO_ACK_RECORDED' : 'CRO_BOT_FOLLOWUP',
+      summary: label,
+      projectId: res.handoff.projectId,
+      traceId: res.handoff.traceId,
+    });
     await refreshKnowledgeState();
   };
 
@@ -1029,6 +1269,13 @@ export default function App() {
     setMolecules(nextMolecules);
     persistWorkbench({ tasks: nextTasks, molecules: nextMolecules });
     showNotice(`工单 ${taskId} 湿实验结果已回流（干湿对照与 ADMET 全谱同步更新），并归档至 KnowledgeOS`);
+    emitOpenBotEvent({
+      eventType: 'CRO_ASSAY_RETURNED',
+      summary: `CRO 工单 ${taskId}（${targetTask.croPartner}）湿实验数据已回流`,
+      projectId: targetTask.projectId,
+      moleculeId: targetTask.moleculeIds[0],
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -1055,6 +1302,13 @@ export default function App() {
     setAnnotations(nextAnnotations);
     persistWorkbench({ annotations: nextAnnotations });
     showNotice(`已发布 ${ann.targetId} 的${ann.role}评审意见并归档至 KnowledgeOS`);
+    emitOpenBotEvent({
+      eventType: 'REVIEW_ANNOTATION_ADDED',
+      summary: `${ann.author} 发布 ${ann.targetId} 评审批注（${ann.tag}）`,
+      projectId: ann.projectId,
+      moleculeId: ann.targetType === 'molecule' ? ann.targetId : undefined,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
   };
 
@@ -1084,6 +1338,12 @@ export default function App() {
     setTppProfiles(nextProfiles);
     persistWorkbench({ tppProfiles: nextProfiles });
     showNotice(`已更新 ${activeProject.code} 管线级 TPP 阈值与 MPO 权重并写入审计链`);
+    emitOpenBotEvent({
+      eventType: 'TPP_PROFILE_UPDATED',
+      summary: `已更新 ${activeProject.code} 管线级 TPP 阈值与 MPO 权重`,
+      projectId: activeProject.id,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
     return true;
   };
@@ -1147,6 +1407,13 @@ export default function App() {
     showNotice(
       `质控批次 ${batchId} 已入库（${validRows.length} 个分子同步更新干湿对照与 ADMET，Z'=${payload.avgZPrime}）`,
     );
+    emitOpenBotEvent({
+      eventType: 'ASSAY_BATCH_IMPORTED',
+      summary: `CRO 质控批次 ${batchId} 入库（${validRows.length} 条，Z'=${payload.avgZPrime}）`,
+      projectId: activeProject.id,
+      moleculeId: molIds[0],
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
     return true;
   };
@@ -1181,6 +1448,13 @@ export default function App() {
     setCompoundBatches(nextBatches);
     persistWorkbench({ compoundBatches: nextBatches });
     showNotice(`已登记实体批次 ${lotId}（${payload.availableMg} mg · HPLC ${payload.purityPct}%）并写入审计链`);
+    emitOpenBotEvent({
+      eventType: 'COMPOUND_BATCH_REGISTERED',
+      summary: `已登记 ${payload.moleculeId} 实体批次 ${lotId}（${payload.availableMg} mg）`,
+      projectId: activeProject.id,
+      moleculeId: payload.moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
     return true;
   };
@@ -1205,6 +1479,12 @@ export default function App() {
     showNotice(
       `21 CFR Part 11 双人复核通过：${sigId} 已由 ${updated.coSignerActor} 签章批准（SHA-256: ${updated.coSignHash?.slice(0, 10)}…）`,
     );
+    emitOpenBotEvent({
+      eventType: 'COMPLIANCE_COSIGN_APPROVED',
+      summary: `21 CFR Part 11 双人复核通过：${sigId} 已由 ${updated.coSignerActor} 签章批准`,
+      projectId: updated.projectId,
+      moleculeId: updated.moleculeId,
+    });
     await refreshKnowledgeState();
     return true;
   };
@@ -1242,6 +1522,12 @@ export default function App() {
     showNotice(
       `主动学习重训完成：已发布 ${simulated.newRound.modelVersion}（RMSE 收敛至 ${simulated.newRound.potencyRmse} log，管线不确定度同步更新）`,
     );
+    emitOpenBotEvent({
+      eventType: 'ACTIVE_LEARNING_RETRAINED',
+      summary: `主动学习重训发布 ${simulated.newRound.modelVersion}（RMSE ${simulated.newRound.potencyRmse} log）`,
+      projectId: activeProject.id,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+    });
     await refreshKnowledgeState();
     return true;
   };
@@ -1266,9 +1552,24 @@ export default function App() {
 
     if (decision === 'reject') {
       showNotice(`已驳回数字人提案 ${proposal.proposalId}（已写入防篡改审计链）`);
+      emitOpenBotEvent({
+        eventType: 'AGENT_PROPOSAL_REJECTED',
+        summary: `科学家已驳回数字人提案 ${proposal.proposalId}（${proposal.title}）`,
+        projectId: proposal.projectId,
+        moleculeId: proposal.moleculeIds[0],
+        traceId: res.proposal?.traceId ?? proposal.traceId,
+      });
       await refreshKnowledgeState();
       return;
     }
+
+    emitOpenBotEvent({
+      eventType: 'AGENT_PROPOSAL_APPROVED',
+      summary: `科学家已批准执行数字人提案 ${proposal.proposalId}（${proposal.title}）`,
+      projectId: proposal.projectId,
+      moleculeId: proposal.moleculeIds[0],
+      traceId: res.proposal?.traceId ?? proposal.traceId,
+    });
 
     const payload = proposal.actionPayload ?? {};
     if (proposal.proposalType === 'retrain_trigger') {
@@ -1349,6 +1650,13 @@ export default function App() {
     showNotice(
       `AI4S 作业 ${res.job.jobId} (${res.job.engineName}) 已完成，并自动发布事件 ${res.event?.eventId ?? ''} 通知 OpenBot 数字人`,
     );
+    emitOpenBotEvent({
+      eventType: 'AI4S_JOB_COMPLETED',
+      summary: `AI4S 作业 ${res.job.jobId}（${res.job.engineName}）已完成`,
+      projectId: activeProject.id,
+      moleculeId: moleculeIds[0],
+      traceId: res.event?.traceId ?? res.job.traceId,
+    });
     await refreshKnowledgeState();
   };
 
@@ -1362,6 +1670,13 @@ export default function App() {
     showNotice(
       `全自动巡检完成：${res.job.engineName} → 事件 ${res.event?.eventId ?? ''} → 数字人已提交待审提案 ${res.proposal.proposalId}`,
     );
+    emitOpenBotEvent({
+      eventType: 'AUTONOMOUS_CYCLE_COMPLETED',
+      summary: `自动巡检完成：${res.job.engineName} → 生成待审提案 ${res.proposal.proposalId}`,
+      projectId: activeProject.id,
+      moleculeId: res.proposal.moleculeIds[0],
+      traceId: res.event?.traceId ?? res.proposal.traceId,
+    });
     await refreshKnowledgeState();
   };
 
