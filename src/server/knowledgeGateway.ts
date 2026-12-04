@@ -319,6 +319,9 @@ export class KnowledgeGateway {
     this.storagePath = storagePath;
     this.tenantId = process.env.KNOWLEDGE_SDK_TENANT_ID?.trim() || 'pharma-demo-tenant';
     this.liveBaseUrl = this.sanitizeBaseUrl(process.env.KNOWLEDGE_SDK_BASE_URL);
+    if (this.liveBaseUrl) {
+      this.mode = 'live';
+    }
     this.hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || null;
     this.croBotWebhookUrl = this.sanitizeBaseUrl(process.env.OPENBOT_CRO_BOT_WEBHOOK_URL);
     this.croBotId = process.env.OPENBOT_CRO_BOT_ID?.trim() || 'openbot-cro-coordinator';
@@ -1366,6 +1369,60 @@ export class KnowledgeGateway {
     };
   }
 
+  public recordSodWriteBlocked(params: {
+    spaceIdOrProjectId?: string;
+    actor: string;
+    role?: string;
+    action: string;
+    targetId?: string;
+    message?: string;
+    traceId?: string;
+  }) {
+    const space = params.spaceIdOrProjectId
+      ? this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId)
+      : undefined;
+    const spaceId = space?.spaceId ?? 'SPC-KRAS-G12D';
+    const projectId = space?.projectId ?? 'PRJ-KRAS-G12D';
+    const safeRole = params.role || 'QA 合规官';
+    const message =
+      params.message ||
+      `职责分离 (SoD) 拦截：${safeRole} 处于只读合规核查模式，禁止执行 ${params.action}。`;
+    const audit = this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: safeRole,
+      eventType: 'SOD_WRITE_BLOCKED_403',
+      httpStatus: 403,
+      targetId: params.targetId || params.action,
+      summary: `HTTP 403 SoD 只读拦截 (${safeRole})：${params.action}`,
+      snapshotRef: `${spaceId} · SOD-READONLY-403`,
+      traceId: params.traceId,
+      purpose: 'qa_sod_guard',
+      policyDecision: 'DENY_AUTH_403',
+      securityEvent: true,
+    });
+    return {
+      status: 403 as const,
+      body: {
+        error: 'SOD_READ_ONLY_QA',
+        code: 403,
+        securityEventSchema: 'ks_v7_security_event',
+        message,
+        audit,
+      },
+    };
+  }
+
+  public isQaForbiddenMcpTool(toolName: string): boolean {
+    return (
+      toolName === 'draft_cro_dispatch' ||
+      toolName === 'report_cro_bot_followup' ||
+      toolName === 'submit_agent_proposal' ||
+      toolName === 'submit_ai4s_compute_job'
+    );
+  }
+
   public enqueueOutbox(params: {
     idempotencyKey?: string;
     v2Path: string;
@@ -1801,20 +1858,29 @@ export class KnowledgeGateway {
         `已向 ${handoff.emailDraft.toHint} 发送工单 ${handoff.taskId} 催办邮件，提醒在 ${handoff.dueDate} 前回传质控测定表。`;
     } else if (params.action === 'retry_webhook' && this.croBotWebhookUrl) {
       try {
+        const retryTraceId = params.traceId || handoff.traceId;
         const bodyStr = JSON.stringify({
           event: 'nexpharma.cro_dispatch.retry',
           handoffId: handoff.handoffId,
           taskId: handoff.taskId,
           emailDraft: handoff.emailDraft,
-          traceId: params.traceId || handoff.traceId,
+          traceId: retryTraceId,
         });
+        const retryHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-OpenBot-Bot-Id': handoff.assignedBotId,
+          'X-Trace-Id': retryTraceId,
+          'Idempotency-Key': `cro-handoff-retry-${handoff.taskId}-${handoff.timeline.length + 1}`,
+        };
+        if (this.hmacSecret) {
+          retryHeaders['X-NexPharma-Signature'] = crypto
+            .createHmac('sha256', this.hmacSecret)
+            .update(bodyStr, 'utf8')
+            .digest('hex');
+        }
         const res = await fetch(this.croBotWebhookUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-OpenBot-Bot-Id': handoff.assignedBotId,
-            'X-Trace-Id': params.traceId || handoff.traceId,
-          },
+          headers: retryHeaders,
           body: bodyStr,
           signal: AbortSignal.timeout(5000),
         });
@@ -2906,6 +2972,20 @@ export class KnowledgeGateway {
       (e) => e.eventType === 'CITATION_VERIFIED',
     ).length;
 
+    const spaceEventHashesVerified = auditData.events.every((evt) => {
+      const canonical = [
+        evt.prevHash,
+        evt.eventId,
+        evt.spaceId,
+        evt.eventType,
+        evt.httpStatus,
+        evt.targetId,
+        evt.summary,
+        evt.timestamp,
+      ].join('|');
+      return sha256Hex(canonical) === evt.entryHash;
+    });
+
     const bundleCore = {
       schemaVersion: 'KnowledgeOS-GxP-SoD-Export/v2.2',
       tenantId: this.tenantId,
@@ -2914,6 +2994,12 @@ export class KnowledgeGateway {
       ipRedactionApplied: maskConfidentialIp,
       space,
       chainValid: auditData.chainValid,
+      chainScope: space ? 'space_filtered_from_global_ledger' : 'global_ledger',
+      globalAuditCount: auditData.totalCount,
+      spaceEventHashesVerified,
+      prevHashContinuityNote: space
+        ? '当前导出包按管线空间从全局 SHA-256 账本切片，跨空间事件交错会导致相邻事件 prevHash 存在跨空间跳跃；请以 global chainValid、逐条 entryHash 与整包 bundleSha256 为完整性依据。'
+        : '当前导出包为全量全局 SHA-256 账本，所有相邻事件 prevHash 严格连续。',
       securitySummary: {
         totalAuditEvents: auditData.events.length,
         governedAssetCount: filteredAssets.length,
@@ -3231,6 +3317,7 @@ export class KnowledgeGateway {
     actor: string;
     role: string;
     molecules?: MoleculeCandidate[];
+    traceId?: string;
   }) {
     const { toolName, args, actor, role } = params;
     const moleculePool =
@@ -3240,9 +3327,29 @@ export class KnowledgeGateway {
     const moleculeId = typeof args.moleculeId === 'string' ? args.moleculeId : 'MF-108';
     const mol = moleculePool.find((m) => m.id === moleculeId) || moleculePool[0];
     const space = this.getSpaceByProjectOrSpaceId(
-      typeof args.spaceId === 'string' ? args.spaceId : mol.projectId,
+      typeof args.spaceId === 'string'
+        ? args.spaceId
+        : typeof args.projectId === 'string'
+          ? args.projectId
+          : mol.projectId,
     );
     const spaceId = space?.spaceId || 'SPC-KRAS-G12D';
+
+    if (role === 'QA 合规官' && this.isQaForbiddenMcpTool(toolName)) {
+      const blocked = this.recordSodWriteBlocked({
+        spaceIdOrProjectId: spaceId,
+        actor,
+        role,
+        action: `MCP:${toolName}`,
+        targetId: `${toolName}:${moleculeId}`,
+        message: `职责分离 (SoD) 拦截：QA 合规官禁止调用写/提案/算力类 MCP 工具 (${toolName})。`,
+        traceId: params.traceId,
+      });
+      return {
+        status: blocked.status,
+        body: blocked.body as Record<string, unknown>,
+      };
+    }
 
     let result: Record<string, unknown>;
 

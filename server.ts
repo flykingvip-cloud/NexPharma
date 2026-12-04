@@ -437,10 +437,15 @@ async function startServer() {
       return;
     }
     if (role === 'QA 合规官') {
-      res.status(403).json({
-        error: 'SOD_READ_ONLY_QA',
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/integration/openbot/cro-handoffs',
         message: 'QA 合规官处于只读职责分离模式，禁止触发 CRO 外协机器人派单。',
+        traceId,
       });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
 
@@ -511,10 +516,16 @@ async function startServer() {
     const traceId = getTraceId(req);
 
     if (role === 'QA 合规官') {
-      res.status(403).json({
-        error: 'SOD_READ_ONLY_QA',
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `POST /api/integration/openbot/cro-handoffs/${handoffId}/followup(${action})`,
+        targetId: handoffId,
         message: 'QA 合规官为只读职责分离角色，不可修改外协跟进状态。',
+        traceId,
       });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
 
@@ -612,7 +623,18 @@ async function startServer() {
       return;
     }
     if (role === 'QA 合规官') {
-      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官只读模式，不可手动派发研发领域事件。' });
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId:
+          typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+            ? req.body.projectId.trim()
+            : 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/integration/openbot/events/emit',
+        message: 'QA 合规官只读模式，不可手动派发研发领域事件。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
     const validEvents = new Set<DomainEventType>([
@@ -702,6 +724,21 @@ async function startServer() {
       res.status(denied.status).json(denied.body);
       return;
     }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId:
+          typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+            ? req.body.projectId.trim()
+            : 'PRJ-KRAS-G12D',
+        actor: getActor(req),
+        role,
+        action: 'POST /api/integration/openbot/proposals',
+        message: 'QA 合规官只读职责分离模式，禁止提交研发业务提案。',
+        traceId: getTraceId(req),
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
     const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const rationale = typeof req.body?.rationale === 'string' ? req.body.rationale.trim() : '';
@@ -773,7 +810,16 @@ async function startServer() {
       return;
     }
     if (role === 'QA 合规官') {
-      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官处于只读核查模式，禁止审批执行研发数字人提案。' });
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `POST /api/integration/openbot/proposals/${req.params.proposalId}/review`,
+        targetId: String(req.params.proposalId || ''),
+        message: 'QA 合规官处于只读核查模式，禁止审批执行研发数字人提案。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
     const decision = req.body?.decision;
@@ -832,7 +878,18 @@ async function startServer() {
       return;
     }
     if (role === 'QA 合规官') {
-      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官只读模式，禁止发起 AI4S 计算作业。' });
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId:
+          typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+            ? req.body.projectId.trim()
+            : 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/ai4s/jobs',
+        message: 'QA 合规官只读模式，禁止发起 AI4S 计算作业。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
     const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
@@ -885,11 +942,31 @@ async function startServer() {
   app.post('/api/integration/openbot/autonomous-cycle', async (req, res) => {
     const actor = getActor(req);
     const role = getRole(req);
-    if (role === '外部 CRO' || role === 'QA 合规官') {
-      res.status(403).json({ error: 'ROLE_FORBIDDEN', message: '当前只读/外部角色无权启动全自动数字人巡检。' });
+    const traceId = getTraceId(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : 'PRJ-KRAS-G12D';
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId,
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/integration/openbot/autonomous-cycle',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
       return;
     }
-    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : 'PRJ-KRAS-G12D';
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        action: 'POST /api/integration/openbot/autonomous-cycle',
+        message: 'QA 合规官处于只读职责分离模式，禁止启动全自动数字人巡检与写入。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
     const result = await knowledgeGateway.runAutonomousBotCycle({
       projectId,
       molecules: workbenchStore.getState().molecules,
@@ -957,10 +1034,15 @@ async function startServer() {
     }
 
     if (role === 'QA 合规官') {
-      res.status(403).json({
-        error: 'SOD_READ_ONLY_QA',
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: safeDecodeHeader(req.header('X-Pipeline-Id')) || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'PUT /api/nexpharma/state',
         message: 'QA 合规官为只读职责分离角色，禁止修改研发工作台业务数据。',
+        traceId,
       });
+      res.status(blocked.status).json(blocked.body);
       return;
     }
 
@@ -1755,6 +1837,7 @@ async function startServer() {
       actor,
       role,
       molecules,
+      traceId,
     });
     res.status(result.status).json(result.body);
   });
@@ -1886,14 +1969,17 @@ async function startServer() {
         actor,
         role,
         molecules,
+        traceId,
       });
       if (invokeRes.status !== 200) {
+        const rpcCode = invokeRes.status === 403 || invokeRes.status === 409 ? -32003 : -32602;
         res.status(invokeRes.status).json({
           jsonrpc: '2.0',
           id: rpcId,
           error: {
-            code: -32602,
+            code: rpcCode,
             message: (invokeRes.body as { message?: string }).message || 'Tool execution failed',
+            data: invokeRes.body,
           },
         });
         return;

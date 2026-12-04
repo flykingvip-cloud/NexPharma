@@ -878,5 +878,97 @@ test('OpenBot 5+5 digital worker catalog and 11-MCP permission matrix match Know
   assert.equal(bundle.personal_copilot_templates.length, 5);
 });
 
+test('Four-repo contract alignment: CRO retry_webhook HMAC+Idempotency-Key, MCP QA SoD 403 audit, and space-filtered bundle chain metadata', async () => {
+  const prevSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+  const prevWebhook = process.env.OPENBOT_CRO_BOT_WEBHOOK_URL;
+  const origFetch = globalThis.fetch;
+
+  process.env.KNOWLEDGE_SDK_HMAC_SECRET = 'nexpharma-live-shared-hmac-secret-32chars-min';
+  process.env.OPENBOT_CRO_BOT_WEBHOOK_URL = 'https://openbot.internal.test/webhooks/cro-coordinator';
+
+  const capturedHeaders: Array<Record<string, string>> = [];
+  const capturedBodies: string[] = [];
+
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    capturedHeaders.push((init?.headers || {}) as Record<string, string>);
+    capturedBodies.push(typeof init?.body === 'string' ? init.body : '');
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const gw = new KnowledgeGateway(null);
+
+    // 1. Trigger CRO retry_webhook -> verify X-NexPharma-Signature & Idempotency-Key
+    const firstHandoffId = gw.listCroHandoffs()[0]?.handoffId;
+    assert.ok(firstHandoffId);
+    const retryRes = await gw.triggerCroBotFollowUp({
+      handoffId: firstHandoffId,
+      action: 'retry_webhook',
+      actor: '陈明远 博士',
+      role: '药物化学',
+      traceId: 'trc_retry_sig_01',
+    });
+    assert.equal(retryRes.status, 200);
+    assert.equal(capturedHeaders.length, 1);
+    assert.ok(capturedHeaders[0]['Idempotency-Key']?.startsWith('cro-handoff-retry-'));
+    assert.ok(capturedHeaders[0]['X-NexPharma-Signature']);
+    const crypto = await import('node:crypto');
+    const expectedSig = crypto
+      .createHmac('sha256', process.env.KNOWLEDGE_SDK_HMAC_SECRET)
+      .update(capturedBodies[0], 'utf8')
+      .digest('hex');
+    assert.equal(capturedHeaders[0]['X-NexPharma-Signature'], expectedSig);
+
+    // 2. QA SoD blocks write/proposal/compute MCP tools & records SOD_WRITE_BLOCKED_403
+    for (const toolName of [
+      'draft_cro_dispatch',
+      'report_cro_bot_followup',
+      'submit_agent_proposal',
+      'submit_ai4s_compute_job',
+    ]) {
+      const blocked = gw.invokeMcpTool({
+        toolName,
+        args: { projectId: 'PRJ-KRAS-G12D', moleculeId: 'MF-108' },
+        actor: '赵谨言 (QA)',
+        role: 'QA 合规官',
+        traceId: `trc_qa_${toolName}`,
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal((blocked.body as { error: string }).error, 'SOD_READ_ONLY_QA');
+      assert.equal(
+        (blocked.body as { securityEventSchema: string }).securityEventSchema,
+        'ks_v7_security_event',
+      );
+    }
+
+    // QA still allowed to invoke read-only MCP tool
+    const allowedQa = gw.invokeMcpTool({
+      toolName: 'verify_fto_and_sop',
+      args: { spaceId: 'SPC-KRAS-G12D', query: 'MF-108' },
+      actor: '赵谨言 (QA)',
+      role: 'QA 合规官',
+    });
+    assert.equal(allowedQa.status, 200);
+
+    // 3. Single-space compliance export carries explicit space_filtered_from_global_ledger metadata
+    const spaceBundle = gw.exportComplianceBundle('SPC-KRAS-G12D', { viewerRole: 'QA 合规官' });
+    assert.equal(spaceBundle.chainValid, true);
+    assert.equal(spaceBundle.chainScope, 'space_filtered_from_global_ledger');
+    assert.equal(spaceBundle.spaceEventHashesVerified, true);
+    assert.ok(spaceBundle.globalAuditCount >= spaceBundle.auditEvents.length);
+
+    const globalBundle = gw.exportComplianceBundle(undefined, { viewerRole: 'QA 合规官' });
+    assert.equal(globalBundle.chainScope, 'global_ledger');
+    assert.equal(gw.verifyAuditChain().valid, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevSecret === undefined) delete process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+    else process.env.KNOWLEDGE_SDK_HMAC_SECRET = prevSecret;
+    if (prevWebhook === undefined) delete process.env.OPENBOT_CRO_BOT_WEBHOOK_URL;
+    else process.env.OPENBOT_CRO_BOT_WEBHOOK_URL = prevWebhook;
+  }
+});
+
+
 
 
