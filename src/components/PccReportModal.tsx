@@ -129,7 +129,7 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
 
   const buildMarkdownReport = (): string => {
     const lines: string[] = [
-      `# PCC 候选化合物决策与 Pre-IND 证据评审报告`,
+      `# 灵犀药枢-NexPharma · PCC 候选化合物决策与 Pre-IND 证据评审报告`,
       ``,
       `- **候选分子**：\`${molecule.id}\` — ${molecule.name}`,
       `- **研发管线**：${project.code} · ${project.name}（${project.indication}）`,
@@ -280,7 +280,7 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
 </style>
 </head>
 <body>
-  <h1>晶衡药研 BioNexus · PCC 候选化合物决策与 Pre-IND 证据报告</h1>
+  <h1>灵犀药枢-NexPharma · PCC 候选化合物决策与 Pre-IND 证据报告</h1>
   <div class="meta">${escapeHtml(project.code)} · ${escapeHtml(project.name)} · 空间 ${escapeHtml(
       spaceId,
     )} · 导出时间 ${escapeHtml(generatedAt)} · 导出人 ${escapeHtml(identity.actor)} (${escapeHtml(
@@ -646,7 +646,7 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
               onClick={() =>
                 triggerDownload(
                   buildMarkdownReport(),
-                  `BioNexus-PCC-Report-${molecule.id}.md`,
+                  `NexPharma-PCC-Report-${molecule.id}.md`,
                   'text/markdown;charset=utf-8',
                   'Markdown 评审报告 (.md)',
                 )
@@ -661,7 +661,7 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
               onClick={() =>
                 triggerDownload(
                   buildPrintableHtml(),
-                  `BioNexus-PCC-Report-${molecule.id}.html`,
+                  `NexPharma-PCC-Report-${molecule.id}.html`,
                   'text/html;charset=utf-8',
                   '可打印临床评审报告 (.html)',
                 )

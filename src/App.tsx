@@ -352,7 +352,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `BioNexus-GxP-Audit-${activeSpaceId}-${Date.now()}.json`;
+      a.download = `NexPharma-GxP-Audit-${activeSpaceId}-${Date.now()}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -388,7 +388,7 @@ export default function App() {
       setElectronicSignatures(res.state.electronicSignatures ?? INITIAL_ELECTRONIC_SIGNATURES);
       setDmtaRounds(res.state.dmtaRounds ?? DMTA_ROUNDS);
       await refreshKnowledgeState();
-      showNotice('已恢复 BioNexus 工作台与 KnowledgeOS 审计链至初始演示基线');
+      showNotice('已恢复 灵犀药枢-NexPharma 工作台与 KnowledgeOS 审计链至初始演示基线');
     } catch {
       showNotice('重置基线数据失败', 'error');
     }
@@ -1017,7 +1017,7 @@ export default function App() {
             onClick={() => setActiveView('overview')}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-sky-800 transition-colors"
           >
-            晶衡药研
+            灵犀药枢-NexPharma
           </button>
 
           {/* Zone 2: 5 concise single-line text nav links */}

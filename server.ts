@@ -409,11 +409,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`BioNexus server running on http://0.0.0.0:${PORT}`);
+    console.log(`NexPharma server running on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start BioNexus server:', err);
+  console.error('Failed to start NexPharma server:', err);
   process.exit(1);
 });

@@ -1,6 +1,6 @@
 {
-  "name": "晶衡药研 BioNexus — AI 创新药化合物发现平台",
-  "description": "OpenBot × KnowledgeOS × BioNexus 三方融合 AI 创新药化合物发现平台，涵盖管线漏斗、候选分子多维对比、100vh 三栏分子证据舱、KnowledgeOS /v2/* 知识核验与合规冻结、DMTA 演化溯源及 MCP 双脑协同。",
+  "name": "灵犀药枢-NexPharma — AI 创新药化合物发现平台",
+  "description": "OpenBot × KnowledgeOS × NexPharma 三方融合 AI 创新药化合物发现平台，涵盖管线漏斗、候选分子多维对比、100vh 三栏分子证据舱、KnowledgeOS /v2/* 知识核验与合规冻结、DMTA 演化溯源及 MCP 双脑协同。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

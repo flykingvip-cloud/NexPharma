@@ -278,7 +278,7 @@ export const ResearchCopilotDrawer: React.FC<ResearchCopilotDrawerProps> = ({
         <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-900">
-              跨系统 MCP 协同编排（KnowledgeOS 知识工具 + BioNexus 科学工具）
+              跨系统 MCP 协同编排（KnowledgeOS 知识工具 + NexPharma 科学工具）
             </span>
             <div className="flex items-center gap-1.5">
               <label htmlFor="copilot-peer-select" className="text-slate-500">
@@ -396,7 +396,7 @@ export const ResearchCopilotDrawer: React.FC<ResearchCopilotDrawerProps> = ({
                 双脑科研副驾已就绪（权限边界：{identity.actor} / {spaceId}）
               </div>
               <p className="leading-relaxed">
-                点击上方「对比 + FTO + 预填单」，副驾将在同一套 OpenBot 身份上下文下依次调用 BioNexus 候选对比工具、KnowledgeOS 句级引用核验工具与 CRO 工单起草工具，所有调用均实时写入 SHA-256 哈希审计链。
+                点击上方「对比 + FTO + 预填单」，副驾将在同一套 OpenBot 身份上下文下依次调用 NexPharma 候选对比工具、KnowledgeOS 句级引用核验工具与 CRO 工单起草工具，所有调用均实时写入 SHA-256 哈希审计链。
               </p>
             </div>
           ) : (

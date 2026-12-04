@@ -248,7 +248,7 @@ export class KnowledgeGateway {
         tenant_id: this.tenantId,
         space_id: params.spaceId,
         actor: params.actor,
-        agent: params.agent || 'bionexus-workbench',
+        agent: params.agent || 'nexpharma-workbench',
         purpose: params.purpose || 'pharma_rd_governance',
         request_id: requestId,
         policy_decision: params.policyDecision || 'ALLOW',
@@ -448,7 +448,7 @@ export class KnowledgeGateway {
       'X-KB-Nonce': nonce,
       'X-Tenant-Id': this.tenantId,
       'X-Request-Id': requestId,
-      'x-kb-agent': 'bionexus-workbench',
+      'x-kb-agent': 'nexpharma-workbench',
       'x-kb-purpose': 'pharma_rd_execution',
     };
     if (this.hmacSecret) {
@@ -960,19 +960,19 @@ export class KnowledgeGateway {
     return [
       {
         name: 'get_molecule_evidence',
-        source: 'BioNexus',
+        source: 'NexPharma',
         description: '查询候选分子的 2D/3D 结合证据、ADMET 置信区间与当前门控状态',
         inputSchema: { moleculeId: 'string' },
       },
       {
         name: 'query_dmta_deviation',
-        source: 'BioNexus',
+        source: 'NexPharma',
         description: '计算候选分子所有指标的干湿实验偏差倍数，识别需触发主动学习重训的高偏差项',
         inputSchema: { moleculeId: 'string' },
       },
       {
         name: 'compare_candidates',
-        source: 'BioNexus',
+        source: 'NexPharma',
         description: '对比两个候选分子的帕累托评分、IC50、可合成性与 FTO 风险差异',
         inputSchema: { moleculeIds: 'string[]' },
       },
@@ -984,7 +984,7 @@ export class KnowledgeGateway {
       },
       {
         name: 'draft_cro_dispatch',
-        source: 'BioNexus + KnowledgeOS',
+        source: 'NexPharma + KnowledgeOS',
         description: '结合干湿缺口与 SOP 要求自动生成 CRO 湿实验验证方案与预填派发单参数',
         inputSchema: { moleculeId: 'string', spaceId: 'string' },
       },

@@ -1,10 +1,10 @@
-# 晶衡药研 BioNexus — AI 创新药化合物发现平台
+# 灵犀药枢-NexPharma — AI 创新药化合物发现平台
 
-面向 AI 驱动创新药研发的垂直科研执行工作台，遵循 **OpenBot × KnowledgeOS × BioNexus 三方融合架构（总览-02D）**：
+面向 AI 驱动创新药研发的垂直科研执行工作台，遵循 **OpenBot × KnowledgeOS × NexPharma 三方融合架构（总览-02D）**：
 
 - **OpenBot 工作台**：承接企业统一 SSO 身份、`pharma_rd` 行业模块挂载与双脑科研副驾编排。
 - **KnowledgeOS (`knowledge-sdk`)**：承接管线级 `Space/KB` 隔离、专利 FTO/内部 SOP 检索、句级引用核验 (`citations:verify`)、申报期合规只读冻结 (`:freeze` → HTTP `409 SPACE_COMPLIANCE_FROZEN`) 与 SHA-256 哈希链审计真相源。
-- **BioNexus（本项目）**：聚焦结构化科学数据与 DMTA 执行闭环（管线漏斗、候选分子多维帕累托筛选、100vh 三栏分子证据舱、2D/3D 口袋与位点锁定、逆合成路线、LIMS/CRO 工单回流与 MCP 科学工具）。
+- **灵犀药枢-NexPharma（本项目）**：聚焦结构化科学数据与 DMTA 执行闭环（管线漏斗、候选分子多维帕累托筛选、100vh 三栏分子证据舱、2D/3D 口袋与位点锁定、逆合成路线、LIMS/CRO 工单回流与 MCP 科学工具）。
 
 ## 核心功能模块
 

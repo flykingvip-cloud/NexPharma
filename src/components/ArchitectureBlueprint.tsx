@@ -81,7 +81,7 @@ const TRILATERAL_MAPPING = [
     contract: 'POST /v2/retrieval:search · /v2/citations:verify · /v2/assets · :freeze',
   },
   {
-    pillar: 'BioNexus (晶衡药研)',
+    pillar: '灵犀药枢-NexPharma',
     role: '垂直化合物发现引擎 + 科学家专属科研执行工作台',
     boundary: '聚焦 2D/3D 口袋、干湿 CI、ADMET UQ、逆合成与 DMTA 血缘；不另建企业账号或孤立审计库，核心动作封装为 MCP 工具。',
     contract: 'MCP: get_molecule_evidence · query_dmta_deviation · draft_cro_dispatch',
@@ -143,7 +143,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3 pb-4 border-b border-slate-200">
           <div>
             <div className="text-xs text-slate-500 font-mono">
-              总览-02D · OpenBot × KnowledgeOS × BioNexus 三方铁三角集成架构
+              总览-02D · OpenBot × KnowledgeOS × NexPharma 三方铁三角集成架构
             </div>
             <h1 className="text-xl font-semibold text-slate-900 mt-0.5">
               三方融合边界契约与双脑 MCP 工具实测台
@@ -246,7 +246,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
         </div>
       </section>
 
-      {/* Original BioNexus 5-Layer Module Topology */}
+      {/* Original NexPharma 5-Layer Module Topology */}
       <section className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3 pb-4 border-b border-slate-200">
           <div>
@@ -254,7 +254,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
               四层纵向技术分层 + 一条横向治理/可观测总线 · 点击节点检视与 KnowledgeOS / OpenBot 的映射契约
             </div>
             <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
-              BioNexus 模块拓扑与数据契约检视器
+              NexPharma 模块拓扑与数据契约检视器
             </h2>
           </div>
           <div className="text-xs text-slate-600 font-mono">
