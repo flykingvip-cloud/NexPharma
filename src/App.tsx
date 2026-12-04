@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Cpu, Lock, MessageSquareText, ShieldCheck, X } from 'lucide-react';
+import { Bot, Cpu, Lock, MessageSquareText, ShieldCheck, X } from 'lucide-react';
 import {
   ARCHITECTURE_MODULES,
   DMTA_ROUNDS,
@@ -46,9 +46,15 @@ import {
 } from './utils/discoveryLogic';
 import {
   knowledgeClient,
+  type AgentProposalRecord,
+  type Ai4sComputeJob,
+  type Ai4sModelTaskType,
+  type AutomationSummary,
   type GatewayMode,
   type HashChainedAuditEvent,
   type KnowledgeAssetHit,
+  type NexPharmaDomainEvent,
+  type OpenBotCroHandoff,
   type OpenBotIdentity,
   type PipelineSpaceState,
 } from './services/knowledgeClient';
@@ -60,8 +66,10 @@ import { ArchitectureBlueprint } from './components/ArchitectureBlueprint';
 import { DispatchDrawer, type DispatchDraftPayload } from './components/DispatchDrawer';
 import { AuditDrawer } from './components/AuditDrawer';
 import { ResearchCopilotDrawer } from './components/ResearchCopilotDrawer';
+import { AgentAutomationDrawer } from './components/AgentAutomationDrawer';
 import { AssayImportModal } from './components/AssayImportModal';
 import { PccReportModal } from './components/PccReportModal';
+import { CroPortalView } from './components/CroPortalView';
 
 const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'overview', label: '管线全景' },
@@ -91,6 +99,20 @@ const OPENBOT_PROFILES: OpenBotIdentity[] = [
     industryModule: 'pharma_rd',
     readOnlyQa: true,
   },
+  {
+    actor: '周明哲 (TYK2 专项)',
+    role: '计算化学',
+    tenantId: 'pharma-demo-tenant',
+    industryModule: 'pharma_rd',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  },
+  {
+    actor: '药明康德 CRO 协作者',
+    role: '外部 CRO',
+    tenantId: 'pharma-demo-tenant',
+    industryModule: 'pharma_rd',
+    croPartner: '药明康德',
+  },
 ];
 
 function nowTimestamp(): string {
@@ -107,6 +129,7 @@ const VALID_OPENBOT_ROLES: OpenBotIdentity['role'][] = [
   '毒理',
   '项目负责人',
   'QA 合规官',
+  '外部 CRO',
 ];
 
 function sanitizeOpenBotIdentity(raw: {
@@ -235,6 +258,11 @@ export default function App() {
   const [auditEvents, setAuditEvents] = useState<HashChainedAuditEvent[]>([]);
   const [chainValid, setChainValid] = useState<boolean>(true);
   const [assets, setAssets] = useState<KnowledgeAssetHit[]>([]);
+  const [croHandoffs, setCroHandoffs] = useState<OpenBotCroHandoff[]>([]);
+  const [agentProposals, setAgentProposals] = useState<AgentProposalRecord[]>([]);
+  const [ai4sJobs, setAi4sJobs] = useState<Ai4sComputeJob[]>([]);
+  const [domainEvents, setDomainEvents] = useState<NexPharmaDomainEvent[]>([]);
+  const [automationSummary, setAutomationSummary] = useState<AutomationSummary | null>(null);
 
   const [dispatchOpen, setDispatchOpen] = useState<boolean>(false);
   const [dispatchInitIds, setDispatchInitIds] = useState<string[]>(['MF-108']);
@@ -243,12 +271,16 @@ export default function App() {
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState<boolean>(false);
   const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
+  const [automationOpen, setAutomationOpen] = useState<boolean>(false);
   const [assayImportOpen, setAssayImportOpen] = useState<boolean>(false);
   const [pccReportOpen, setPccReportOpen] = useState<boolean>(false);
   const [freezeModalOpen, setFreezeModalOpen] = useState<boolean>(false);
   const [freezeReasonDraft, setFreezeReasonDraft] = useState<string>(
     'MF-108 进入 PCC 锁定与 IND 申报核查窗口，冻结管线空间核心证据',
   );
+  const [stepUpConfirmed, setStepUpConfirmed] = useState<boolean>(false);
+  const [stepUpMeaning, setStepUpMeaning] = useState<string>('药化/项目负责人合规冻结审批');
+  const [pipelineAclBlocked, setPipelineAclBlocked] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; tone: 'default' | 'error' } | null>(null);
 
   const activeProject =
@@ -307,22 +339,44 @@ export default function App() {
     async (targetSpaceId?: string) => {
       try {
         const sid = targetSpaceId ?? activeSpaceId;
-        const [statusRes, auditRes, assetsRes] = await Promise.all([
-          knowledgeClient.getStatus(),
-          knowledgeClient.listAuditEvents(sid),
-          knowledgeClient.listAssets(sid),
-        ]);
+        const statusRes = await knowledgeClient.getStatus();
         setGatewayMode(statusRes.mode);
         setLiveConfigured(statusRes.liveConfigured);
         setSpaces(statusRes.spaces);
+
+        if (identity.role === '外部 CRO') {
+          const croRes = await knowledgeClient.listCroHandoffs(identity);
+          setCroHandoffs(croRes.handoffs);
+          setPipelineAclBlocked(null);
+          return;
+        }
+
+        const [auditRes, assetsRes, croRes, proposalsRes, ai4sRes, eventsRes] = await Promise.all([
+          knowledgeClient.listAuditEvents(sid, identity),
+          knowledgeClient.listAssets(sid, identity),
+          knowledgeClient.listCroHandoffs(identity),
+          knowledgeClient.listAgentProposals(identity, activeProjectId),
+          knowledgeClient.listAi4sJobs(identity, activeProjectId),
+          knowledgeClient.listDomainEvents(identity, activeProjectId),
+        ]);
         setAuditEvents(auditRes.events);
         setChainValid(auditRes.chainValid);
         setAssets(assetsRes.assets);
-      } catch {
-        // Keep UI responsive even if backend is restarting
+        setCroHandoffs(croRes.handoffs);
+        setAgentProposals(proposalsRes.proposals);
+        setAi4sJobs(ai4sRes.jobs);
+        setDomainEvents(eventsRes.events);
+        setAutomationSummary(proposalsRes.summary);
+        setPipelineAclBlocked(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('跨管线') || msg.includes('授权') || msg.includes('外部 CRO')) {
+          setPipelineAclBlocked(msg);
+          setAssets([]);
+        }
       }
     },
-    [activeSpaceId],
+    [activeSpaceId, activeProjectId, identity],
   );
 
   useEffect(() => {
@@ -354,6 +408,8 @@ export default function App() {
         setFreezeModalOpen(false);
       } else if (dispatchOpen) {
         setDispatchOpen(false);
+      } else if (automationOpen) {
+        setAutomationOpen(false);
       } else if (copilotOpen) {
         setCopilotOpen(false);
       } else if (auditOpen) {
@@ -362,7 +418,15 @@ export default function App() {
     };
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
-  }, [pccReportOpen, assayImportOpen, freezeModalOpen, dispatchOpen, copilotOpen, auditOpen]);
+  }, [
+    pccReportOpen,
+    assayImportOpen,
+    freezeModalOpen,
+    dispatchOpen,
+    automationOpen,
+    copilotOpen,
+    auditOpen,
+  ]);
 
   // Hydrate persisted workbench snapshot from server store on initial mount
   useEffect(() => {
@@ -427,15 +491,23 @@ export default function App() {
         dmtaRounds: DmtaRoundStat[];
       }>,
     ) => {
-      knowledgeClient.saveWorkbenchState(identity, patch).catch(() => {});
+      knowledgeClient
+        .saveWorkbenchState(identity, patch, activeProjectId)
+        .then((res) => {
+          if (!res.ok && (res.status === 409 || res.status === 403)) {
+            showNotice(`HTTP ${res.status}：${res.message}`, 'error');
+            refreshKnowledgeState();
+          }
+        })
+        .catch(() => {});
     },
-    [identity],
+    [identity, activeProjectId, showNotice, refreshKnowledgeState],
   );
 
   const handleBlockedIngest = useCallback(
     async (res: { frozenBlocked?: boolean; sodBlocked?: boolean; message?: string }): Promise<boolean> => {
       if (res.sodBlocked) {
-        showNotice(`HTTP 403 SOD_READ_ONLY_QA：${res.message}`, 'error');
+        showNotice(`HTTP 403 权限隔离拦截：${res.message}`, 'error');
         await refreshKnowledgeState();
         return true;
       }
@@ -451,7 +523,7 @@ export default function App() {
 
   const handleExportComplianceBundle = async () => {
     try {
-      const bundle = await knowledgeClient.exportComplianceBundle(activeSpaceId);
+      const bundle = await knowledgeClient.exportComplianceBundle(activeSpaceId, identity);
       const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -559,14 +631,20 @@ export default function App() {
     await refreshKnowledgeState();
   };
 
-  const handleFreezeSpace = async (reason: string) => {
-    const res = await knowledgeClient.freezeSpace(identity, activeSpaceId, reason);
+  const handleFreezeSpace = async (reason: string, signatureMeaning?: string) => {
+    const res = await knowledgeClient.freezeSpace(
+      identity,
+      activeSpaceId,
+      reason,
+      signatureMeaning || stepUpMeaning,
+    );
     if (!res.ok) {
       showNotice(res.message || '触发合规冻结失败', 'error');
       return;
     }
-    showNotice(`已对空间 ${activeSpaceId} 启动申报期只读冻结（后续写入将触发 HTTP 409 拦截）`);
+    showNotice(`已对空间 ${activeSpaceId} 启动申报期只读冻结（双端写接口将同步返回 HTTP 409 拦截）`);
     setFreezeModalOpen(false);
+    setStepUpConfirmed(false);
     await refreshKnowledgeState();
   };
 
@@ -578,10 +656,11 @@ export default function App() {
     }
     showNotice(`QA 审批已解除空间 ${activeSpaceId} 的只读冻结状态`);
     setFreezeModalOpen(false);
+    setStepUpConfirmed(false);
     await refreshKnowledgeState();
   };
 
-  // Gatekeeping Decision -> Auto-ingest into KnowledgeOS /v2/assets (enforces 409 freeze!)
+  // Gatekeeping Decision -> Auto-ingest into KnowledgeOS /v2/assets (CONFIDENTIAL_IP + SMILES auto-redaction + dual 409)
   const handleDecision = async (
     moleculeId: string,
     status: CandidateStatus,
@@ -592,14 +671,25 @@ export default function App() {
     const target = molecules.find((m) => m.id === moleculeId);
     if (!target) return;
 
+    const sigMeaning =
+      status === 'locked'
+        ? `${identity.role}负责人 PCC 锁定审批`
+        : status === 'rejected'
+          ? `${identity.role}淘汰负样本归档确认`
+          : `${identity.role}门控状态变更`;
+
     const ingestRes = await knowledgeClient.ingestAsset(identity, {
       spaceId: activeSpaceId,
       category: status === 'rejected' ? '负样本归档' : 'DMTA 决策快照',
       title: `${moleculeId} 门控决策：${STATUS_LABELS[status]}`,
-      content: `候选分子 ${moleculeId} (${target.name}) 决策变更为「${STATUS_LABELS[status]}」。归因/说明：${rejectionReason ?? note}。结构：${target.smilesOrSeq}，模型版本：${target.modelVersion}，快照：${target.dataSnapshotId}。`,
+      content: `候选分子 ${moleculeId} (${target.name}) 决策变更为「${STATUS_LABELS[status]}」。归因/说明：${rejectionReason ?? note}。SMILES：${target.smilesOrSeq}，模型版本：${target.modelVersion}，快照：${target.dataSnapshotId}。`,
       moleculeIds: [moleculeId],
       snapshotRef: `${moleculeId} · ${target.dataSnapshotId} · ${target.modelVersion}`,
       eventType: 'DECISION_RECORDED',
+      actorType: 'HUMAN',
+      signatureMeaning: sigMeaning,
+      ipClassification: 'CONFIDENTIAL_IP',
+      redactSmiles: true,
     });
 
     if (await handleBlockedIngest(ingestRes)) return;
@@ -850,9 +940,57 @@ export default function App() {
     setTasks(nextTasks);
     setMolecules(nextMolecules);
     persistWorkbench({ tasks: nextTasks, molecules: nextMolecules, compoundBatches: nextBatches });
-    showNotice(`实验任务工单 ${id} 已派发至 ${payload.croPartner}${reserveNote}，并留痕于 KnowledgeOS`);
+
+    const botHandoff = await knowledgeClient.dispatchToOpenBotCroBot(identity, {
+      taskId: id,
+      projectId: payload.projectId,
+      croPartner: payload.croPartner,
+      taskType: payload.taskType,
+      moleculeIds: payload.moleculeIds,
+      lotId: payload.lotId,
+      sampleAmountMg: payload.sampleAmountMg,
+      concentrationGradient: payload.concentrationGradient,
+      controlGroup: payload.controlGroup,
+      priority: payload.priority,
+      dueDate: payload.dueDate,
+      notes: payload.notes,
+    });
+    if (botHandoff.ok && botHandoff.handoff) {
+      setCroHandoffs((prev) => [
+        botHandoff.handoff!,
+        ...prev.filter((h) => h.taskId !== botHandoff.handoff!.taskId),
+      ]);
+      showNotice(
+        `工单 ${id} 已移交 OpenBot 机器人 (${botHandoff.handoff.assignedBotId}) 接管向 ${payload.croPartner} 外发脱敏邮件与催办${reserveNote}`,
+      );
+    } else {
+      showNotice(`实验任务工单 ${id} 已派发至 ${payload.croPartner}${reserveNote}，并留痕于 KnowledgeOS`);
+    }
     await refreshKnowledgeState();
     return true;
+  };
+
+  const handleCroBotFollowUp = async (
+    handoffId: string,
+    action: 'send_email' | 'send_reminder' | 'cro_ack' | 'retry_webhook',
+  ) => {
+    const res = await knowledgeClient.triggerCroBotFollowUp(identity, handoffId, action);
+    if (!res.ok || !res.handoff) {
+      showNotice(res.message || 'OpenBot 机器人跟进操作被拦截或失败', 'error');
+      await refreshKnowledgeState();
+      return;
+    }
+    setCroHandoffs((prev) =>
+      prev.map((h) => (h.handoffId === res.handoff!.handoffId ? res.handoff! : h)),
+    );
+    const label =
+      action === 'cro_ack'
+        ? `已提交 CRO 接单回执（${res.handoff.taskId}），同步回写至灵犀药枢与审计链`
+        : action === 'retry_webhook'
+          ? `已触发 OpenBot Webhook 重试推送（${res.handoff.taskId}）`
+          : `OpenBot 机器人 (${res.handoff.assignedBotId}) 已向 ${res.handoff.croPartner} 发送第 ${res.handoff.followUpCount} 次催办邮件`;
+    showNotice(label);
+    await refreshKnowledgeState();
   };
 
   const handleSimulateTaskReturn = async (taskId: string) => {
@@ -1108,6 +1246,130 @@ export default function App() {
     return true;
   };
 
+  // OpenBot Digital Worker Automation Handlers (Proposal Inbox + AI4S Gateway + Autonomous Cycle)
+  const handleReviewAgentProposal = async (
+    proposal: AgentProposalRecord,
+    decision: 'approve' | 'reject',
+    reviewNote?: string,
+  ) => {
+    const res = await knowledgeClient.reviewAgentProposal(
+      identity,
+      proposal.proposalId,
+      decision,
+      reviewNote,
+    );
+    if (!res.ok) {
+      showNotice(`HTTP ${res.status}：${res.message || '审批数字人提案被拦截'}`, 'error');
+      await refreshKnowledgeState();
+      return;
+    }
+
+    if (decision === 'reject') {
+      showNotice(`已驳回数字人提案 ${proposal.proposalId}（已写入防篡改审计链）`);
+      await refreshKnowledgeState();
+      return;
+    }
+
+    const payload = proposal.actionPayload ?? {};
+    if (proposal.proposalType === 'retrain_trigger') {
+      const policy = (payload.policy as ActiveLearningPolicy) || 'weighted_outliers';
+      await handleTriggerRetrain(policy);
+    } else if (proposal.proposalType === 'cro_dispatch_draft') {
+      const targetMolIds =
+        proposal.moleculeIds.length > 0
+          ? proposal.moleculeIds
+          : activeMolecule
+            ? [activeMolecule.id]
+            : [];
+      const created = await handleCreateTask({
+        projectId: activeProject.id,
+        moleculeIds: targetMolIds,
+        taskType:
+          (payload.taskType as ExperimentTask['taskType']) || 'ADMET 与毒性验证',
+        croPartner: String(payload.croPartner || '药明康德 · 体外毒理与药代中心'),
+        priority: (payload.priority as ExperimentTask['priority']) || '高',
+        sampleAmountMg: Number(payload.sampleAmountMg) || 25,
+        concentrationGradient: String(
+          payload.concentrationGradient || '0.03 - 30 μM (8-pt)',
+        ),
+        controlGroup: String(payload.controlGroup || '标准阳性参比 + DMSO 对照'),
+        dueDate: String(payload.dueDate || '2026-12-22'),
+        notes: String(
+          payload.notes || `[OpenBot ${proposal.botId} 提案自动转派] ${proposal.rationale}`,
+        ),
+      });
+      if (created) {
+        showNotice(
+          `已批准提案 ${proposal.proposalId} 并自动派发 CRO 工单，已同步交由 OpenBot 机器人外发邮件`,
+        );
+      }
+    } else if (
+      proposal.proposalType === 'fto_risk_review' ||
+      proposal.proposalType === 'sar_modification'
+    ) {
+      const targetId = proposal.moleculeIds[0] || activeMolecule?.id || 'MF-108';
+      const safeRole: ReviewAnnotation['role'] =
+        identity.role === 'QA 合规官' || identity.role === '外部 CRO'
+          ? '药物化学'
+          : identity.role;
+      await handleAddAnnotation({
+        projectId: activeProject.id,
+        targetType: 'molecule',
+        targetId,
+        author: `${identity.actor} (复核 ${proposal.botName})`,
+        role: safeRole,
+        tag: proposal.proposalType === 'fto_risk_review' ? '风险提示' : '修饰建议',
+        content: String(payload.annotationContent || proposal.rationale),
+      });
+    } else if (proposal.proposalType === 'pcc_readiness_draft') {
+      setAutomationOpen(false);
+      setPccReportOpen(true);
+      showNotice(`已批准 ${proposal.proposalId}，已为您打开 PCC 申报证据包复核视图`);
+    } else {
+      showNotice(`已批准执行数字人提案 ${proposal.proposalId}`);
+    }
+
+    await refreshKnowledgeState();
+  };
+
+  const handleSubmitAi4sJob = async (
+    taskType: Ai4sModelTaskType,
+    moleculeIds: string[],
+  ) => {
+    const res = await knowledgeClient.submitAi4sJob(identity, {
+      projectId: activeProject.id,
+      taskType,
+      moleculeIds,
+    });
+    if (!res.ok || !res.job) {
+      showNotice(`HTTP ${res.status}：${res.message || '提交 AI4S 作业失败'}`, 'error');
+      await refreshKnowledgeState();
+      return;
+    }
+    showNotice(
+      `AI4S 作业 ${res.job.jobId} (${res.job.engineName}) 已完成，并自动发布事件 ${res.event?.eventId ?? ''} 通知 OpenBot 数字人`,
+    );
+    await refreshKnowledgeState();
+  };
+
+  const handleRunAutonomousCycle = async () => {
+    const res = await knowledgeClient.runAutonomousBotCycle(identity, activeProject.id);
+    if (!res.ok || !res.proposal || !res.job) {
+      showNotice(`HTTP ${res.status}：${res.message || '执行数字人自动巡检失败'}`, 'error');
+      await refreshKnowledgeState();
+      return;
+    }
+    showNotice(
+      `全自动巡检完成：${res.job.engineName} → 事件 ${res.event?.eventId ?? ''} → 数字人已提交待审提案 ${res.proposal.proposalId}`,
+    );
+    await refreshKnowledgeState();
+  };
+
+  const pendingProposalCount = useMemo(
+    () => agentProposals.filter((p) => p.status === 'pending_review').length,
+    [agentProposals],
+  );
+
   const isFrozen = Boolean(activeSpace?.frozen);
 
   return (
@@ -1260,6 +1522,17 @@ export default function App() {
               </span>
             )}
 
+            {identity.role !== '外部 CRO' && (
+              <button
+                type="button"
+                onClick={() => setAutomationOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Bot className="w-3.5 h-3.5 text-sky-700" />
+                数字人协作 ({pendingProposalCount})
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setCopilotOpen(true)}
@@ -1310,6 +1583,33 @@ export default function App() {
         </div>
       )}
 
+      {/* Cross-Pipeline ACL Interception Banner (Phase 2 Hard Acceptance #3) */}
+      {pipelineAclBlocked && identity.role !== '外部 CRO' && (
+        <div
+          role="alert"
+          className="bg-rose-50 border-b border-rose-200 text-xs text-rose-950"
+        >
+          <div className="max-w-[1440px] mx-auto px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-rose-700 shrink-0" />
+              <span>
+                <strong>HTTP 403 跨管线硬隔离拦截（ks_v7_security_event 已落盘）：</strong>
+                {pipelineAclBlocked}
+              </span>
+            </div>
+            {identity.allowedPipelines && identity.allowedPipelines[0] && (
+              <button
+                type="button"
+                onClick={() => handleProjectChange(identity.allowedPipelines![0])}
+                className="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-800 text-white font-medium whitespace-nowrap"
+              >
+                切回授权管线 {identity.allowedPipelines[0]}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Transient confirmation / 409 / 403 block toast */}
       {notice && (
         <div
@@ -1327,15 +1627,51 @@ export default function App() {
       {/* Main Content Stage */}
       <main
         className={`flex-1 max-w-[1440px] w-full mx-auto px-6 ${
-          activeView === 'evidence' ? 'py-3' : 'py-6'
+          activeView === 'evidence' && identity.role !== '外部 CRO' ? 'py-3' : 'py-6'
         }`}
       >
+        {identity.role === '外部 CRO' ? (
+          <CroPortalView
+            identity={identity}
+            tasks={tasks}
+            molecules={molecules}
+            batches={compoundBatches}
+            croHandoffs={croHandoffs}
+            onAcknowledgeHandoff={(handoffId) => handleCroBotFollowUp(handoffId, 'cro_ack')}
+            onAuditChanged={() => refreshKnowledgeState()}
+            onNotify={showNotice}
+          />
+        ) : pipelineAclBlocked ? (
+          <div className="bg-white border border-rose-200 rounded-lg p-8 text-center space-y-3">
+            <div className="inline-flex items-center gap-1.5 font-mono text-xs text-rose-700 font-semibold">
+              <Lock className="w-4 h-4" />
+              <span>HTTP 403 PIPELINE_SCOPE_FORBIDDEN · ks_v7_security_event</span>
+            </div>
+            <h2 className="text-base font-semibold text-slate-900">
+              当前身份无权访问管线 {activeProject.code}
+            </h2>
+            <p className="text-xs text-slate-600 max-w-lg mx-auto leading-relaxed">
+              {pipelineAclBlocked}
+            </p>
+            {identity.allowedPipelines && identity.allowedPipelines[0] && (
+              <button
+                type="button"
+                onClick={() => handleProjectChange(identity.allowedPipelines![0])}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
+              >
+                切换至已授权管线 ({identity.allowedPipelines[0]})
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
         {activeView === 'overview' && (
           <PipelineOverview
             project={activeProject}
             stages={PIPELINE_STAGES}
             molecules={molecules}
             tasks={tasks}
+            croHandoffs={croHandoffs}
             modalityFilter={modalityFilter}
             onOpenStageInWorkbench={handleOpenStageInWorkbench}
             onInspectMolecule={handleInspectMolecule}
@@ -1418,12 +1754,15 @@ export default function App() {
             onNavigateView={(v) => setActiveView(v)}
             onOpenDispatchWithMolecule={handleOpenDispatch}
             onOpenAuditDrawer={() => setAuditOpen(true)}
+            onOpenAutomationDrawer={() => setAutomationOpen(true)}
             onAuditChanged={() => refreshKnowledgeState()}
           />
         )}
+          </>
+        )}
       </main>
 
-      {/* PCC Compliance Freeze Modal */}
+      {/* PCC Compliance Freeze Modal with Step-up Auth Re-confirmation */}
       {freezeModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
@@ -1478,28 +1817,62 @@ export default function App() {
               />
             </div>
 
+            {/* 21 CFR Part 11 Step-up Re-authentication Confirmation */}
+            <div className="p-3 rounded-md bg-slate-50 border border-slate-200 space-y-2 text-xs">
+              <div className="font-semibold text-slate-900">
+                21 CFR Part 11 · Step-up 二次重鉴权确认
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="stepup-meaning" className="block text-[11px] text-slate-600">
+                  电子签核语义（写入 audit_events.signature_meaning）
+                </label>
+                <input
+                  id="stepup-meaning"
+                  type="text"
+                  value={stepUpMeaning}
+                  onChange={(e) => setStepUpMeaning(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-[11px] text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stepUpConfirmed}
+                  onChange={(e) => setStepUpConfirmed(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300"
+                />
+                <span>
+                  我确认以本人 SSO 身份 <strong>{identity.actor} ({identity.role})</strong> 执行此不可逆合规门控操作（actor_type=HUMAN）。
+                </span>
+              </label>
+            </div>
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => setFreezeModalOpen(false)}
+                onClick={() => {
+                  setFreezeModalOpen(false);
+                  setStepUpConfirmed(false);
+                }}
                 className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md"
               >
                 取消
               </button>
               <button
                 type="button"
+                disabled={!stepUpConfirmed}
                 onClick={() =>
                   isFrozen
                     ? handleUnfreezeSpace(freezeReasonDraft)
-                    : handleFreezeSpace(freezeReasonDraft)
+                    : handleFreezeSpace(freezeReasonDraft, stepUpMeaning)
                 }
-                className={`px-4 py-2 text-xs font-medium text-white rounded-md ${
+                className={`px-4 py-2 text-xs font-medium text-white rounded-md disabled:opacity-45 ${
                   isFrozen
                     ? 'bg-slate-900 hover:bg-slate-800'
                     : 'bg-rose-700 hover:bg-rose-800'
                 }`}
               >
-                {isFrozen ? '确认 QA 解冻' : '确认启动只读冻结'}
+                {isFrozen ? '确认 QA 解冻' : '确认启动双端只读冻结'}
               </button>
             </div>
           </div>
@@ -1520,11 +1893,13 @@ export default function App() {
         freezeReason={activeSpace?.freezeReason}
         isQaReadOnly={Boolean(identity.readOnlyQa || identity.role === 'QA 合规官')}
         tasks={tasks}
+        croHandoffs={croHandoffs}
         onClose={() => setDispatchOpen(false)}
         onInspectMolecule={handleInspectMolecule}
         onOpenAssayImport={() => setAssayImportOpen(true)}
         onCreateTask={handleCreateTask}
         onSimulateTaskReturn={handleSimulateTaskReturn}
+        onCroBotFollowUp={handleCroBotFollowUp}
       />
 
       <AssayImportModal
@@ -1570,6 +1945,33 @@ export default function App() {
         onInspectMolecule={handleInspectMolecule}
         onApplyDispatchDraft={handleApplyCopilotDispatch}
         onAuditChanged={() => refreshKnowledgeState()}
+      />
+
+      <AgentAutomationDrawer
+        isOpen={automationOpen}
+        projectId={activeProject.id}
+        activeMoleculeId={activeMolecule?.id ?? ''}
+        identity={identity}
+        molecules={molecules}
+        spaceState={activeSpace}
+        proposals={agentProposals}
+        ai4sJobs={ai4sJobs}
+        domainEvents={domainEvents}
+        summary={automationSummary}
+        onClose={() => setAutomationOpen(false)}
+        onInspectMolecule={handleInspectMolecule}
+        onReviewProposal={handleReviewAgentProposal}
+        onSubmitAi4sJob={handleSubmitAi4sJob}
+        onRunAutonomousCycle={handleRunAutonomousCycle}
+        onOpenCatalog={() => {
+          setAutomationOpen(false);
+          setActiveView('architecture');
+          window.setTimeout(() => {
+            document
+              .getElementById('openbot-digital-worker-catalog')
+              ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        }}
       />
 
       <AuditDrawer

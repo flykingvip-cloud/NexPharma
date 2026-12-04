@@ -6,7 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
   knowledgeGateway,
+  type ActorType,
+  type AgentProposalStatus,
+  type AgentProposalType,
+  type Ai4sModelTaskType,
+  type DomainEventType,
   type GatewayMode,
+  type IpClassification,
   type KnowledgeAssetRecord,
 } from './src/server/knowledgeGateway.ts';
 import {
@@ -18,7 +24,7 @@ import {
   normalizeSpaceMutationPayload,
   normalizeSpacesPayload,
 } from './src/server/liveAdapters.ts';
-import { workbenchStore } from './src/server/workbenchStore.ts';
+import { workbenchStore, type WorkbenchSnapshot } from './src/server/workbenchStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -110,6 +116,197 @@ function getRole(req: express.Request): string {
   return '研发评审负责人';
 }
 
+function getAllowedPipelines(req: express.Request): string[] | null {
+  const raw = safeDecodeHeader(req.header('X-OpenBot-Allowed-Pipelines'));
+  if (!raw) return null;
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : null;
+}
+
+function getCroPartner(req: express.Request): string {
+  return safeDecodeHeader(req.header('X-OpenBot-Cro-Partner')) || '药明康德';
+}
+
+function getTraceId(req: express.Request): string | undefined {
+  const raw = safeDecodeHeader(req.header('X-Trace-Id'));
+  return raw && raw.length <= 80 ? raw : undefined;
+}
+
+function getActorType(req: express.Request): ActorType | undefined {
+  const raw = safeDecodeHeader(req.header('X-Actor-Type'));
+  if (raw === 'HUMAN' || raw === 'HUMAN_CONFIRMED_AGENT' || raw === 'SYSTEM') return raw;
+  return undefined;
+}
+
+function getSignatureMeaning(req: express.Request): string | undefined {
+  const raw = safeDecodeHeader(req.header('X-Signature-Meaning'));
+  return raw && raw.length <= 160 ? raw : undefined;
+}
+
+function getIdempotencyKey(req: express.Request): string | undefined {
+  const raw = safeDecodeHeader(req.header('Idempotency-Key'));
+  return raw && raw.length <= 120 ? raw : undefined;
+}
+
+function detectMutatedProjects(
+  current: WorkbenchSnapshot,
+  patch: Partial<WorkbenchSnapshot>,
+  explicitPipelineId?: string,
+): string[] {
+  const affected = new Set<string>();
+  if (explicitPipelineId) affected.add(explicitPipelineId);
+
+  const checkArrayByProject = <T extends { projectId?: string }>(
+    prevArr: T[],
+    nextArr?: T[],
+  ) => {
+    if (!Array.isArray(nextArr)) return;
+    const prevByProject = new Map<string, T[]>();
+    const nextByProject = new Map<string, T[]>();
+    for (const item of prevArr) {
+      if (!item.projectId) continue;
+      const list = prevByProject.get(item.projectId) ?? [];
+      list.push(item);
+      prevByProject.set(item.projectId, list);
+    }
+    for (const item of nextArr) {
+      if (!item.projectId) continue;
+      const list = nextByProject.get(item.projectId) ?? [];
+      list.push(item);
+      nextByProject.set(item.projectId, list);
+    }
+    const allKeys = new Set([...prevByProject.keys(), ...nextByProject.keys()]);
+    for (const key of allKeys) {
+      if (JSON.stringify(prevByProject.get(key) ?? []) !== JSON.stringify(nextByProject.get(key) ?? [])) {
+        affected.add(key);
+      }
+    }
+  };
+
+  checkArrayByProject(current.molecules, patch.molecules);
+  checkArrayByProject(current.tasks, patch.tasks);
+  checkArrayByProject(current.annotations, patch.annotations);
+  checkArrayByProject(current.assayQcHistory, patch.assayQcHistory);
+  checkArrayByProject(current.compoundBatches, patch.compoundBatches);
+  checkArrayByProject(current.electronicSignatures, patch.electronicSignatures);
+  checkArrayByProject(current.dmtaRounds, patch.dmtaRounds);
+
+  if (patch.tppProfiles && typeof patch.tppProfiles === 'object') {
+    const allKeys = new Set([
+      ...Object.keys(current.tppProfiles || {}),
+      ...Object.keys(patch.tppProfiles || {}),
+    ]);
+    for (const key of allKeys) {
+      if (JSON.stringify(current.tppProfiles?.[key]) !== JSON.stringify(patch.tppProfiles?.[key])) {
+        affected.add(key);
+      }
+    }
+  }
+
+  return Array.from(affected);
+}
+
+function projectStateForExternalCro(
+  fullState: WorkbenchSnapshot,
+  croPartner: string,
+): WorkbenchSnapshot {
+  const assignedTasks = fullState.tasks.filter((t) =>
+    t.croPartner.includes(croPartner) || croPartner.includes(t.croPartner),
+  );
+  const assignedMolIds = new Set<string>();
+  for (const t of assignedTasks) {
+    for (const mId of t.moleculeIds) assignedMolIds.add(mId);
+  }
+  const maskedMolecules = fullState.molecules
+    .filter((m) => assignedMolIds.has(m.id))
+    .map((m) => ({
+      ...m,
+      name: `脱敏样品 ${m.id}`,
+      smilesOrSeq: `REDACTED-IP-LOT::${m.id}`,
+      scaffoldSummary: '[外部 CRO 权限隔离：结构骨架已屏蔽]',
+      sarDeltaSummary: '[外部 CRO 权限隔离：SAR 构效已屏蔽]',
+      decisionNote: '',
+      admetTable: [],
+      retrosynthesisRoutes: [],
+      patentReferences: [],
+      modificationSites: [],
+      pocketInteractions: [],
+    }));
+  const assignedBatches = fullState.compoundBatches.filter((b) => assignedMolIds.has(b.moleculeId));
+
+  return {
+    molecules: maskedMolecules,
+    tasks: assignedTasks,
+    annotations: [],
+    verifiedRisks: {},
+    tppProfiles: {},
+    assayQcHistory: fullState.assayQcHistory.filter((b) =>
+      b.croPartner.includes(croPartner) || croPartner.includes(b.croPartner),
+    ),
+    compoundBatches: assignedBatches,
+    electronicSignatures: [],
+    dmtaRounds: [],
+    updatedAt: fullState.updatedAt,
+  };
+}
+
+function filterStateByAllowedPipelines(
+  fullState: WorkbenchSnapshot,
+  allowedPipelines: string[],
+): WorkbenchSnapshot {
+  const allowedSet = new Set(allowedPipelines);
+  const isAllowed = (projectId: string) => {
+    const space = knowledgeGateway.getSpaceByProjectOrSpaceId(projectId);
+    return (
+      allowedSet.has(projectId) ||
+      (space ? allowedSet.has(space.spaceId) || allowedSet.has(space.pipelineCode) : false)
+    );
+  };
+  const filteredTpp: WorkbenchSnapshot['tppProfiles'] = {};
+  for (const [k, v] of Object.entries(fullState.tppProfiles || {})) {
+    if (isAllowed(k)) filteredTpp[k] = v;
+  }
+  return {
+    molecules: fullState.molecules.filter((m) => isAllowed(m.projectId)),
+    tasks: fullState.tasks.filter((t) => isAllowed(t.projectId)),
+    annotations: fullState.annotations.filter((a) => isAllowed(a.projectId)),
+    verifiedRisks: fullState.verifiedRisks,
+    tppProfiles: filteredTpp,
+    assayQcHistory: fullState.assayQcHistory.filter((b) => isAllowed(b.projectId)),
+    compoundBatches: fullState.compoundBatches.filter((b) => isAllowed(b.projectId)),
+    electronicSignatures: fullState.electronicSignatures.filter((s) => isAllowed(s.projectId)),
+    dmtaRounds: fullState.dmtaRounds.filter((r) => isAllowed(r.projectId)),
+    updatedAt: fullState.updatedAt,
+  };
+}
+
+function resolveMcpTargetSpaces(
+  args: Record<string, unknown>,
+  molecules: WorkbenchSnapshot['molecules'],
+): string[] {
+  const targets = new Set<string>();
+  if (typeof args.spaceId === 'string' && args.spaceId.trim()) {
+    targets.add(args.spaceId.trim());
+  }
+  const molIds: string[] = [];
+  if (typeof args.moleculeId === 'string' && args.moleculeId.trim()) {
+    molIds.push(args.moleculeId.trim());
+  }
+  if (Array.isArray(args.moleculeIds)) {
+    for (const id of args.moleculeIds) {
+      if (typeof id === 'string' && id.trim()) molIds.push(id.trim());
+    }
+  }
+  for (const molId of molIds) {
+    const found = molecules.find((m) => m.id === molId);
+    if (found) targets.add(found.projectId);
+  }
+  return Array.from(targets);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -123,7 +320,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-KB-Actor, X-OpenBot-Role, X-OpenBot-Token, X-Requested-With',
+        'Content-Type, Authorization, X-KB-Actor, X-OpenBot-Role, X-OpenBot-Token, X-OpenBot-Allowed-Pipelines, X-OpenBot-Cro-Partner, X-Trace-Id, X-Actor-Type, X-Signature-Meaning, Idempotency-Key, X-Pipeline-Id, X-Requested-With',
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -139,6 +336,7 @@ async function startServer() {
   // Service Health & Integration Readiness
   app.get('/api/health', (_req, res) => {
     const status = knowledgeGateway.getStatus();
+    const outbox = knowledgeGateway.getOutboxStatus();
     res.json({
       ok: true,
       service: '灵犀药枢-NexPharma',
@@ -153,8 +351,13 @@ async function startServer() {
         chainValid: status.chainValid,
         auditCount: status.auditCount,
       },
+      outbox: {
+        pendingCount: outbox.pendingCount,
+        deliveredCount: outbox.deliveredCount,
+      },
       openBot: {
         industryModule: 'pharma_rd',
+        recommendedMountMode: 'same_origin_nav_and_deeplink_sso',
         mcpRestEndpoints: ['/api/mcp/tools', '/api/mcp/invoke'],
         mcpJsonRpcEndpoint: '/api/mcp/rpc',
         mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
@@ -174,22 +377,593 @@ async function startServer() {
       ...probe,
       mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
       corsAllowedOriginsCount: ALLOWED_ORIGINS.size,
+      outboxPendingCount: knowledgeGateway.getOutboxStatus().pendingCount,
     });
   });
 
+  // Persistent Outbox Queue Status & Replay (Phase 2 Hard Acceptance #2)
+  app.get('/api/integration/outbox', (_req, res) => {
+    res.json(knowledgeGateway.getOutboxStatus());
+  });
+
+  app.post('/api/integration/outbox/replay', async (_req, res) => {
+    const result = await knowledgeGateway.replayOutbox();
+    res.json({
+      ...result,
+      outbox: knowledgeGateway.getOutboxStatus(),
+    });
+  });
+
+  // OpenBot CRO Coordinator Bot Handoff & Follow-up Routes (openbot-cro-coordinator)
+  app.get('/api/integration/openbot/cro-handoffs', (req, res) => {
+    const role = getRole(req);
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : undefined;
+    if (role === '外部 CRO') {
+      const handoffs = knowledgeGateway.listCroHandoffs({
+        croPartner: getCroPartner(req),
+      });
+      res.json({
+        bot: knowledgeGateway.getCroBotConfigStatus(),
+        handoffs,
+      });
+      return;
+    }
+    const allowedPipelines = getAllowedPipelines(req);
+    const handoffs = knowledgeGateway.listCroHandoffs({
+      projectId,
+      allowedPipelines,
+    });
+    res.json({
+      bot: knowledgeGateway.getCroBotConfigStatus(),
+      handoffs,
+    });
+  });
+
+  app.post('/api/integration/openbot/cro-handoffs', async (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/integration/openbot/cro-handoffs',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'SOD_READ_ONLY_QA',
+        message: 'QA 合规官处于只读职责分离模式，禁止触发 CRO 外协机器人派单。',
+      });
+      return;
+    }
+
+    const taskId = typeof req.body?.taskId === 'string' ? req.body.taskId.trim() : '';
+    const croPartner = typeof req.body?.croPartner === 'string' ? req.body.croPartner.trim() : '';
+    const taskType = typeof req.body?.taskType === 'string' ? req.body.taskType.trim() : '';
+    const moleculeIds = Array.isArray(req.body?.moleculeIds)
+      ? req.body.moleculeIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+
+    if (!taskId || !projectId || !croPartner || !taskType || moleculeIds.length === 0) {
+      res.status(400).json({
+        error: 'INVALID_HANDOFF_PAYLOAD',
+        message: 'taskId、projectId、croPartner、taskType 与 moleculeIds 均为必填项。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: taskId,
+        traceId,
+        channel: 'OpenBot-CRO-Handoff',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const result = await knowledgeGateway.dispatchToOpenBotCroBot({
+      taskId,
+      projectId,
+      croPartner,
+      taskType,
+      moleculeIds,
+      lotId: typeof req.body?.lotId === 'string' ? req.body.lotId.trim() : undefined,
+      sampleAmountMg: Number(req.body?.sampleAmountMg) || 25,
+      concentrationGradient:
+        typeof req.body?.concentrationGradient === 'string' ? req.body.concentrationGradient : '',
+      controlGroup: typeof req.body?.controlGroup === 'string' ? req.body.controlGroup : '',
+      priority: typeof req.body?.priority === 'string' ? req.body.priority : '高',
+      dueDate: typeof req.body?.dueDate === 'string' ? req.body.dueDate : '',
+      notes: typeof req.body?.notes === 'string' ? req.body.notes : '',
+      actor,
+      role,
+      traceId,
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/integration/openbot/cro-handoffs/:handoffId/followup', async (req, res) => {
+    const handoffId = String(req.params.handoffId || '').trim();
+    const actionRaw = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    const allowedActions = new Set(['send_email', 'send_reminder', 'cro_ack', 'retry_webhook']);
+    if (!allowedActions.has(actionRaw)) {
+      res.status(400).json({ error: 'INVALID_ACTION', message: 'action 必须为 send_email / send_reminder / cro_ack / retry_webhook' });
+      return;
+    }
+    const action = actionRaw as 'send_email' | 'send_reminder' | 'cro_ack' | 'retry_webhook';
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'SOD_READ_ONLY_QA',
+        message: 'QA 合规官为只读职责分离角色，不可修改外协跟进状态。',
+      });
+      return;
+    }
+
+    if (role === '外部 CRO') {
+      const croPartner = getCroPartner(req);
+      const owned = knowledgeGateway
+        .listCroHandoffs({ croPartner })
+        .some((h) => h.handoffId === handoffId || h.taskId === handoffId);
+      if (action !== 'cro_ack' || !owned) {
+        const denied = knowledgeGateway.recordCroAccessDenied({
+          spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+          actor,
+          croPartner,
+          action: `POST /cro-handoffs/${handoffId}/followup(${action})`,
+          targetId: handoffId,
+          traceId,
+        });
+        res.status(denied.status).json(denied.body);
+        return;
+      }
+    }
+
+    const result = await knowledgeGateway.triggerCroBotFollowUp({
+      handoffId,
+      action,
+      actor,
+      role,
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      traceId,
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  // External OpenBot Bot Runner Webhook Callback (secured with OPENBOT_MCP_TOKEN when configured)
+  app.post('/api/integration/openbot/cro-handoffs/:handoffId/callback', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: false });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error || 'MCP_UNAUTHORIZED', message: auth.message || '缺少或无效的 OpenBot 回调令牌' });
+      return;
+    }
+    const handoffId = String(req.params.handoffId || '').trim();
+    const actionRaw = typeof req.body?.action === 'string' ? req.body.action.trim() : 'send_email';
+    const action: 'send_email' | 'send_reminder' | 'cro_ack' =
+      actionRaw === 'cro_ack' || actionRaw === 'send_reminder' ? actionRaw : 'send_email';
+    const result = await knowledgeGateway.triggerCroBotFollowUp({
+      handoffId,
+      action,
+      actor: getActor(req) || 'OpenBot CRO 外协跟进机器人',
+      role: 'OpenBot Bot',
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      traceId: getTraceId(req),
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  // ==================== OpenBot Unified Event Bus ====================
+  app.get('/api/integration/openbot/events', (req, res) => {
+    const role = getRole(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor: getActor(req),
+        croPartner: getCroPartner(req),
+        action: 'GET /api/integration/openbot/events',
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    const events = knowledgeGateway.listDomainEvents({
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId.trim() : undefined,
+      targetBotId: typeof req.query.targetBotId === 'string' ? req.query.targetBotId.trim() : undefined,
+      unacknowledgedOnly: req.query.unacknowledgedOnly === 'true',
+      allowedPipelines: getAllowedPipelines(req),
+    });
+    res.json({
+      summary: knowledgeGateway.getAutomationSummary(),
+      events,
+    });
+  });
+
+  app.post('/api/integration/openbot/events/emit', async (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/integration/openbot/events/emit',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官只读模式，不可手动派发研发领域事件。' });
+      return;
+    }
+    const validEvents = new Set<DomainEventType>([
+      'CRO_TASK_DISPATCHED',
+      'WET_LAB_DEVIATION_HIGH',
+      'CANDIDATE_FTO_SCAN_NEEDED',
+      'CRO_ASSAY_RETURNED',
+      'AI4S_JOB_COMPLETED',
+      'COMPLIANCE_SECURITY_ALERT',
+    ]);
+    const eventType = String(req.body?.eventType || '') as DomainEventType;
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId.trim() : '';
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+    if (!validEvents.has(eventType) || !projectId || !targetId || !summary) {
+      res.status(400).json({ error: 'INVALID_EVENT_PAYLOAD', message: 'eventType、projectId、targetId、summary 为必填项。' });
+      return;
+    }
+    const event = await knowledgeGateway.emitDomainEvent({
+      eventType,
+      projectId,
+      targetId,
+      summary,
+      payload: req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {},
+      actor,
+      role,
+      traceId,
+    });
+    res.status(201).json({ event });
+  });
+
+  app.post('/api/integration/openbot/events/ack', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const eventIds = Array.isArray(req.body?.eventIds)
+      ? req.body.eventIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const acknowledgedCount = knowledgeGateway.ackDomainEvents(eventIds);
+    res.json({ acknowledgedCount });
+  });
+
+  // ==================== OpenBot Agent Proposal Inbox ====================
+  app.get('/api/integration/openbot/proposals', (req, res) => {
+    const role = getRole(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor: getActor(req),
+        croPartner: getCroPartner(req),
+        action: 'GET /api/integration/openbot/proposals',
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    const statusRaw = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+    const validStatus = new Set(['pending_review', 'approved', 'rejected', 'auto_executed']);
+    const proposals = knowledgeGateway.listAgentProposals({
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId.trim() : undefined,
+      status: statusRaw && validStatus.has(statusRaw) ? (statusRaw as AgentProposalStatus) : undefined,
+      allowedPipelines: getAllowedPipelines(req),
+    });
+    res.json({
+      summary: knowledgeGateway.getAutomationSummary(),
+      proposals,
+    });
+  });
+
+  app.post('/api/integration/openbot/proposals', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor: getActor(req),
+        croPartner: getCroPartner(req),
+        action: 'POST /api/integration/openbot/proposals',
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const rationale = typeof req.body?.rationale === 'string' ? req.body.rationale.trim() : '';
+    const botId = typeof req.body?.botId === 'string' ? req.body.botId.trim() : 'openbot-agent';
+    const proposalTypeRaw = typeof req.body?.proposalType === 'string' ? req.body.proposalType.trim() : '';
+    const validTypes = new Set<AgentProposalType>([
+      'cro_dispatch_draft',
+      'sar_modification',
+      'fto_risk_review',
+      'retrain_trigger',
+      'pcc_readiness_draft',
+    ]);
+    if (!projectId || !title || !rationale || !validTypes.has(proposalTypeRaw as AgentProposalType)) {
+      res.status(400).json({ error: 'INVALID_PROPOSAL_PAYLOAD', message: 'projectId、proposalType、title、rationale 均为必填项。' });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor: getActor(req),
+        role,
+        targetId: title,
+        traceId: getTraceId(req),
+        channel: 'OpenBot-Proposal-Inbox',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const result = knowledgeGateway.submitAgentProposal({
+      projectId,
+      proposalType: proposalTypeRaw as AgentProposalType,
+      botId,
+      botName: typeof req.body?.botName === 'string' ? req.body.botName.trim() : botId,
+      moleculeIds: Array.isArray(req.body?.moleculeIds)
+        ? req.body.moleculeIds.filter((x: unknown): x is string => typeof x === 'string')
+        : [],
+      title,
+      rationale,
+      confidenceScore: typeof req.body?.confidenceScore === 'number' ? req.body.confidenceScore : 0.9,
+      citations: Array.isArray(req.body?.citations)
+        ? req.body.citations.filter((x: unknown): x is string => typeof x === 'string')
+        : [],
+      actionPayload: req.body?.actionPayload && typeof req.body.actionPayload === 'object' ? req.body.actionPayload : {},
+      riskTier: req.body?.riskTier === 'low_auto' ? 'low_auto' : 'gxp_human_gate',
+      traceId: getTraceId(req),
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/integration/openbot/proposals/:proposalId/review', (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /proposals/${req.params.proposalId}/review`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官处于只读核查模式，禁止审批执行研发数字人提案。' });
+      return;
+    }
+    const decision = req.body?.decision;
+    if (decision !== 'approve' && decision !== 'reject') {
+      res.status(400).json({ error: 'INVALID_DECISION', message: 'decision 必须为 approve 或 reject。' });
+      return;
+    }
+    const result = knowledgeGateway.reviewAgentProposal({
+      proposalId: String(req.params.proposalId || '').trim(),
+      decision,
+      actor,
+      role,
+      reviewNote: typeof req.body?.reviewNote === 'string' ? req.body.reviewNote : undefined,
+      traceId,
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  // ==================== AI4S Scientific Model Compute Gateway ====================
+  app.get('/api/ai4s/jobs', (req, res) => {
+    const role = getRole(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor: getActor(req),
+        croPartner: getCroPartner(req),
+        action: 'GET /api/ai4s/jobs',
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    const jobs = knowledgeGateway.listAi4sJobs({
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId.trim() : undefined,
+      allowedPipelines: getAllowedPipelines(req),
+    });
+    res.json({
+      summary: knowledgeGateway.getAutomationSummary(),
+      jobs,
+    });
+  });
+
+  app.post('/api/ai4s/jobs', async (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/ai4s/jobs',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      res.status(403).json({ error: 'SOD_READ_ONLY_QA', message: 'QA 合规官只读模式，禁止发起 AI4S 计算作业。' });
+      return;
+    }
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const taskTypeRaw = typeof req.body?.taskType === 'string' ? req.body.taskType.trim() : '';
+    const validTasks = new Set<Ai4sModelTaskType>([
+      'molecular_docking_3d',
+      'admet_herg_predict',
+      'retrosynthesis_plan',
+      'active_learning_retrain',
+      'molecule_generation',
+    ]);
+    const moleculeIds = Array.isArray(req.body?.moleculeIds)
+      ? req.body.moleculeIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    if (!projectId || !validTasks.has(taskTypeRaw as Ai4sModelTaskType) || moleculeIds.length === 0) {
+      res.status(400).json({ error: 'INVALID_AI4S_JOB', message: 'projectId、taskType 与 moleculeIds 为必填项。' });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeIds[0],
+        traceId,
+        channel: 'NexPharma-AI4S-Gateway',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const result = await knowledgeGateway.submitAi4sJob({
+      projectId,
+      taskType: taskTypeRaw as Ai4sModelTaskType,
+      moleculeIds,
+      requestedBy: actor,
+      role,
+      requestedByBotId: typeof req.body?.requestedByBotId === 'string' ? req.body.requestedByBotId : undefined,
+      traceId,
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  // One-Click Autonomous Digital Worker Cycle (AI4S Compute -> Event Bus -> OpenBot Proposal)
+  app.post('/api/integration/openbot/autonomous-cycle', async (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    if (role === '外部 CRO' || role === 'QA 合规官') {
+      res.status(403).json({ error: 'ROLE_FORBIDDEN', message: '当前只读/外部角色无权启动全自动数字人巡检。' });
+      return;
+    }
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : 'PRJ-KRAS-G12D';
+    const result = await knowledgeGateway.runAutonomousBotCycle({
+      projectId,
+      molecules: workbenchStore.getState().molecules,
+      actor,
+      role,
+    });
+    res.status(result.status).json(result.body);
+  });
+
   // Persistent Workbench State (mounted on both /api/nexpharma/* and legacy /api/bionexus/*)
-  const handleGetWorkbenchState: express.RequestHandler = (_req, res) => {
-    res.json(workbenchStore.getState());
+  const handleGetWorkbenchState: express.RequestHandler = (req, res) => {
+    const role = getRole(req);
+    const fullState = workbenchStore.getState();
+
+    // External CRO restricted & SMILES-redacted projection
+    if (role === '外部 CRO') {
+      res.json(projectStateForExternalCro(fullState, getCroPartner(req)));
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    const requestedProject =
+      (typeof req.query.projectId === 'string' && req.query.projectId.trim()) ||
+      safeDecodeHeader(req.header('X-Pipeline-Id'));
+
+    if (requestedProject && allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: requestedProject,
+        allowedPipelines,
+        actor: getActor(req),
+        role,
+        targetId: requestedProject,
+        traceId: getTraceId(req),
+        channel: 'NexPharma-State-API',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    if (allowedPipelines) {
+      res.json(filterStateByAllowedPipelines(fullState, allowedPipelines));
+      return;
+    }
+
+    res.json(fullState);
   };
 
   const handlePutWorkbenchState: express.RequestHandler = (req, res) => {
-    if (getRole(req) === 'QA 合规官') {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: safeDecodeHeader(req.header('X-Pipeline-Id')) || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'PUT /api/nexpharma/state',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    if (role === 'QA 合规官') {
       res.status(403).json({
         error: 'SOD_READ_ONLY_QA',
         message: 'QA 合规官为只读职责分离角色，禁止修改研发工作台业务数据。',
       });
       return;
     }
+
     const {
       molecules,
       tasks,
@@ -217,6 +991,58 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_WORKBENCH_STATE', message: '工作台持久化数据格式无效' });
       return;
     }
+
+    const current = workbenchStore.getState();
+    const explicitPipeline = safeDecodeHeader(req.header('X-Pipeline-Id')) || undefined;
+    const mutatedProjects = detectMutatedProjects(
+      current,
+      {
+        molecules,
+        tasks,
+        annotations,
+        tppProfiles,
+        assayQcHistory,
+        compoundBatches,
+        electronicSignatures,
+        dmtaRounds,
+      },
+      explicitPipeline,
+    );
+
+    // Phase 2 Hard Acceptance #3: Cross-pipeline ACL check on mutations
+    const allowedPipelines = getAllowedPipelines(req);
+    for (const prjId of mutatedProjects) {
+      if (allowedPipelines) {
+        const acl = knowledgeGateway.checkPipelineAccess({
+          spaceIdOrProjectId: prjId,
+          allowedPipelines,
+          actor,
+          role,
+          targetId: prjId,
+          traceId,
+          channel: 'NexPharma-State-Write',
+        });
+        if (!acl.allowed) {
+          res.status(acl.status).json(acl.body);
+          return;
+        }
+      }
+
+      // Phase 2 Hard Acceptance #1: Dual-409 enforcement on frozen spaces!
+      const frozenCheck = knowledgeGateway.isSpaceFrozen(prjId);
+      if (frozenCheck.frozen) {
+        const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+          spaceIdOrProjectId: prjId,
+          actor,
+          role,
+          targetId: prjId,
+          traceId,
+        });
+        res.status(blocked.status).json(blocked.body);
+        return;
+      }
+    }
+
     const saved = workbenchStore.saveState({
       molecules,
       tasks,
@@ -238,6 +1064,19 @@ async function startServer() {
     const coSignerActor = getActor(req);
     const coSignerRole = getRole(req);
 
+    if (coSignerRole === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor: coSignerActor,
+        croPartner: getCroPartner(req),
+        action: `POST /signatures/${sigId}/cosign`,
+        targetId: sigId,
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
     if (!coSignNote) {
       res.status(400).json({ error: 'COSIGN_NOTE_REQUIRED', message: '执行二审电子复核签章必须填写核查意见' });
       return;
@@ -249,6 +1088,24 @@ async function startServer() {
       res.status(404).json({ error: 'SIGNATURE_NOT_FOUND', message: '未找到对应的电子签核记录' });
       return;
     }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: target.projectId,
+        allowedPipelines,
+        actor: coSignerActor,
+        role: coSignerRole,
+        targetId: target.id,
+        traceId: getTraceId(req),
+        channel: 'NexPharma-CoSign',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
     if (target.status === 'dual_approved') {
       res.status(409).json({ error: 'ALREADY_DUAL_APPROVED', message: '该电子签核已完成双人复核批准，禁止重复签章' });
       return;
@@ -310,6 +1167,7 @@ async function startServer() {
       ...knowledgeGateway.getStatus(),
       mcpAuthConfigured: Boolean(OPENBOT_MCP_TOKEN),
       corsAllowedOriginsCount: ALLOWED_ORIGINS.size,
+      outboxPendingCount: knowledgeGateway.getOutboxStatus().pendingCount,
     });
   });
 
@@ -345,6 +1203,36 @@ async function startServer() {
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
     const actor = getActor(req);
     const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: spaceId,
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /v2/spaces/${spaceId}:freeze`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: spaceId,
+        traceId,
+        channel: 'KnowledgeOS-Freeze',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
 
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
@@ -358,8 +1246,23 @@ async function startServer() {
         res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
         return;
       }
-    } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游 knowledge-sdk 冻结请求失败' });
+    } catch (err) {
+      const queued = knowledgeGateway.enqueueOutbox({
+        idempotencyKey: getIdempotencyKey(req),
+        v2Path: `/v2/spaces/${encodeURIComponent(spaceId)}:freeze`,
+        spaceId,
+        actor,
+        role,
+        traceId,
+        payload: { reason },
+        lastError: err instanceof Error ? err.message : '上游冻结网络异常',
+      });
+      res.status(202).json({
+        queuedInOutbox: true,
+        deduplicated: queued.deduplicated,
+        item: queued.item,
+        message: '上游 KnowledgeOS 暂不可达，冻结指令已持久化至本地 Outbox 队列等待断网恢复重放。',
+      });
       return;
     }
 
@@ -373,6 +1276,19 @@ async function startServer() {
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
     const actor = getActor(req);
     const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: spaceId,
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /v2/spaces/${spaceId}:unfreeze`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
 
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
@@ -386,8 +1302,23 @@ async function startServer() {
         res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
         return;
       }
-    } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游 knowledge-sdk 解冻请求失败' });
+    } catch (err) {
+      const queued = knowledgeGateway.enqueueOutbox({
+        idempotencyKey: getIdempotencyKey(req),
+        v2Path: `/v2/spaces/${encodeURIComponent(spaceId)}:unfreeze`,
+        spaceId,
+        actor,
+        role,
+        traceId,
+        payload: { reason, role },
+        lastError: err instanceof Error ? err.message : '上游解冻网络异常',
+      });
+      res.status(202).json({
+        queuedInOutbox: true,
+        deduplicated: queued.deduplicated,
+        item: queued.item,
+        message: '上游 KnowledgeOS 暂不可达，解冻指令已持久化至本地 Outbox 队列等待重放。',
+      });
       return;
     }
 
@@ -401,6 +1332,38 @@ async function startServer() {
     const query = typeof req.body?.query === 'string' ? req.body.query : '';
     const moleculeId = typeof req.body?.moleculeId === 'string' ? req.body.moleculeId : undefined;
     const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: spaceId || 'SPC-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /v2/retrieval:search',
+        targetId: moleculeId || query,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && spaceId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId || spaceId,
+        traceId,
+        channel: 'KnowledgeOS-Retrieval',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
 
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
@@ -432,6 +1395,20 @@ async function startServer() {
     const chunkId = typeof req.body?.chunkId === 'string' ? req.body.chunkId : 'chunk-01';
     const sha256 = typeof req.body?.sha256 === 'string' ? req.body.sha256 : undefined;
     const actor = getActor(req);
+    const role = getRole(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'SPC-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /v2/citations:verify',
+        targetId: docId,
+        traceId: getTraceId(req),
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
 
     if (!docId) {
       res.status(400).json({ error: 'DOC_ID_REQUIRED', message: '缺少 docId 参数' });
@@ -464,11 +1441,45 @@ async function startServer() {
   // GET /api/knowledge/v2/assets
   app.get('/api/knowledge/v2/assets', async (req, res) => {
     const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined;
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: spaceId || 'SPC-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /v2/assets',
+        targetId: spaceId,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && spaceId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: spaceId,
+        traceId,
+        channel: 'KnowledgeOS-Assets',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
         'GET',
         spaceId ? `/v2/assets?space_id=${encodeURIComponent(spaceId)}` : '/v2/assets',
-        getActor(req),
+        actor,
       );
       if (proxied.proxied) {
         const status = proxied.status || 200;
@@ -484,7 +1495,7 @@ async function startServer() {
     res.json({ assets: knowledgeGateway.listAssets(spaceId) });
   });
 
-  // POST /api/knowledge/v2/assets (enforces 409 SPACE_COMPLIANCE_FROZEN)
+  // POST /api/knowledge/v2/assets (enforces 409 SPACE_COMPLIANCE_FROZEN, CONFIDENTIAL_IP SMILES redaction & Outbox durability)
   app.post('/api/knowledge/v2/assets', async (req, res) => {
     const spaceId = typeof req.body?.spaceId === 'string' ? req.body.spaceId : '';
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
@@ -495,28 +1506,96 @@ async function startServer() {
       : [];
     const snapshotRef = typeof req.body?.snapshotRef === 'string' ? req.body.snapshotRef : 'SNAP-AUTO';
     const eventType = req.body?.eventType;
+    const ipClassification = req.body?.ipClassification as IpClassification | undefined;
+    const redactSmiles = req.body?.redactSmiles !== false;
     const actor = getActor(req);
     const role = getRole(req);
+    const traceId = getTraceId(req);
+    const actorType = (req.body?.actorType as ActorType | undefined) ?? getActorType(req);
+    const signatureMeaning =
+      (typeof req.body?.signatureMeaning === 'string' ? req.body.signatureMeaning.trim() : undefined) ??
+      getSignatureMeaning(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: spaceId || 'SPC-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /v2/assets',
+        targetId: title,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
 
     if (!spaceId || !title || !content) {
       res.status(400).json({ error: 'INVALID_ASSET_PAYLOAD', message: 'spaceId、title、content 均为必填项' });
       return;
     }
 
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeIds[0] || spaceId,
+        traceId,
+        channel: 'KnowledgeOS-Ingest',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const upstreamPayload = {
+      space_id: spaceId,
+      title,
+      content,
+      metadata: {
+        category,
+        moleculeIds,
+        snapshotRef,
+        ip_classification: ipClassification || 'CONFIDENTIAL_IP',
+        llm_channel_policy: 'PRIVATE_VPC_ONLY',
+        actor_type: actorType || 'HUMAN',
+        signature_meaning: signatureMeaning,
+        trace_id: traceId,
+      },
+    };
+
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
         'POST',
         '/v2/assets',
         actor,
-        { space_id: spaceId, title, content, metadata: { category, moleculeIds, snapshotRef } },
+        upstreamPayload,
       );
       if (proxied.proxied) {
         const status = proxied.status || 201;
         res.status(status).json(normalizeAssetIngestPayload(proxied.data, spaceId));
         return;
       }
-    } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游资产入库失败' });
+    } catch (err) {
+      const queued = knowledgeGateway.enqueueOutbox({
+        idempotencyKey: getIdempotencyKey(req),
+        v2Path: '/v2/assets',
+        spaceId,
+        actor,
+        role,
+        traceId,
+        payload: upstreamPayload,
+        lastError: err instanceof Error ? err.message : '上游资产入库网络异常',
+      });
+      res.status(202).json({
+        queuedInOutbox: true,
+        deduplicated: queued.deduplicated,
+        item: queued.item,
+        message: '上游 KnowledgeOS 暂不可达，资产已持久化至本地 Outbox 队列，网络恢复后将幂等重放（零丢单、零重复审计）。',
+      });
       return;
     }
 
@@ -530,6 +1609,11 @@ async function startServer() {
       actor,
       role,
       eventType,
+      actorType,
+      signatureMeaning,
+      traceId,
+      ipClassification,
+      redactSmiles,
     });
     res.status(result.status).json(result.body);
   });
@@ -537,11 +1621,31 @@ async function startServer() {
   // GET /api/knowledge/v2/audit/events
   app.get('/api/knowledge/v2/audit/events', async (req, res) => {
     const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined;
+    const actor = getActor(req);
+    const role = getRole(req);
+    const allowedPipelines = getAllowedPipelines(req);
+
+    if (allowedPipelines && spaceId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: spaceId,
+        traceId: getTraceId(req),
+        channel: 'KnowledgeOS-Audit',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
         'GET',
         spaceId ? `/v2/audit/events?space_id=${encodeURIComponent(spaceId)}` : '/v2/audit/events',
-        getActor(req),
+        actor,
       );
       if (proxied.proxied) {
         const status = proxied.status || 200;
@@ -558,10 +1662,27 @@ async function startServer() {
     res.json(knowledgeGateway.listAuditEvents(spaceId));
   });
 
-  // GET /api/knowledge/v2/audit/export (GxP SoD Compliance Audit Package)
+  // GET /api/knowledge/v2/audit/export (GxP SoD Compliance Audit Package with role-based IP redaction)
   app.get('/api/knowledge/v2/audit/export', (req, res) => {
     const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId : undefined;
-    const bundle = knowledgeGateway.exportComplianceBundle(spaceId);
+    const role = getRole(req);
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && spaceId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: spaceId,
+        allowedPipelines,
+        actor: getActor(req),
+        role,
+        targetId: spaceId,
+        traceId: getTraceId(req),
+        channel: 'KnowledgeOS-Audit-Export',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+    const bundle = knowledgeGateway.exportComplianceBundle(spaceId, { viewerRole: role });
     res.json(bundle);
   });
 
@@ -581,21 +1702,59 @@ async function startServer() {
       res.status(401).json({ error: auth.error, message: auth.message });
       return;
     }
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
     const toolName = typeof req.body?.toolName === 'string' ? req.body.toolName : '';
     const args =
       req.body?.args && typeof req.body.args === 'object' && !Array.isArray(req.body.args)
         ? (req.body.args as Record<string, unknown>)
         : {};
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: typeof args.spaceId === 'string' ? args.spaceId : 'SPC-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `MCP:${toolName || 'invoke'}`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
     if (!toolName) {
       res.status(400).json({ error: 'TOOL_NAME_REQUIRED', message: '缺少 toolName 参数' });
       return;
     }
+
+    const molecules = workbenchStore.getState().molecules;
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const targetSpaces = resolveMcpTargetSpaces(args, molecules);
+      for (const target of targetSpaces) {
+        const acl = knowledgeGateway.checkPipelineAccess({
+          spaceIdOrProjectId: target,
+          allowedPipelines,
+          actor,
+          role,
+          targetId: `${toolName}:${target}`,
+          traceId,
+          channel: 'OpenBot-MCP-REST',
+        });
+        if (!acl.allowed) {
+          res.status(acl.status).json(acl.body);
+          return;
+        }
+      }
+    }
+
     const result = knowledgeGateway.invokeMcpTool({
       toolName,
       args,
-      actor: getActor(req),
-      role: getRole(req),
-      molecules: workbenchStore.getState().molecules,
+      actor,
+      role,
+      molecules,
     });
     res.status(result.status).json(result.body);
   });
@@ -662,11 +1821,31 @@ async function startServer() {
     }
 
     if (method === 'tools/call') {
+      const actor = getActor(req);
+      const role = getRole(req);
+      const traceId = getTraceId(req);
       const toolName = typeof params.name === 'string' ? params.name : '';
       const toolArgs =
         params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
           ? (params.arguments as Record<string, unknown>)
           : {};
+
+      if (role === '外部 CRO') {
+        const denied = knowledgeGateway.recordCroAccessDenied({
+          spaceIdOrProjectId: typeof toolArgs.spaceId === 'string' ? toolArgs.spaceId : 'SPC-KRAS-G12D',
+          actor,
+          croPartner: getCroPartner(req),
+          action: `MCP-RPC:${toolName || 'call'}`,
+          traceId,
+        });
+        res.status(403).json({
+          jsonrpc: '2.0',
+          id: rpcId,
+          error: { code: -32003, message: denied.body.message, data: denied.body },
+        });
+        return;
+      }
+
       if (!toolName) {
         res.status(400).json({
           jsonrpc: '2.0',
@@ -675,12 +1854,38 @@ async function startServer() {
         });
         return;
       }
+
+      const molecules = workbenchStore.getState().molecules;
+      const allowedPipelines = getAllowedPipelines(req);
+      if (allowedPipelines) {
+        const targetSpaces = resolveMcpTargetSpaces(toolArgs, molecules);
+        for (const target of targetSpaces) {
+          const acl = knowledgeGateway.checkPipelineAccess({
+            spaceIdOrProjectId: target,
+            allowedPipelines,
+            actor,
+            role,
+            targetId: `${toolName}:${target}`,
+            traceId,
+            channel: 'OpenBot-MCP-JSONRPC',
+          });
+          if (!acl.allowed) {
+            res.status(403).json({
+              jsonrpc: '2.0',
+              id: rpcId,
+              error: { code: -32003, message: String(acl.body.message || 'Forbidden'), data: acl.body },
+            });
+            return;
+          }
+        }
+      }
+
       const invokeRes = knowledgeGateway.invokeMcpTool({
         toolName,
         args: toolArgs,
-        actor: getActor(req),
-        role: getRole(req),
-        molecules: workbenchStore.getState().molecules,
+        actor,
+        role,
+        molecules,
       });
       if (invokeRes.status !== 200) {
         res.status(invokeRes.status).json({

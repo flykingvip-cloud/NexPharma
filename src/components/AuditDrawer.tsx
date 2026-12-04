@@ -78,7 +78,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const [targetId, setTargetId] = useState<string>(activeMoleculeId);
   const [author, setAuthor] = useState<string>(identity.actor);
   const [role, setRole] = useState<ReviewAnnotation['role']>(
-    identity.role === 'QA 合规官' ? '药物化学' : identity.role,
+    identity.role === 'QA 合规官' || identity.role === '外部 CRO' ? '药物化学' : identity.role,
   );
   const [tag, setTag] = useState<ReviewAnnotation['tag']>('结论');
   const [content, setContent] = useState<string>('');
@@ -96,7 +96,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     if (isOpen) {
       if (activeMoleculeId) setTargetId(activeMoleculeId);
       setAuthor(identity.actor);
-      if (identity.role !== 'QA 合规官') {
+      if (identity.role !== 'QA 合规官' && identity.role !== '外部 CRO') {
         setRole(identity.role);
       }
     }
@@ -392,12 +392,24 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                         <p className="text-slate-700 leading-relaxed">{evt.summary}</p>
                         <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono">
                           <span>
-                            {evt.actor} ({evt.role}) · {evt.v21Trace.policy_decision}
+                            {evt.actor} ({evt.role}) · {evt.v21Trace.actor_type ?? 'HUMAN'} ·{' '}
+                            {evt.v21Trace.policy_decision}
+                            {evt.v21Trace.security_event_schema ? ' · ks_v7_security_event' : ''}
                           </span>
                           <span title={evt.entryHash}>
                             hash: {evt.entryHash.slice(0, 12)}…
                           </span>
                         </div>
+                        {(evt.v21Trace.signature_meaning || evt.v21Trace.trace_id) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+                            <span>
+                              {evt.v21Trace.signature_meaning
+                                ? `签核语义：${evt.v21Trace.signature_meaning}`
+                                : `agent_id：${evt.v21Trace.agent_id ?? evt.v21Trace.agent}`}
+                            </span>
+                            {evt.v21Trace.trace_id && <span>trace: {evt.v21Trace.trace_id}</span>}
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -570,7 +582,19 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                           {asset.createdAt}
                         </span>
                       </div>
-                      <div className="font-semibold text-slate-900">{asset.title}</div>
+                      <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
+                        <span>{asset.title}</span>
+                        {asset.ipClassification === 'CONFIDENTIAL_IP' && (
+                          <span className="font-mono text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                            CONFIDENTIAL_IP · PRIVATE_VPC_ONLY
+                          </span>
+                        )}
+                        {asset.smilesRedacted && (
+                          <span className="font-mono text-[10px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            SMILES 已脱敏
+                          </span>
+                        )}
+                      </div>
                       <p className="text-slate-600 leading-relaxed">{asset.excerpt}</p>
                       <div className="font-mono text-[10px] text-slate-400 break-all pt-0.5">
                         {asset.uri} · sha256:{asset.sha256.slice(0, 14)}…

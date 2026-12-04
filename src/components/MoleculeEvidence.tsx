@@ -159,7 +159,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
   // Inline review comment
   const [commentText, setCommentText] = useState<string>('');
   const [commentRole, setCommentRole] = useState<ReviewAnnotation['role']>(
-    identity.role === 'QA 合规官' ? '药物化学' : identity.role,
+    identity.role === 'QA 合规官' || identity.role === '外部 CRO' ? '药物化学' : identity.role,
   );
 
   // Structured Elimination & Lock Gatekeeping Modals + 21 CFR Part 11 Co-Sign
@@ -187,7 +187,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
   const isQaReadOnly = Boolean(identity.readOnlyQa || identity.role === 'QA 合规官');
 
   useEffect(() => {
-    if (identity.role !== 'QA 合规官') {
+    if (identity.role !== 'QA 合规官' && identity.role !== '外部 CRO') {
       setCommentRole(identity.role);
     }
   }, [identity.role]);

@@ -242,11 +242,25 @@ export function normalizeAuditEvent(raw: unknown): HashChainedAuditEvent {
     v21Trace: {
       tenant_id: pickStr(trace, ['tenant_id', 'tenantId'], ''),
       space_id: pickStr(trace, ['space_id', 'spaceId'], spaceId),
+      pipeline_code: pickStr(trace, ['pipeline_code', 'pipelineCode'], spaceId.replace(/^SPC-/, 'PRJ-')),
+      ...(pickStr(trace, ['candidate_id', 'candidateId']) ? { candidate_id: pickStr(trace, ['candidate_id', 'candidateId']) } : {}),
+      snap_id: pickStr(trace, ['snap_id', 'snapId'], pickStr(obj, ['snapshotRef', 'snapshot_ref'], '')),
+      kb_snapshot_version: pickStr(trace, ['kb_snapshot_version', 'kbSnapshotVersion'], 'kb-v7.live'),
+      ...(pickStr(trace, ['model_version', 'modelVersion']) ? { model_version: pickStr(trace, ['model_version', 'modelVersion']) } : {}),
+      trace_id: pickStr(trace, ['trace_id', 'traceId'], pickStr(trace, ['request_id', 'requestId'], 'trc_live')),
       actor: pickStr(trace, ['actor'], actor),
+      actor_type: (pickStr(trace, ['actor_type', 'actorType'], 'HUMAN') as HashChainedAuditEvent['v21Trace']['actor_type']),
       agent: pickStr(trace, ['agent'], 'nexpharma-workbench'),
+      agent_id: pickStr(trace, ['agent_id', 'agentId'], pickStr(trace, ['agent'], 'nexpharma-workbench')),
+      ...(pickStr(trace, ['signature_meaning', 'signatureMeaning'])
+        ? { signature_meaning: pickStr(trace, ['signature_meaning', 'signatureMeaning']) }
+        : {}),
       purpose: pickStr(trace, ['purpose'], 'pharma_rd_governance'),
       request_id: pickStr(trace, ['request_id', 'requestId'], ''),
       policy_decision: policyDecision,
+      ...(pickStr(trace, ['security_event_schema', 'securityEventSchema']) === 'ks_v7_security_event'
+        ? { security_event_schema: 'ks_v7_security_event' as const }
+        : {}),
     },
   };
 }

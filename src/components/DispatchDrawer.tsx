@@ -1,16 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   Clock,
   FileSpreadsheet,
   FlaskConical,
   Lock,
+  Mail,
   Package,
+  RefreshCw,
+  Send,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import type { CompoundBatch, ExperimentTask, MoleculeCandidate } from '../types/discovery';
+import type { OpenBotCroHandoff } from '../services/knowledgeClient';
 import { getMoleculeInventorySummary, validateDispatchForm } from '../utils/discoveryLogic';
 
 export interface DispatchDraftPayload {
@@ -38,11 +43,16 @@ interface DispatchDrawerProps {
   freezeReason?: string | null;
   isQaReadOnly?: boolean;
   tasks: ExperimentTask[];
+  croHandoffs?: OpenBotCroHandoff[];
   onClose: () => void;
   onInspectMolecule?: (moleculeId: string) => void;
   onOpenAssayImport?: () => void;
   onCreateTask: (task: Omit<ExperimentTask, 'id' | 'createdAt' | 'status'>) => Promise<boolean> | boolean | void;
   onSimulateTaskReturn: (taskId: string) => void;
+  onCroBotFollowUp?: (
+    handoffId: string,
+    action: 'send_email' | 'send_reminder' | 'cro_ack' | 'retry_webhook',
+  ) => Promise<void> | void;
 }
 
 const CRO_PARTNERS = [
@@ -95,14 +105,18 @@ export const DispatchDrawer: React.FC<DispatchDrawerProps> = ({
   freezeReason = null,
   isQaReadOnly = false,
   tasks,
+  croHandoffs = [],
   onClose,
   onInspectMolecule,
   onOpenAssayImport,
   onCreateTask,
   onSimulateTaskReturn,
+  onCroBotFollowUp,
 }) => {
   const projectMols = molecules.filter((m) => m.projectId === projectId);
   const projectTasks = tasks.filter((t) => t.projectId === projectId);
+  const [expandedEmailTaskId, setExpandedEmailTaskId] = useState<string | null>(null);
+  const [busyHandoffId, setBusyHandoffId] = useState<string | null>(null);
 
   const [selectedMolIds, setSelectedMolIds] = useState<string[]>(initialMoleculeIds);
   const [taskType, setTaskType] = useState<ExperimentTask['taskType']>('体外生化/细胞测定');
@@ -577,6 +591,16 @@ export const DispatchDrawer: React.FC<DispatchDrawerProps> = ({
                 />
               </div>
 
+              <div className="p-3 rounded-md border border-sky-200 bg-sky-50/70 text-xs text-sky-950 space-y-1">
+                <div className="font-semibold inline-flex items-center gap-1.5 text-sky-900">
+                  <Bot className="w-3.5 h-3.5 text-sky-700" />
+                  OpenBot 外协跟进机器人自动接管（openbot-cro-coordinator）
+                </div>
+                <p className="text-[11px] text-sky-900/90 leading-relaxed">
+                  确认派发后，系统自动将脱敏盲样工单（零未公开 SMILES 外发）移交 OpenBot 负责该职责的机器人接管，由其向 {croPartner} 发送派单邮件并按 D+2 周期持续催办跟进。
+                </p>
+              </div>
+
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="button"
@@ -590,7 +614,7 @@ export const DispatchDrawer: React.FC<DispatchDrawerProps> = ({
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md"
                 >
                   <FlaskConical className="w-3.5 h-3.5" />
-                  确认派发工单
+                  确认派发并移交 OpenBot 机器人
                 </button>
               </div>
             </form>
@@ -619,10 +643,26 @@ export const DispatchDrawer: React.FC<DispatchDrawerProps> = ({
               ) : (
                 projectTasks.map((task) => {
                   const isHighlighted = highlightedTaskId === task.id;
+                  const handoff = croHandoffs.find((h) => h.taskId === task.id);
+                  const isEmailOpen = expandedEmailTaskId === task.id;
+                  const statusLabel = handoff
+                    ? handoff.status === 'cro_acked'
+                      ? '● CRO 已确认接单'
+                      : handoff.status === 'followup_sent'
+                        ? `◐ 机器人催办跟进中 (已跟进 ${handoff.followUpCount} 次)`
+                        : handoff.status === 'email_sent'
+                          ? '◐ 机器人已外发脱敏邮件'
+                          : handoff.status === 'bot_accepted'
+                            ? '◐ OpenBot Webhook 已签收发信中'
+                            : handoff.status === 'delivery_failed'
+                              ? '▲ 推送异常（待重试/MCP 拉取）'
+                              : '○ 等待机器人接管'
+                    : null;
+
                   return (
                   <div
                     key={task.id}
-                    className={`p-4 rounded-lg border space-y-2 text-xs transition-colors ${
+                    className={`p-4 rounded-lg border space-y-2.5 text-xs transition-colors ${
                       isHighlighted
                         ? 'border-sky-600 bg-sky-50/40 ring-1 ring-sky-600/20'
                         : 'border-slate-200 bg-white'
@@ -669,6 +709,128 @@ export const DispatchDrawer: React.FC<DispatchDrawerProps> = ({
                       <div>方案：{task.concentrationGradient}</div>
                       <div>对照：{task.controlGroup}</div>
                     </div>
+
+                    {/* OpenBot CRO Coordinator Bot Takeover Panel */}
+                    {handoff && (
+                      <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-slate-900">
+                            <Bot className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+                            <span>{handoff.assignedBotName}</span>
+                            <span className="font-mono text-[10px] text-slate-500">
+                              ({handoff.assignedBotId})
+                            </span>
+                          </span>
+                          <span
+                            className={`text-[11px] font-medium ${
+                              handoff.status === 'cro_acked'
+                                ? 'text-emerald-700'
+                                : handoff.status === 'delivery_failed'
+                                  ? 'text-rose-700'
+                                  : 'text-sky-800'
+                            }`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] text-slate-600 space-y-0.5">
+                          <div className="truncate">
+                            收件通道：<span className="font-mono text-slate-800">{handoff.emailDraft.toHint}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-500">
+                            <span>盲样：{handoff.maskedSampleCodes.join(', ')} · SMILES 已脱敏</span>
+                            <span>下次催办：{handoff.nextFollowUpAt}</span>
+                          </div>
+                          {handoff.lastError && (
+                            <div className="text-rose-700 font-mono text-[11px]">
+                              异常：{handoff.lastError}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedEmailTaskId(isEmailOpen ? null : task.id)}
+                            className="inline-flex items-center gap-1 text-[11px] text-slate-700 hover:text-sky-800 font-medium"
+                          >
+                            <Mail className="w-3 h-3" />
+                            {isEmailOpen ? '收起脱敏邮件与跟进记录' : `查看脱敏邮件与跟进记录 (${handoff.timeline.length})`}
+                          </button>
+
+                          {onCroBotFollowUp && task.status !== '已回流' && (
+                            <div className="flex items-center gap-2">
+                              {handoff.status === 'delivery_failed' && (
+                                <button
+                                  type="button"
+                                  disabled={busyHandoffId === handoff.handoffId}
+                                  onClick={async () => {
+                                    setBusyHandoffId(handoff.handoffId);
+                                    try {
+                                      await onCroBotFollowUp(handoff.handoffId, 'retry_webhook');
+                                    } finally {
+                                      setBusyHandoffId(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 hover:text-amber-950"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  重试推送
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyHandoffId === handoff.handoffId}
+                                onClick={async () => {
+                                  setBusyHandoffId(handoff.handoffId);
+                                  try {
+                                    await onCroBotFollowUp(handoff.handoffId, 'send_reminder');
+                                  } finally {
+                                    setBusyHandoffId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-800 hover:text-sky-950"
+                              >
+                                <Send className="w-3 h-3" />
+                                {busyHandoffId === handoff.handoffId ? '催办中...' : '触发机器人催办邮件'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {isEmailOpen && (
+                          <div className="mt-2 pt-2 border-t border-slate-200 space-y-2 text-[11px]">
+                            <div className="p-2 rounded bg-white border border-slate-200 space-y-1">
+                              <div className="font-semibold text-slate-800">
+                                邮件主题：{handoff.emailDraft.subject}
+                              </div>
+                              <p className="text-slate-600 leading-relaxed">
+                                {handoff.emailDraft.bodyPreview}
+                              </p>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="font-medium text-slate-700">OpenBot 机器人跟进时间线</div>
+                              {handoff.timeline.map((evt) => (
+                                <div
+                                  key={evt.id}
+                                  className="pl-2.5 border-l-2 border-sky-300 space-y-0.5 py-0.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-medium text-slate-800">{evt.action}</span>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      {evt.timestamp}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-600 leading-snug">{evt.detail}</p>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
                       <span className="text-[11px] text-slate-400 font-mono inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" />

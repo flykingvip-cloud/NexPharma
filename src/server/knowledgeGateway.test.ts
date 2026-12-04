@@ -12,6 +12,12 @@ import {
 } from './liveAdapters.ts';
 import { WorkbenchStore } from './workbenchStore.ts';
 import { INITIAL_MOLECULES } from '../data/seedData.ts';
+import {
+  buildEnterpriseOpenBotBundle,
+  ENTERPRISE_PUBLIC_WORKERS,
+  MCP_PERMISSION_MATRIX,
+  PERSONAL_COPILOT_TEMPLATES,
+} from '../data/openBotCatalog.ts';
 
 test('KnowledgeGateway maps pharma pipelines 1:1 to isolated spaces', () => {
   const gw = new KnowledgeGateway(null);
@@ -458,7 +464,7 @@ test('liveAdapters normalize snake_case KnowledgeOS v2 payloads into camelCase w
 test('KnowledgeGateway exposes MCP JSON-RPC tool definitions and safe unconfigured live probe', async () => {
   const gw = new KnowledgeGateway(null);
   const rpcTools = gw.getMcpJsonRpcToolDefinitions();
-  assert.equal(rpcTools.length, 5);
+  assert.equal(rpcTools.length, 11);
   assert.ok(rpcTools.every((t) => t.inputSchema.type === 'object' && Array.isArray(t.inputSchema.required)));
 
   const probe = await gw.probeLiveUpstream('陈明远 博士');
@@ -467,3 +473,410 @@ test('KnowledgeGateway exposes MCP JSON-RPC tool definitions and safe unconfigur
   assert.equal(probe.ok, false);
   assert.ok(probe.message.includes('KNOWLEDGE_SDK_BASE_URL'));
 });
+
+test('Phase 2 Hard Acceptance #1 & #3: Dual-409 freeze block, cross-pipeline ACL ks_v7_security_event, and CRO denial', () => {
+  const gw = new KnowledgeGateway(null);
+
+  // Cross-pipeline ACL: TYK2-only account attempting to access KRAS space -> 403 + ks_v7_security_event
+  const deniedAcl = gw.checkPipelineAccess({
+    spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+    actor: '周明哲 (TYK2 专项)',
+    role: '计算化学',
+    targetId: 'MF-108',
+    traceId: 'trc_acl_001',
+    channel: 'OpenBot-MCP-JSONRPC',
+  });
+  assert.equal(deniedAcl.allowed, false);
+  assert.equal(deniedAcl.status, 403);
+  assert.equal(deniedAcl.body.error, 'PIPELINE_SCOPE_FORBIDDEN');
+  assert.equal(deniedAcl.body.securityEventSchema, 'ks_v7_security_event');
+
+  const allowedAcl = gw.checkPipelineAccess({
+    spaceIdOrProjectId: 'SPC-TYK2-JH2',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+    actor: '周明哲 (TYK2 专项)',
+    role: '计算化学',
+  });
+  assert.equal(allowedAcl.allowed, true);
+
+  // Dual-409 freeze guard on NexPharma workbench mutation
+  gw.freezeSpace('SPC-KRAS-G12D', 'IND hold', '赵谨言 (QA)', 'QA 合规官');
+  assert.equal(gw.isSpaceFrozen('PRJ-KRAS-G12D').frozen, true);
+  const dualBlock = gw.recordFrozenWorkbenchMutationBlock({
+    spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+    actor: '陈明远 博士',
+    role: '药物化学',
+    targetId: 'PRJ-KRAS-G12D',
+    traceId: 'trc_freeze_409',
+  });
+  assert.equal(dualBlock.status, 409);
+  assert.equal(dualBlock.body.error, 'SPACE_COMPLIANCE_FROZEN');
+  assert.equal(dualBlock.body.audit.v21Trace.security_event_schema, 'ks_v7_security_event');
+  assert.equal(dualBlock.body.audit.v21Trace.trace_id, 'trc_freeze_409');
+
+  // External CRO denied access audit
+  const croDeny = gw.recordCroAccessDenied({
+    spaceIdOrProjectId: 'SPC-KRAS-G12D',
+    actor: '药明康德 CRO 协作者',
+    croPartner: '药明康德生物测定部',
+    action: 'POST /v2/retrieval:search',
+  });
+  assert.equal(croDeny.status, 403);
+  assert.equal(croDeny.body.error, 'CRO_SCOPE_FORBIDDEN');
+  assert.equal(gw.verifyAuditChain().valid, true);
+});
+
+test('Phase 2 Hard Acceptance #2: Persistent Outbox zero-loss recovery & idempotent zero-duplicate replay', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexpharma-outbox-'));
+  const storePath = path.join(tmpDir, 'knowledge-store.json');
+
+  try {
+    const gw1 = new KnowledgeGateway(storePath);
+    const first = gw1.enqueueOutbox({
+      idempotencyKey: 'idem_kras_001',
+      v2Path: '/v2/assets',
+      spaceId: 'SPC-KRAS-G12D',
+      actor: '陈明远 博士',
+      role: '药物化学',
+      traceId: 'trc_outbox_1',
+      payload: { title: 'Outage test asset' },
+      lastError: 'ECONNREFUSED',
+    });
+    assert.equal(first.deduplicated, false);
+
+    // Duplicate enqueue with identical idempotencyKey must deduplicate cleanly
+    const dup = gw1.enqueueOutbox({
+      idempotencyKey: 'idem_kras_001',
+      v2Path: '/v2/assets',
+      spaceId: 'SPC-KRAS-G12D',
+      actor: '陈明远 博士',
+      role: '药物化学',
+      payload: { title: 'Outage test asset' },
+    });
+    assert.equal(dup.deduplicated, true);
+    assert.equal(gw1.getOutboxStatus().pendingCount, 1);
+
+    // Simulate restart during outage -> pending item survives on disk
+    const gw2 = new KnowledgeGateway(storePath);
+    assert.equal(gw2.getOutboxStatus().pendingCount, 1);
+
+    // Replay once upstream recovers
+    let deliveredKeys: string[] = [];
+    const replay1 = await gw2.replayOutbox(async (item) => {
+      deliveredKeys.push(item.idempotencyKey);
+      return { ok: true, status: 201 };
+    });
+    assert.equal(replay1.delivered, 1);
+    assert.equal(replay1.remaining, 0);
+    assert.deepEqual(deliveredKeys, ['idem_kras_001']);
+
+    // Second replay must be a no-op (zero duplicate delivery & zero duplicate audit)
+    const replay2 = await gw2.replayOutbox(async (item) => {
+      deliveredKeys.push(item.idempotencyKey);
+      return { ok: true, status: 201 };
+    });
+    assert.equal(replay2.attempted, 0);
+    assert.equal(deliveredKeys.length, 1);
+    assert.equal(gw2.verifyAuditChain().valid, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CONFIDENTIAL_IP redacts unpatented SMILES before indexing and records dual-track actor_type & signature_meaning', () => {
+  const gw = new KnowledgeGateway(null);
+  const rawSmiles = 'FC1=CC(C2=NC3=C(N=C(N4CCN(CC4)C(=O)C=C)N=C3C=C2)OC5CC5)=CC=C1';
+  const res = gw.ingestAsset({
+    spaceId: 'SPC-KRAS-G12D',
+    category: 'DMTA 决策快照',
+    title: 'MF-108 PCC 锁定快照',
+    content: `PCC 锁定审批完成。SMILES：${rawSmiles}，具备成药优势。`,
+    moleculeIds: ['MF-108'],
+    snapshotRef: 'SNAP-PCC-108',
+    actor: '陈明远 博士',
+    role: '药物化学',
+    actorType: 'HUMAN',
+    signatureMeaning: '药化负责人 PCC 锁定审批',
+    traceId: 'trc_ip_redaction',
+    ipClassification: 'CONFIDENTIAL_IP',
+    redactSmiles: true,
+  });
+  assert.equal(res.status, 201);
+  const body = res.body as {
+    asset: { fullText: string; ipClassification: string; llmChannelPolicy: string; smilesRedacted: boolean };
+    audit: { v21Trace: { actor_type: string; signature_meaning: string; trace_id: string } };
+  };
+  assert.equal(body.asset.ipClassification, 'CONFIDENTIAL_IP');
+  assert.equal(body.asset.llmChannelPolicy, 'PRIVATE_VPC_ONLY');
+  assert.equal(body.asset.smilesRedacted, true);
+  assert.ok(!body.asset.fullText.includes(rawSmiles));
+  assert.ok(body.asset.fullText.includes('CONFIDENTIAL_SMILES_REF::MF-108:'));
+  assert.equal(body.audit.v21Trace.actor_type, 'HUMAN');
+  assert.equal(body.audit.v21Trace.signature_meaning, '药化负责人 PCC 锁定审批');
+  assert.equal(body.audit.v21Trace.trace_id, 'trc_ip_redaction');
+});
+
+test('OpenBot CRO Coordinator Bot takes over WuXi dispatch with SMILES redaction, follow-up reminders, CRO ack, and MCP tools', async () => {
+  const gw = new KnowledgeGateway(null);
+  const rawSmiles = 'FC1=CC(C2=NC3=C(N=C(N4CCN(CC4)C(=O)C=C)N=C3C=C2)OC5CC5)=CC=C1';
+
+  const handoffRes = await gw.dispatchToOpenBotCroBot({
+    taskId: 'EXP-2026-099',
+    projectId: 'PRJ-KRAS-G12D',
+    croPartner: '药明康德 · 体内药代中心',
+    taskType: '体内 PK/PD 与安全性',
+    moleculeIds: ['MF-108'],
+    lotId: 'LOT-MF108-B',
+    sampleAmountMg: 50,
+    concentrationGradient: 'IV 2 mpk / PO 10 mpk',
+    controlGroup: 'Vehicle + MRTX1133',
+    priority: '高',
+    dueDate: '2026-12-18',
+    notes: `请按盲样测定，SMILES: ${rawSmiles}`,
+    actor: '陈明远 博士',
+    role: '药物化学',
+    traceId: 'trc_cro_bot_099',
+  });
+
+  assert.equal(handoffRes.status, 201);
+  const { handoff, audit } = handoffRes.body as {
+    handoff: {
+      handoffId: string;
+      assignedBotId: string;
+      maskedSampleCodes: string[];
+      emailDraft: { bodyPreview: string; smilesRedacted: boolean };
+      status: string;
+    };
+    audit: { eventType: string; v21Trace: { actor_type: string; agent_id: string } };
+  };
+  assert.equal(handoff.assignedBotId, 'openbot-cro-coordinator');
+  assert.deepEqual(handoff.maskedSampleCodes, ['LOT-MASKED-MF-108']);
+  assert.equal(handoff.emailDraft.smilesRedacted, true);
+  assert.ok(!handoff.emailDraft.bodyPreview.includes(rawSmiles));
+  assert.equal(audit.eventType, 'CRO_BOT_HANDOFF');
+  assert.equal(audit.v21Trace.actor_type, 'HUMAN_CONFIRMED_AGENT');
+  assert.equal(audit.v21Trace.agent_id, 'openbot-cro-coordinator');
+
+  // MCP tool: OpenBot pulls pending handoffs
+  const mcpList = gw.invokeMcpTool({
+    toolName: 'list_pending_cro_handoffs',
+    args: { croPartner: '药明康德' },
+    actor: 'openbot-cro-coordinator',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(mcpList.status, 200);
+  const listed = (mcpList.body as unknown as { result: { handoffs: Array<{ taskId: string }> } }).result.handoffs;
+  assert.ok(listed.some((h) => h.taskId === 'EXP-2026-099'));
+
+  // MCP tool: OpenBot reports reminder sent
+  const mcpFollow = gw.invokeMcpTool({
+    toolName: 'report_cro_bot_followup',
+    args: {
+      handoffId: handoff.handoffId,
+      action: 'send_reminder',
+      note: '已向药明康德项目经理发送 D+2 进度催办邮件',
+    },
+    actor: 'openbot-cro-coordinator',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(mcpFollow.status, 200);
+  assert.equal((mcpFollow.body as unknown as { result: { status: string } }).result.status, 'followup_sent');
+
+  // External CRO acknowledges receipt
+  const ackRes = await gw.triggerCroBotFollowUp({
+    handoffId: handoff.handoffId,
+    action: 'cro_ack',
+    actor: '药明康德 CRO 协作者',
+    role: '外部 CRO',
+  });
+  assert.equal(ackRes.status, 200);
+  assert.equal((ackRes.body as { handoff: { status: string } }).handoff.status, 'cro_acked');
+
+  // Frozen space blocks new CRO bot handoff with 409
+  gw.freezeSpace('SPC-KRAS-G12D', 'IND legal hold', '赵谨言 (QA)', 'QA 合规官');
+  const frozenHandoff = await gw.dispatchToOpenBotCroBot({
+    taskId: 'EXP-2026-100',
+    projectId: 'PRJ-KRAS-G12D',
+    croPartner: '药明康德 · 体内药代中心',
+    taskType: '体内 PK/PD 与安全性',
+    moleculeIds: ['MF-108'],
+    sampleAmountMg: 20,
+    concentrationGradient: 'IV 2 mpk',
+    controlGroup: 'Vehicle',
+    priority: '高',
+    dueDate: '2026-12-20',
+    actor: '陈明远 博士',
+    role: '药物化学',
+  });
+  assert.equal(frozenHandoff.status, 409);
+  assert.equal(gw.verifyAuditChain().valid, true);
+});
+
+test('OpenBot Autonomous Foundation: Event Bus SMILES redaction, AI4S Compute Gateway, Proposal Inbox review, 409 freeze, and 4 new MCP tools', async () => {
+  const gw = new KnowledgeGateway(null);
+  const rawSmiles = 'FC1=CC(C2=NC3=C(N=C(N4CCN(CC4)C(=O)C=C)N=C3C=C2)OC5CC5)=CC=C1';
+
+  // 1. Emit domain event with unpatented SMILES -> auto-redacted & routed to bot_medchem_designer
+  const evt = await gw.emitDomainEvent({
+    eventType: 'WET_LAB_DEVIATION_HIGH',
+    projectId: 'PRJ-KRAS-G12D',
+    targetId: 'MF-108',
+    summary: `湿实验偏差超阈值，SMILES: ${rawSmiles}`,
+    payload: { deltaFold: 2.8, moleculeId: 'MF-108' },
+    actor: '陈明远 博士',
+    role: '药物化学',
+  });
+  assert.equal(evt.targetBotId, 'bot_medchem_designer');
+  assert.equal(evt.smilesRedacted, true);
+  assert.ok(!evt.summary.includes(rawSmiles));
+
+  // 2. MCP poll_domain_events + ackDomainEvents
+  const polled = gw.invokeMcpTool({
+    toolName: 'poll_domain_events',
+    args: { targetBotId: 'bot_medchem_designer', onlyUnacked: true },
+    actor: 'bot_medchem_designer',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(polled.status, 200);
+  const polledEvents = (polled.body as unknown as { result: { events: Array<{ eventId: string }> } })
+    .result.events;
+  assert.ok(polledEvents.some((e) => e.eventId === evt.eventId));
+
+  const ackedCount = gw.ackDomainEvents([evt.eventId]);
+  assert.equal(ackedCount, 1);
+
+  // 3. Submit AI4S compute job via MCP & query status
+  const mcpJob = gw.invokeMcpTool({
+    toolName: 'submit_ai4s_compute_job',
+    args: {
+      projectId: 'PRJ-KRAS-G12D',
+      taskType: 'admet_herg_predict',
+      moleculeIds: ['MF-108'],
+      botId: 'bot_medchem_designer',
+    },
+    actor: 'bot_medchem_designer',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(mcpJob.status, 200);
+  const createdJobId = (mcpJob.body as unknown as { result: { job: { jobId: string } } }).result.job
+    .jobId;
+  const mcpStatus = gw.invokeMcpTool({
+    toolName: 'get_ai4s_job_status',
+    args: { jobId: createdJobId },
+    actor: 'bot_medchem_designer',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(mcpStatus.status, 200);
+  assert.equal(
+    (mcpStatus.body as unknown as { result: { job: { status: string } } }).result.job.status,
+    'completed',
+  );
+
+  // 4. Submit Agent Proposal via MCP & human scientist approves it
+  const mcpProp = gw.invokeMcpTool({
+    toolName: 'submit_agent_proposal',
+    args: {
+      projectId: 'PRJ-KRAS-G12D',
+      proposalType: 'sar_modification',
+      botId: 'bot_medchem_designer',
+      botName: '药化 SAR 设计数字人',
+      moleculeIds: ['MF-108'],
+      title: '建议优化 MF-108 侧链极性表面积以降低 CYP3A4 抑制',
+      rationale: '结合 ADMET 预测与历史构效关系，建议在 R3 位引入羟乙基。',
+      confidenceScore: 0.91,
+      citations: ['DOC-KRAS-SOP-01'],
+      actionPayload: { annotationContent: 'R3 位引入羟乙基修饰建议' },
+    },
+    actor: 'bot_medchem_designer',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(mcpProp.status, 200);
+  const proposalId = (
+    mcpProp.body as unknown as { result: { proposal: { proposalId: string } } }
+  ).result.proposal.proposalId;
+
+  const reviewRes = gw.reviewAgentProposal({
+    proposalId,
+    decision: 'approve',
+    actor: '陈明远 博士',
+    role: '药物化学',
+    reviewNote: '结构修饰合理，同意立项执行',
+  });
+  assert.equal(reviewRes.status, 200);
+  assert.equal(
+    (reviewRes.body as { proposal: { status: string } }).proposal.status,
+    'approved',
+  );
+
+  // 5. Full autonomous bot cycle (AI4S -> Event Bus -> Proposal Inbox)
+  const cycle = await gw.runAutonomousBotCycle({
+    projectId: 'PRJ-KRAS-G12D',
+    molecules: INITIAL_MOLECULES,
+    actor: '陈明远 博士',
+    role: '药物化学',
+  });
+  assert.equal(cycle.status, 201);
+  const cycleBody = cycle.body as {
+    job: { jobId: string };
+    event: { eventId: string; eventType: string };
+    proposal: { proposalId: string; status: string };
+  };
+  assert.ok(cycleBody.job.jobId.startsWith('AI4S-'));
+  assert.equal(cycleBody.event.eventType, 'AI4S_JOB_COMPLETED');
+  assert.equal(cycleBody.proposal.status, 'pending_review');
+
+  // 6. Frozen space blocks proposal approval and AI4S job submission with HTTP 409
+  gw.freezeSpace('SPC-KRAS-G12D', 'IND legal freeze', '赵谨言 (QA)', 'QA 合规官');
+  const blockedReview = gw.reviewAgentProposal({
+    proposalId: cycleBody.proposal.proposalId,
+    decision: 'approve',
+    actor: '陈明远 博士',
+    role: '药物化学',
+  });
+  assert.equal(blockedReview.status, 409);
+
+  const blockedJob = await gw.submitAi4sJob({
+    projectId: 'PRJ-KRAS-G12D',
+    taskType: 'molecular_docking_3d',
+    moleculeIds: ['MF-108'],
+    requestedBy: '陈明远 博士',
+    role: '药物化学',
+  });
+  assert.equal(blockedJob.status, 409);
+  assert.equal(gw.verifyAuditChain().valid, true);
+});
+
+test('OpenBot 5+5 digital worker catalog and 11-MCP permission matrix match KnowledgeGateway MCP registry 1:1', () => {
+  const gw = new KnowledgeGateway(null);
+  const registeredTools = new Set(gw.getMcpJsonRpcToolDefinitions().map((t) => t.name));
+  const matrixTools = new Set(MCP_PERMISSION_MATRIX.map((r) => r.toolName));
+
+  assert.equal(ENTERPRISE_PUBLIC_WORKERS.length, 5);
+  assert.equal(PERSONAL_COPILOT_TEMPLATES.length, 5);
+  assert.equal(MCP_PERMISSION_MATRIX.length, 11);
+  assert.deepEqual(matrixTools, registeredTools);
+
+  // Every worker/template must only reference real registered MCP tools and enforce PRIVATE_VPC_ONLY
+  for (const worker of [...ENTERPRISE_PUBLIC_WORKERS, ...PERSONAL_COPILOT_TEMPLATES]) {
+    assert.equal(worker.llmChannelPolicy, 'PRIVATE_VPC_ONLY');
+    for (const tool of worker.allowedMcpTools) {
+      assert.ok(registeredTools.has(tool), `Unknown MCP tool in catalog: ${tool}`);
+    }
+  }
+
+  // External CRO must be denied 403 across all 11 MCP tools
+  assert.ok(MCP_PERMISSION_MATRIX.every((r) => r.externalCro === 'deny_403'));
+
+  const bundle = buildEnterpriseOpenBotBundle('https://nexpharma.example.com', 'SPC-KRAS-G12D') as {
+    recommended_mvp_count: number;
+    enterprise_public_workers: unknown[];
+    personal_copilot_templates: unknown[];
+  };
+  assert.equal(bundle.recommended_mvp_count, 4);
+  assert.equal(bundle.enterprise_public_workers.length, 5);
+  assert.equal(bundle.personal_copilot_templates.length, 5);
+});
+
+
+

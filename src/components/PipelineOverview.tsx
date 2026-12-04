@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   CheckCircle2,
   Clock,
   FileSpreadsheet,
@@ -9,6 +10,7 @@ import {
   GitBranch,
   Layers,
 } from 'lucide-react';
+import type { OpenBotCroHandoff } from '../services/knowledgeClient';
 import type {
   ExperimentTask,
   Modality,
@@ -29,6 +31,7 @@ interface PipelineOverviewProps {
   stages: StageConfig[];
   molecules: MoleculeCandidate[];
   tasks: ExperimentTask[];
+  croHandoffs?: OpenBotCroHandoff[];
   modalityFilter: Modality | 'all';
   onOpenStageInWorkbench: (stageId: PipelineStageId) => void;
   onInspectMolecule: (moleculeId: string) => void;
@@ -50,6 +53,7 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
   stages,
   molecules,
   tasks,
+  croHandoffs = [],
   modalityFilter,
   onOpenStageInWorkbench,
   onInspectMolecule,
@@ -435,7 +439,9 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
               <p className="py-5 text-xs text-slate-500">暂无在途实验任务单。</p>
             ) : (
               <div className="divide-y divide-slate-100 mt-2">
-                {projectTasks.map((task) => (
+                {projectTasks.map((task) => {
+                  const handoff = croHandoffs.find((h) => h.taskId === task.id);
+                  return (
                   <div key={task.id} className="py-3 space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <button
@@ -477,17 +483,38 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
                         {task.dueDate}
                       </span>
                     </div>
+                    {handoff && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-sky-800 bg-sky-50/70 border border-sky-200/70 rounded px-2 py-1">
+                        <span className="inline-flex items-center gap-1 truncate">
+                          <Bot className="w-3 h-3 shrink-0" />
+                          <span className="truncate">
+                            OpenBot 跟进：
+                            {handoff.status === 'cro_acked'
+                              ? 'CRO 已确认接单'
+                              : handoff.status === 'followup_sent'
+                                ? `已催办 ${handoff.followUpCount} 次`
+                                : handoff.status === 'delivery_failed'
+                                  ? '推送待重试'
+                                  : '已发脱敏邮件'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                          {handoff.handoffId}
+                        </span>
+                      </div>
+                    )}
                     <div className="pt-1 flex justify-end">
                       <button
                         type="button"
                         onClick={() => onOpenTaskQueue(task.id)}
                         className="text-[11px] font-medium text-sky-700 hover:text-sky-900"
                       >
-                        {task.status === '已回流' ? '查看回流记录 →' : '进入工单回流处置 →'}
+                        {task.status === '已回流' ? '查看回流记录 →' : '查看机器人邮件与跟进 →'}
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

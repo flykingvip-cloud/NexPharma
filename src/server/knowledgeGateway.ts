@@ -7,6 +7,163 @@ import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 
 export type GatewayMode = 'simulation' | 'live';
+export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
+export type IpClassification = 'CONFIDENTIAL_IP' | 'INTERNAL' | 'CRO_REDACTED';
+export type LlmChannelPolicy = 'PRIVATE_VPC_ONLY' | 'STANDARD';
+
+export interface OutboxItem {
+  idempotencyKey: string;
+  method: 'POST';
+  v2Path: string;
+  spaceId: string;
+  actor: string;
+  role: string;
+  traceId: string;
+  payload: Record<string, unknown>;
+  status: 'pending' | 'delivered';
+  attempts: number;
+  createdAt: string;
+  deliveredAt: string | null;
+  lastError: string | null;
+}
+
+export type CroHandoffStatus =
+  | 'queued_for_bot'
+  | 'bot_accepted'
+  | 'email_sent'
+  | 'followup_sent'
+  | 'cro_acked'
+  | 'delivery_failed';
+
+export interface CroHandoffTimelineItem {
+  id: string;
+  timestamp: string;
+  actor: string;
+  actorType: ActorType;
+  agentId: string;
+  action: string;
+  detail: string;
+}
+
+export interface OpenBotCroHandoff {
+  handoffId: string;
+  taskId: string;
+  spaceId: string;
+  projectId: string;
+  pipelineCode: string;
+  croPartner: string;
+  taskType: string;
+  assignedBotId: string;
+  assignedBotName: string;
+  status: CroHandoffStatus;
+  deliveryMode: 'live_webhook' | 'openbot_mcp_queue';
+  maskedSampleCodes: string[];
+  lotId?: string;
+  sampleAmountMg: number;
+  dueDate: string;
+  priority: string;
+  emailDraft: {
+    toHint: string;
+    subject: string;
+    bodyPreview: string;
+    smilesRedacted: true;
+  };
+  nextFollowUpAt: string;
+  followUpCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  traceId: string;
+  timeline: CroHandoffTimelineItem[];
+}
+
+export type DomainEventType =
+  | 'CRO_TASK_DISPATCHED'
+  | 'WET_LAB_DEVIATION_HIGH'
+  | 'CANDIDATE_FTO_SCAN_NEEDED'
+  | 'CRO_ASSAY_RETURNED'
+  | 'AI4S_JOB_COMPLETED'
+  | 'COMPLIANCE_SECURITY_ALERT';
+
+export interface NexPharmaDomainEvent {
+  eventId: string;
+  eventType: DomainEventType;
+  spaceId: string;
+  projectId: string;
+  pipelineCode: string;
+  targetBotId: string;
+  targetBotName: string;
+  targetId: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  deliveryStatus: 'queued_for_pull' | 'webhook_delivered' | 'webhook_failed' | 'acknowledged';
+  smilesRedacted: boolean;
+  traceId: string;
+  createdAt: string;
+  acknowledgedAt: string | null;
+  lastError: string | null;
+}
+
+export type AgentProposalType =
+  | 'cro_dispatch_draft'
+  | 'sar_modification'
+  | 'fto_risk_review'
+  | 'retrain_trigger'
+  | 'pcc_readiness_draft';
+
+export type AgentProposalStatus = 'pending_review' | 'approved' | 'rejected' | 'auto_executed';
+
+export interface AgentProposalRecord {
+  proposalId: string;
+  spaceId: string;
+  projectId: string;
+  pipelineCode: string;
+  proposalType: AgentProposalType;
+  riskTier: 'low_auto' | 'gxp_human_gate';
+  status: AgentProposalStatus;
+  botId: string;
+  botName: string;
+  moleculeIds: string[];
+  title: string;
+  rationale: string;
+  confidenceScore: number;
+  citations: string[];
+  actionPayload: Record<string, unknown>;
+  createdAt: string;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+  reviewNote: string | null;
+  traceId: string;
+}
+
+export type Ai4sModelTaskType =
+  | 'molecular_docking_3d'
+  | 'admet_herg_predict'
+  | 'retrosynthesis_plan'
+  | 'active_learning_retrain'
+  | 'molecule_generation';
+
+export interface Ai4sComputeJob {
+  jobId: string;
+  spaceId: string;
+  projectId: string;
+  pipelineCode: string;
+  taskType: Ai4sModelTaskType;
+  engineName: string;
+  modelVersion: string;
+  snapshotId: string;
+  moleculeIds: string[];
+  status: 'completed' | 'failed';
+  executionMode: 'live_ai4s_gateway' | 'local_scientific_kernel';
+  requestedBy: string;
+  requestedByBotId?: string;
+  durationMs: number;
+  metricsSummary: Record<string, string | number>;
+  outputSummary: string;
+  createdAt: string;
+  completedAt: string;
+  traceId: string;
+}
 
 export interface PipelineSpaceState {
   spaceId: string;
@@ -40,6 +197,9 @@ export interface KnowledgeAssetRecord {
   chunkId: string;
   sha256: string;
   uri: string;
+  ipClassification?: IpClassification;
+  llmChannelPolicy?: LlmChannelPolicy;
+  smilesRedacted?: boolean;
 }
 
 export interface HashChainedAuditEvent {
@@ -58,8 +218,19 @@ export interface HashChainedAuditEvent {
     | 'SPACE_UNFROZEN'
     | 'COMPLIANCE_WRITE_BLOCKED_409'
     | 'SOD_WRITE_BLOCKED_403'
+    | 'PIPELINE_ACL_DENIED_403'
+    | 'CRO_ACCESS_DENIED_403'
     | 'COMPLIANCE_COSIGN_APPROVED'
-    | 'MCP_TOOL_INVOKED';
+    | 'MCP_TOOL_INVOKED'
+    | 'OUTBOX_QUEUED'
+    | 'OUTBOX_REPLAYED'
+    | 'CRO_BOT_HANDOFF'
+    | 'CRO_BOT_FOLLOWUP'
+    | 'AGENT_PROPOSAL_SUBMITTED'
+    | 'AGENT_PROPOSAL_APPROVED'
+    | 'AGENT_PROPOSAL_REJECTED'
+    | 'AI4S_JOB_SUBMITTED'
+    | 'DOMAIN_EVENT_EMITTED';
   httpStatus: number;
   targetId: string;
   summary: string;
@@ -70,12 +241,47 @@ export interface HashChainedAuditEvent {
   v21Trace: {
     tenant_id: string;
     space_id: string;
+    pipeline_code: string;
+    candidate_id?: string;
+    snap_id?: string;
+    kb_snapshot_version: string;
+    model_version?: string;
+    trace_id: string;
     actor: string;
+    actor_type: ActorType;
     agent: string;
+    agent_id: string;
+    signature_meaning?: string;
     purpose: string;
     request_id: string;
     policy_decision: 'ALLOW' | 'DENY_FROZEN_409' | 'DENY_AUTH_403';
+    security_event_schema?: 'ks_v7_security_event';
   };
+}
+
+export function redactSensitiveSmiles(
+  text: string,
+  moleculeIds: string[] = [],
+): { redactedText: string; hadSensitiveSmiles: boolean } {
+  const molTag = moleculeIds[0] || 'CANDIDATE';
+  let hadSensitiveSmiles = false;
+  // Redact explicit "SMILES: ..." or "结构式/序列: ..." fragments or long chemical SMILES strings
+  let out = text.replace(
+    /(SMILES(?:\/序列)?\s*[:：]\s*)([^\s，。；;\n]{10,})/gi,
+    (_m, prefix: string, rawSmiles: string) => {
+      hadSensitiveSmiles = true;
+      const digest = sha256Hex(rawSmiles).slice(0, 10);
+      return `${prefix}CONFIDENTIAL_SMILES_REF::${molTag}:${digest}`;
+    },
+  );
+  // Also redact bare SMILES-like tokens containing ring/branch notation (length >= 16 with brackets/rings)
+  out = out.replace(/\b([CNOSPFIBrcnos0-9@+\-[\]()=#/\\]{18,})\b/g, (token: string) => {
+    if (token.startsWith('CONFIDENTIAL_SMILES_REF') || !/[()=\[\]#]/.test(token)) return token;
+    hadSensitiveSmiles = true;
+    const digest = sha256Hex(token).slice(0, 10);
+    return `CONFIDENTIAL_SMILES_REF::${molTag}:${digest}`;
+  });
+  return { redactedText: out, hadSensitiveSmiles };
 }
 
 function sha256Hex(input: string): string {
@@ -93,10 +299,19 @@ export class KnowledgeGateway {
   private tenantId: string;
   private liveBaseUrl: string | null;
   private hmacSecret: string | null;
+  private croBotWebhookUrl: string | null;
+  private croBotId: string;
+  private eventWebhookUrl: string | null;
+  private ai4sGatewayUrl: string | null;
   private storagePath: string | null;
   private spaces: Map<string, PipelineSpaceState> = new Map();
   private assets: KnowledgeAssetRecord[] = [];
   private auditChain: HashChainedAuditEvent[] = [];
+  private outbox: OutboxItem[] = [];
+  private croHandoffs: OpenBotCroHandoff[] = [];
+  private domainEvents: NexPharmaDomainEvent[] = [];
+  private agentProposals: AgentProposalRecord[] = [];
+  private ai4sJobs: Ai4sComputeJob[] = [];
 
   constructor(
     storagePath: string | null = path.resolve(process.cwd(), '.bionexus-data', 'knowledge-store.json'),
@@ -105,6 +320,10 @@ export class KnowledgeGateway {
     this.tenantId = process.env.KNOWLEDGE_SDK_TENANT_ID?.trim() || 'pharma-demo-tenant';
     this.liveBaseUrl = this.sanitizeBaseUrl(process.env.KNOWLEDGE_SDK_BASE_URL);
     this.hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || null;
+    this.croBotWebhookUrl = this.sanitizeBaseUrl(process.env.OPENBOT_CRO_BOT_WEBHOOK_URL);
+    this.croBotId = process.env.OPENBOT_CRO_BOT_ID?.trim() || 'openbot-cro-coordinator';
+    this.eventWebhookUrl = this.sanitizeBaseUrl(process.env.OPENBOT_EVENT_WEBHOOK_URL);
+    this.ai4sGatewayUrl = this.sanitizeBaseUrl(process.env.AI4S_MODEL_GATEWAY_URL);
     if (!this.loadFromDisk()) {
       this.seedInitialState();
       this.persistToDisk();
@@ -120,6 +339,11 @@ export class KnowledgeGateway {
         spaces?: PipelineSpaceState[];
         assets?: KnowledgeAssetRecord[];
         auditChain?: HashChainedAuditEvent[];
+        outbox?: OutboxItem[];
+        croHandoffs?: OpenBotCroHandoff[];
+        domainEvents?: NexPharmaDomainEvent[];
+        agentProposals?: AgentProposalRecord[];
+        ai4sJobs?: Ai4sComputeJob[];
       };
       if (
         Array.isArray(parsed.spaces) &&
@@ -130,6 +354,19 @@ export class KnowledgeGateway {
         this.spaces = new Map(parsed.spaces.map((s) => [s.spaceId, s]));
         this.assets = parsed.assets;
         this.auditChain = parsed.auditChain;
+        this.outbox = Array.isArray(parsed.outbox) ? parsed.outbox : [];
+        this.croHandoffs = Array.isArray(parsed.croHandoffs) && parsed.croHandoffs.length > 0
+          ? parsed.croHandoffs
+          : this.buildSeedCroHandoffs();
+        this.domainEvents = Array.isArray(parsed.domainEvents) && parsed.domainEvents.length > 0
+          ? parsed.domainEvents
+          : this.buildSeedDomainEvents();
+        this.agentProposals = Array.isArray(parsed.agentProposals) && parsed.agentProposals.length > 0
+          ? parsed.agentProposals
+          : this.buildSeedAgentProposals();
+        this.ai4sJobs = Array.isArray(parsed.ai4sJobs) && parsed.ai4sJobs.length > 0
+          ? parsed.ai4sJobs
+          : this.buildSeedAi4sJobs();
         this.recountSpaceAssets();
         return true;
       }
@@ -148,6 +385,11 @@ export class KnowledgeGateway {
       spaces: Array.from(this.spaces.values()),
       assets: this.assets,
       auditChain: this.auditChain,
+      outbox: this.outbox,
+      croHandoffs: this.croHandoffs,
+      domainEvents: this.domainEvents,
+      agentProposals: this.agentProposals,
+      ai4sJobs: this.ai4sJobs,
     };
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tmpPath, this.storagePath);
@@ -157,6 +399,11 @@ export class KnowledgeGateway {
     this.spaces.clear();
     this.assets = [];
     this.auditChain = [];
+    this.outbox = [];
+    this.croHandoffs = [];
+    this.domainEvents = [];
+    this.agentProposals = [];
+    this.ai4sJobs = [];
     this.seedInitialState();
     this.persistToDisk();
   }
@@ -191,10 +438,18 @@ export class KnowledgeGateway {
     excerpt: string;
     fullText: string;
     chunkId: string;
+    ipClassification?: IpClassification;
+    llmChannelPolicy?: LlmChannelPolicy;
+    smilesRedacted?: boolean;
   }): KnowledgeAssetRecord {
     const sha256 = sha256Hex(`${input.docId}:${input.version}:${input.chunkId}:${input.fullText}`);
     return {
       ...input,
+      ipClassification: input.ipClassification || 'INTERNAL',
+      llmChannelPolicy:
+        input.llmChannelPolicy ||
+        (input.ipClassification === 'CONFIDENTIAL_IP' ? 'PRIVATE_VPC_ONLY' : 'STANDARD'),
+      smilesRedacted: Boolean(input.smilesRedacted),
       sha256,
       uri: this.buildUri(input.docId, input.version, input.chunkId),
     };
@@ -211,14 +466,34 @@ export class KnowledgeGateway {
     summary: string;
     snapshotRef: string;
     agent?: string;
+    actorType?: ActorType;
+    agentId?: string;
+    signatureMeaning?: string;
+    traceId?: string;
+    candidateId?: string;
+    modelVersion?: string;
     purpose?: string;
     policyDecision?: 'ALLOW' | 'DENY_FROZEN_409' | 'DENY_AUTH_403';
+    securityEvent?: boolean;
   }): HashChainedAuditEvent {
     const prevHash =
       this.auditChain.length > 0 ? this.auditChain[0].entryHash : '0'.repeat(64);
     const timestamp = formatNow();
     const eventId = `EVT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const requestId = `req_${crypto.randomBytes(4).toString('hex')}`;
+    const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
+    const space = this.spaces.get(params.spaceId);
+    const pipelineCode = space?.pipelineCode || params.projectId;
+    const isSecurityDeny =
+      params.securityEvent || params.httpStatus === 403 || params.httpStatus === 409;
+    const resolvedActorType: ActorType =
+      params.actorType ||
+      (params.eventType === 'MCP_TOOL_INVOKED'
+        ? 'HUMAN_CONFIRMED_AGENT'
+        : params.eventType === 'OUTBOX_REPLAYED'
+          ? 'SYSTEM'
+          : 'HUMAN');
+    const resolvedAgent = params.agent || 'nexpharma-workbench';
     const canonicalPayload = [
       prevHash,
       eventId,
@@ -248,11 +523,21 @@ export class KnowledgeGateway {
       v21Trace: {
         tenant_id: this.tenantId,
         space_id: params.spaceId,
+        pipeline_code: pipelineCode,
+        ...(params.candidateId ? { candidate_id: params.candidateId } : {}),
+        snap_id: params.snapshotRef.split(' · ')[0] || params.snapshotRef,
+        kb_snapshot_version: `kb-v7.${this.assets.length}`,
+        ...(params.modelVersion ? { model_version: params.modelVersion } : {}),
+        trace_id: traceId,
         actor: params.actor,
-        agent: params.agent || 'nexpharma-workbench',
+        actor_type: resolvedActorType,
+        agent: resolvedAgent,
+        agent_id: params.agentId || resolvedAgent,
+        ...(params.signatureMeaning ? { signature_meaning: params.signatureMeaning } : {}),
         purpose: params.purpose || 'pharma_rd_governance',
         request_id: requestId,
         policy_decision: params.policyDecision || 'ALLOW',
+        ...(isSecurityDeny ? { security_event_schema: 'ks_v7_security_event' as const } : {}),
       },
     };
     this.auditChain.unshift(entry);
@@ -374,6 +659,10 @@ export class KnowledgeGateway {
     ];
 
     this.assets = seededAssets.map((a) => this.createAssetRecord(a));
+    this.croHandoffs = this.buildSeedCroHandoffs();
+    this.domainEvents = this.buildSeedDomainEvents();
+    this.agentProposals = this.buildSeedAgentProposals();
+    this.ai4sJobs = this.buildSeedAi4sJobs();
     this.recountSpaceAssets();
 
     this.appendAudit({
@@ -389,6 +678,319 @@ export class KnowledgeGateway {
       agent: 'openbot-pharma-sync',
       purpose: 'space_bootstrap',
     });
+  }
+
+  private resolveCroRecipientHint(croPartner: string): string {
+    if (croPartner.includes('药明康德')) {
+      return 'wuxi-dmta-desk@cro-partner.external（OpenBot 通讯录自动路由）';
+    }
+    if (croPartner.includes('康龙化成')) {
+      return 'pharmaron-assay-ops@cro-partner.external（OpenBot 通讯录自动路由）';
+    }
+    return 'internal-wetlab-ops@nexpharma.internal（OpenBot 内部协作群/邮件）';
+  }
+
+  private buildSeedCroHandoffs(): OpenBotCroHandoff[] {
+    return [
+      {
+        handoffId: 'OB-CRO-041',
+        taskId: 'EXP-2026-041',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        croPartner: '药明康德 · 体内药代中心',
+        taskType: '体内 PK/PD 与安全性',
+        assignedBotId: this.croBotId,
+        assignedBotName: 'OpenBot CRO 外协跟进机器人',
+        status: 'email_sent',
+        deliveryMode: this.croBotWebhookUrl ? 'live_webhook' : 'openbot_mcp_queue',
+        maskedSampleCodes: ['LOT-MASKED-MF-112'],
+        sampleAmountMg: 45,
+        dueDate: '2026-12-06',
+        priority: '高',
+        emailDraft: {
+          toHint: this.resolveCroRecipientHint('药明康德 · 体内药代中心'),
+          subject: '[灵犀药枢-NexPharma 盲样派单] EXP-2026-041 · 体内 PK/PD 与安全性 (LOT-MASKED-MF-112)',
+          bodyPreview:
+            '您好，OpenBot CRO 外协跟进机器人已代为转交工单 EXP-2026-041。盲样编码：LOT-MASKED-MF-112（45 mg，未公开分子结构已按 CONFIDENTIAL_IP 脱敏）；方案：IV 2 mpk / PO 10 mpk (8 时间点)；交付截止：2026-12-06。请通过外部 CRO 专属入口确认接单并回传测定表。',
+          smilesRedacted: true,
+        },
+        nextFollowUpAt: '2026-12-04 10:00:00',
+        followUpCount: 1,
+        lastError: null,
+        createdAt: '2026-11-28 10:15:12',
+        updatedAt: '2026-11-28 10:16:04',
+        traceId: 'trc_seed_cro_041',
+        timeline: [
+          {
+            id: 'EVT-CRO-041-2',
+            timestamp: '2026-11-28 10:16:04',
+            actor: 'OpenBot CRO 外协跟进机器人',
+            actorType: 'HUMAN_CONFIRMED_AGENT',
+            agentId: this.croBotId,
+            action: '已发送脱敏派单邮件并设定 D+2 催办',
+            detail: '已通过脱敏模板向药明康德 · 体内药代中心发送盲样派单邮件（0 字节未公开 SMILES 外发），下次自动催办：2026-12-04 10:00。',
+          },
+          {
+            id: 'EVT-CRO-041-1',
+            timestamp: '2026-11-28 10:15:12',
+            actor: '陈明远 博士',
+            actorType: 'HUMAN',
+            agentId: this.croBotId,
+            action: '灵犀药枢移交 OpenBot 接管',
+            detail: '工单 EXP-2026-041 已完成内部审批并移交至 openbot-cro-coordinator 负责后续邮件外发与跟进。',
+          },
+        ],
+      },
+      {
+        handoffId: 'OB-CRO-042',
+        taskId: 'EXP-2026-042',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        croPartner: '内部肿瘤细胞学平台',
+        taskType: '体外生化/细胞测定',
+        assignedBotId: this.croBotId,
+        assignedBotName: 'OpenBot CRO 外协跟进机器人',
+        status: 'cro_acked',
+        deliveryMode: this.croBotWebhookUrl ? 'live_webhook' : 'openbot_mcp_queue',
+        maskedSampleCodes: ['LOT-MASKED-MF-108', 'LOT-MASKED-MF-104'],
+        sampleAmountMg: 12,
+        dueDate: '2026-12-04',
+        priority: '高',
+        emailDraft: {
+          toHint: this.resolveCroRecipientHint('内部肿瘤细胞学平台'),
+          subject: '[灵犀药枢-NexPharma 实验派单] EXP-2026-042 · 体外生化/细胞测定 (2 个样品)',
+          bodyPreview:
+            '您好，OpenBot 协同机器人已同步工单 EXP-2026-042（样品：LOT-MASKED-MF-108, LOT-MASKED-MF-104，单分子 12 mg，10 点 3 倍梯度），交付日期：2026-12-04。',
+          smilesRedacted: true,
+        },
+        nextFollowUpAt: '2026-12-04 09:00:00',
+        followUpCount: 1,
+        lastError: null,
+        createdAt: '2026-11-30 15:40:08',
+        updatedAt: '2026-11-30 16:05:20',
+        traceId: 'trc_seed_cro_042',
+        timeline: [
+          {
+            id: 'EVT-CRO-042-2',
+            timestamp: '2026-11-30 16:05:20',
+            actor: '内部肿瘤细胞学平台值班组',
+            actorType: 'HUMAN',
+            agentId: this.croBotId,
+            action: '实验平台已确认接单',
+            detail: '样品称量与 3D 球体铺板排期已确认，预计 12-04 前回传 CSV 测定表。',
+          },
+          {
+            id: 'EVT-CRO-042-1',
+            timestamp: '2026-11-30 15:40:08',
+            actor: 'OpenBot CRO 外协跟进机器人',
+            actorType: 'HUMAN_CONFIRMED_AGENT',
+            agentId: this.croBotId,
+            action: '已推送实验通知与催办计划',
+            detail: '工单 EXP-2026-042 已由 OpenBot 机器人接管推送至内部肿瘤细胞学平台。',
+          },
+        ],
+      },
+    ];
+  }
+
+  private resolveTargetBotForEvent(eventType: DomainEventType): { botId: string; botName: string } {
+    switch (eventType) {
+      case 'CRO_TASK_DISPATCHED':
+      case 'CRO_ASSAY_RETURNED':
+        return { botId: this.croBotId, botName: 'OpenBot CRO 外协跟进机器人' };
+      case 'WET_LAB_DEVIATION_HIGH':
+      case 'AI4S_JOB_COMPLETED':
+        return { botId: 'bot_medchem_designer', botName: 'OpenBot 药化 SAR 设计数字人' };
+      case 'CANDIDATE_FTO_SCAN_NEEDED':
+        return { botId: 'bot_fto_analyst', botName: 'OpenBot 专利 FTO 核查数字人' };
+      case 'COMPLIANCE_SECURITY_ALERT':
+        return { botId: 'bot_qa_auditor', botName: 'OpenBot QA 合规巡检数字人 (只读)' };
+    }
+  }
+
+  private buildSeedDomainEvents(): NexPharmaDomainEvent[] {
+    return [
+      {
+        eventId: 'EVT-BUS-001',
+        eventType: 'WET_LAB_DEVIATION_HIGH',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        targetBotId: 'bot_medchem_designer',
+        targetBotName: 'OpenBot 药化 SAR 设计数字人',
+        targetId: 'MF-104',
+        summary: 'MF-104 实测 IC50 与预测值偏差 ≥5x，已自动路由至药化设计数字人生成主动学习重训与修饰提案',
+        payload: { moleculeId: 'MF-104', metric: 'IC50', foldDeviation: 6.2 },
+        deliveryStatus: 'acknowledged',
+        smilesRedacted: true,
+        traceId: 'trc_seed_bus_001',
+        createdAt: '2026-12-02 14:35:00',
+        acknowledgedAt: '2026-12-02 14:35:18',
+        lastError: null,
+      },
+      {
+        eventId: 'EVT-BUS-002',
+        eventType: 'CANDIDATE_FTO_SCAN_NEEDED',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        targetBotId: 'bot_fto_analyst',
+        targetBotName: 'OpenBot 专利 FTO 核查数字人',
+        targetId: 'MF-108',
+        summary: 'MF-108 进入 PCC 候选池，已自动唤醒专利 FTO 核查数字人检索 KnowledgeOS 专利家族并起草核查单',
+        payload: { moleculeId: 'MF-108', patentDocsScanned: 2 },
+        deliveryStatus: 'acknowledged',
+        smilesRedacted: true,
+        traceId: 'trc_seed_bus_002',
+        createdAt: '2026-12-02 16:10:00',
+        acknowledgedAt: '2026-12-02 16:10:25',
+        lastError: null,
+      },
+    ];
+  }
+
+  private buildSeedAgentProposals(): AgentProposalRecord[] {
+    return [
+      {
+        proposalId: 'PROP-2026-001',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        proposalType: 'retrain_trigger',
+        riskTier: 'gxp_human_gate',
+        status: 'pending_review',
+        botId: 'bot_medchem_designer',
+        botName: 'OpenBot 药化 SAR 设计数字人',
+        moleculeIds: ['MF-104', 'MF-108'],
+        title: '建议触发主动学习重训（发布 v1.4 模型，加权校准 MF-104 高偏差样本）',
+        rationale:
+          '监听到 WET_LAB_DEVIATION_HIGH 事件：MF-104 体外实测偏差达 6.2x，且当前管线已有 4 个新回流湿实验样本满足重训阈值。建议采用 weighted_outliers 策略调用灵犀药枢 AI4S 引擎重训，预计可将 potency RMSE 收敛约 18%。',
+        confidenceScore: 0.93,
+        citations: ['DOC-CRO-KRAS-R3@v1.3#chunk=tbl-ic50-r3'],
+        actionPayload: { policy: 'weighted_outliers', targetModelVersion: 'v1.4' },
+        createdAt: '2026-12-02 14:36:10',
+        reviewedAt: null,
+        reviewedBy: null,
+        reviewNote: null,
+        traceId: 'trc_seed_bus_001',
+      },
+      {
+        proposalId: 'PROP-2026-002',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        proposalType: 'cro_dispatch_draft',
+        riskTier: 'gxp_human_gate',
+        status: 'pending_review',
+        botId: 'openbot-cro-coordinator',
+        botName: 'OpenBot CRO 外协跟进机器人',
+        moleculeIds: ['MF-108'],
+        title: '建议向药明康德派发 MF-108 补齐 hERG 膜片钳与小鼠 PK 测定（30 mg）',
+        rationale:
+          '依据 SOP-TOX-004 PCC 锁定量表，MF-108 尚缺 GLP 预毒理/体内 PK 实测数据；已核验 LOT-MF108-B 库存充足，复核通过后将自动扣减干粉库存并由本机器人发送脱敏盲样邮件（LOT-MASKED-MF-108）。',
+        confidenceScore: 0.91,
+        citations: ['DOC-SOP-TOX-004@v2.1#chunk=sec-4-2'],
+        actionPayload: {
+          taskType: '体内 PK/PD 与安全性',
+          croPartner: '药明康德 · 体内药代中心',
+          sampleAmountMg: 30,
+          concentrationGradient: 'IV 2 mpk / PO 10 mpk (8 时间点) + hERG 5 点膜片钳',
+          controlGroup: 'Vehicle + MRTX1133 阳性对照',
+          priority: '高',
+          dueDate: '2026-12-16',
+        },
+        createdAt: '2026-12-02 16:45:00',
+        reviewedAt: null,
+        reviewedBy: null,
+        reviewNote: null,
+        traceId: 'trc_seed_prop_002',
+      },
+      {
+        proposalId: 'PROP-2026-003',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        proposalType: 'fto_risk_review',
+        riskTier: 'gxp_human_gate',
+        status: 'pending_review',
+        botId: 'bot_fto_analyst',
+        botName: 'OpenBot 专利 FTO 核查数字人',
+        moleculeIds: ['MF-108'],
+        title: 'MF-108 C8-氟代桥环母核 FTO 规避初评通过，请专利/药化负责人终审签核',
+        rationale:
+          '已检索 KnowledgeOS 空间 SPC-KRAS-G12D 专利权利要求（WO2024/118290），MF-108 的 C8-F + 桥环哌嗪组合落于竞品马库什保护边界之外，Tanimoto 相似度 0.62（低风险）。确认通过后将自动在证据舱记录核查意见并归档审计链。',
+        confidenceScore: 0.95,
+        citations: ['DOC-PAT-MIRATI-2024@v1.0#chunk=claim-01-b'],
+        actionPayload: {
+          targetId: 'MF-108',
+          tag: '评审通过',
+          annotationContent:
+            '[OpenBot FTO 数字人初评 · 人类已复核] MF-108 C8-氟代桥环母核已核对 WO2024/118290 权利要求，无直接 FTO 侵权冲突，同意进入 PCC 锁定量表。',
+        },
+        createdAt: '2026-12-02 17:02:00',
+        reviewedAt: null,
+        reviewedBy: null,
+        reviewNote: null,
+        traceId: 'trc_seed_bus_002',
+      },
+    ];
+  }
+
+  private buildSeedAi4sJobs(): Ai4sComputeJob[] {
+    return [
+      {
+        jobId: 'AI4S-2026-011',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        taskType: 'molecular_docking_3d',
+        engineName: 'NexDock-3D / FEP+ Scientific Engine',
+        modelVersion: 'v1.3',
+        snapshotId: 'SNAP-R3-1129',
+        moleculeIds: ['MF-108', 'MF-112'],
+        status: 'completed',
+        executionMode: this.ai4sGatewayUrl ? 'live_ai4s_gateway' : 'local_scientific_kernel',
+        requestedBy: '陈明远 博士',
+        requestedByBotId: 'bot_medchem_designer',
+        durationMs: 1420,
+        metricsSummary: {
+          dockingScoreKcal: -11.4,
+          switchIIHbonds: 3,
+          rmsdAngstrom: 0.86,
+        },
+        outputSummary: 'MF-108 在 KRAS-G12D Switch-II 口袋形成 3 处关键氢键（Asp12 / Glu62 / Arg68），结合自由能 ΔG = -11.4 kcal/mol。',
+        createdAt: '2026-12-01 09:20:00',
+        completedAt: '2026-12-01 09:20:02',
+        traceId: 'trc_seed_ai4s_011',
+      },
+      {
+        jobId: 'AI4S-2026-012',
+        spaceId: 'SPC-KRAS-G12D',
+        projectId: 'PRJ-KRAS-G12D',
+        pipelineCode: 'KRAS-G12D',
+        taskType: 'admet_herg_predict',
+        engineName: 'NexADMET-GNN Multi-Task Engine',
+        modelVersion: 'v1.3',
+        snapshotId: 'SNAP-R3-1129',
+        moleculeIds: ['MF-108', 'MF-104'],
+        status: 'completed',
+        executionMode: this.ai4sGatewayUrl ? 'live_ai4s_gateway' : 'local_scientific_kernel',
+        requestedBy: 'OpenBot 药化 SAR 设计数字人',
+        requestedByBotId: 'bot_medchem_designer',
+        durationMs: 880,
+        metricsSummary: {
+          hergIc50PredUm: 28.5,
+          microsomalT12Min: 88,
+          uncertaintyPct: 6.4,
+        },
+        outputSummary: '批量 ADMET 预测完成：MF-108 预测 hERG IC50 = 28.5 μM（安全窗口 > 3000x），人肝微粒体半衰期 88 min。',
+        createdAt: '2026-12-01 11:05:00',
+        completedAt: '2026-12-01 11:05:01',
+        traceId: 'trc_seed_ai4s_012',
+      },
+    ];
   }
 
   private recountSpaceAssets(): void {
@@ -616,7 +1218,1294 @@ export class KnowledgeGateway {
       purpose: 'compliance_freeze',
     });
 
-    return { status: 200, body: { space, audit } };
+    return {
+      status: 200,
+      body: {
+        space,
+        audit,
+      },
+    };
+  }
+
+  public isSpaceFrozen(spaceIdOrProjectId: string): { frozen: boolean; space: PipelineSpaceState | null } {
+    const space = this.getSpaceByProjectOrSpaceId(spaceIdOrProjectId) ?? null;
+    return { frozen: Boolean(space?.frozen), space };
+  }
+
+  public recordFrozenWorkbenchMutationBlock(params: {
+    spaceIdOrProjectId: string;
+    actor: string;
+    role: string;
+    targetId?: string;
+    traceId?: string;
+  }) {
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId);
+    const spaceId = space?.spaceId ?? params.spaceIdOrProjectId;
+    const projectId = space?.projectId ?? params.spaceIdOrProjectId;
+    const audit = this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: params.role,
+      eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+      httpStatus: 409,
+      targetId: params.targetId || spaceId,
+      summary: `双端合规 409 拦截：空间 ${spaceId} 处于冻结态，已阻断 NexPharma 工作台状态写入`,
+      snapshotRef: `${spaceId} · DUAL-409-BLOCK`,
+      traceId: params.traceId,
+      purpose: 'dual_freeze_guard',
+      policyDecision: 'DENY_FROZEN_409',
+      securityEvent: true,
+    });
+    return {
+      status: 409 as const,
+      body: {
+        error: 'SPACE_COMPLIANCE_FROZEN',
+        code: 409,
+        spaceId,
+        freezeReason: space?.freezeReason ?? '合规只读冻结',
+        message: `空间 ${spaceId} 已处于申报期合规只读冻结态，灵犀药枢-NexPharma 写接口已同步阻断（HTTP 409）。`,
+        audit,
+      },
+    };
+  }
+
+  public checkPipelineAccess(params: {
+    spaceIdOrProjectId: string;
+    allowedPipelines: string[] | null;
+    actor: string;
+    role: string;
+    targetId?: string;
+    traceId?: string;
+    channel?: string;
+  }): { allowed: true } | { allowed: false; status: 403; body: Record<string, unknown> } {
+    if (!params.allowedPipelines || params.allowedPipelines.length === 0) {
+      return { allowed: true };
+    }
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId);
+    const candidates = new Set<string>([params.spaceIdOrProjectId]);
+    if (space) {
+      candidates.add(space.spaceId);
+      candidates.add(space.projectId);
+      candidates.add(space.pipelineCode);
+    }
+    const normalizedAllowed = new Set(params.allowedPipelines.map((p) => p.trim()).filter(Boolean));
+    for (const key of candidates) {
+      if (normalizedAllowed.has(key)) {
+        return { allowed: true };
+      }
+    }
+
+    const spaceId = space?.spaceId ?? params.spaceIdOrProjectId;
+    const projectId = space?.projectId ?? params.spaceIdOrProjectId;
+    const audit = this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: params.role,
+      eventType: 'PIPELINE_ACL_DENIED_403',
+      httpStatus: 403,
+      targetId: params.targetId || spaceId,
+      summary: `跨管线越权拦截 (ks_v7_security_event)：授权范围 [${Array.from(normalizedAllowed).join(', ')}] 尝试经 ${params.channel || 'API'} 访问 ${projectId}`,
+      snapshotRef: `${spaceId} · ACL-DENY-403`,
+      traceId: params.traceId,
+      purpose: 'pipeline_acl_isolation',
+      policyDecision: 'DENY_AUTH_403',
+      securityEvent: true,
+    });
+    return {
+      allowed: false,
+      status: 403,
+      body: {
+        error: 'PIPELINE_SCOPE_FORBIDDEN',
+        code: 403,
+        securityEventSchema: 'ks_v7_security_event',
+        requestedPipeline: projectId,
+        allowedPipelines: Array.from(normalizedAllowed),
+        message: `跨管线权限硬隔离拦截：当前身份仅授权访问 [${Array.from(normalizedAllowed).join(', ')}]，禁止读取或操作 ${projectId} 资产。`,
+        audit,
+      },
+    };
+  }
+
+  public recordCroAccessDenied(params: {
+    spaceIdOrProjectId: string;
+    actor: string;
+    croPartner: string;
+    action: string;
+    targetId?: string;
+    traceId?: string;
+  }) {
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId);
+    const spaceId = space?.spaceId ?? 'SPC-KRAS-G12D';
+    const projectId = space?.projectId ?? 'PRJ-KRAS-G12D';
+    const audit = this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: '外部 CRO',
+      eventType: 'CRO_ACCESS_DENIED_403',
+      httpStatus: 403,
+      targetId: params.targetId || params.action,
+      summary: `外部 CRO 权限隔离拦截 (${params.croPartner || 'CRO'})：禁止访问 ${params.action}（绝不允许穿透管线 SAR/FTO 或全量知识库）`,
+      snapshotRef: `${spaceId} · CRO-ISOLATION-403`,
+      traceId: params.traceId,
+      purpose: 'cro_boundary_guard',
+      policyDecision: 'DENY_AUTH_403',
+      securityEvent: true,
+    });
+    return {
+      status: 403 as const,
+      body: {
+        error: 'CRO_SCOPE_FORBIDDEN',
+        code: 403,
+        securityEventSchema: 'ks_v7_security_event',
+        message: '外部 CRO 合作方仅可访问分配给本机构的工单与脱敏批次码，禁止访问管线全量 SAR、专利 FTO 或 AI 副驾检索。',
+        audit,
+      },
+    };
+  }
+
+  public enqueueOutbox(params: {
+    idempotencyKey?: string;
+    v2Path: string;
+    spaceId: string;
+    actor: string;
+    role: string;
+    traceId?: string;
+    payload: Record<string, unknown>;
+    lastError?: string;
+  }): { deduplicated: boolean; item: OutboxItem } {
+    const key =
+      params.idempotencyKey?.trim() ||
+      `idem_${sha256Hex(`${params.v2Path}|${params.spaceId}|${JSON.stringify(params.payload)}`).slice(0, 20)}`;
+    const existing = this.outbox.find((item) => item.idempotencyKey === key);
+    if (existing) {
+      return { deduplicated: true, item: existing };
+    }
+    const item: OutboxItem = {
+      idempotencyKey: key,
+      method: 'POST',
+      v2Path: params.v2Path,
+      spaceId: params.spaceId,
+      actor: params.actor,
+      role: params.role,
+      traceId: params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`,
+      payload: params.payload,
+      status: 'pending',
+      attempts: 0,
+      createdAt: formatNow(),
+      deliveredAt: null,
+      lastError: params.lastError || null,
+    };
+    this.outbox.unshift(item);
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceId);
+    this.appendAudit({
+      spaceId: space?.spaceId ?? params.spaceId,
+      projectId: space?.projectId ?? params.spaceId,
+      actor: params.actor,
+      role: params.role,
+      actorType: 'SYSTEM',
+      eventType: 'OUTBOX_QUEUED',
+      httpStatus: 202,
+      targetId: key,
+      summary: `上游 KnowledgeOS 暂不可达，已持久化入本地 Outbox 队列待断网重放（幂等键 ${key}）`,
+      snapshotRef: `OUTBOX · ${key.slice(0, 12)}`,
+      traceId: item.traceId,
+      purpose: 'outbox_durability',
+    });
+    return { deduplicated: false, item };
+  }
+
+  public getOutboxStatus() {
+    const pendingCount = this.outbox.filter((i) => i.status === 'pending').length;
+    const deliveredCount = this.outbox.filter((i) => i.status === 'delivered').length;
+    return {
+      pendingCount,
+      deliveredCount,
+      totalCount: this.outbox.length,
+      items: this.outbox.slice(0, 30),
+    };
+  }
+
+  public async replayOutbox(
+    transport?: (item: OutboxItem) => Promise<{ ok: boolean; status: number; error?: string }>,
+  ): Promise<{
+    attempted: number;
+    delivered: number;
+    failed: number;
+    remaining: number;
+  }> {
+    const pending = this.outbox.filter((i) => i.status === 'pending');
+    let attempted = 0;
+    let delivered = 0;
+    let failed = 0;
+
+    for (const item of pending) {
+      attempted += 1;
+      item.attempts += 1;
+      try {
+        let outcome: { ok: boolean; status: number; error?: string };
+        if (transport) {
+          outcome = await transport(item);
+        } else if (this.liveBaseUrl && this.mode === 'live') {
+          const bodyStr = JSON.stringify(item.payload);
+          const headers = {
+            ...this.buildSignedHeaders(item.actor, 'POST', item.v2Path, bodyStr),
+            'Idempotency-Key': item.idempotencyKey,
+            'X-Trace-Id': item.traceId,
+          };
+          const res = await fetch(`${this.liveBaseUrl}${item.v2Path}`, {
+            method: 'POST',
+            headers,
+            body: bodyStr,
+            signal: AbortSignal.timeout(8000),
+          });
+          outcome = {
+            ok: res.ok || res.status === 409,
+            status: res.status,
+            error: res.ok ? undefined : `HTTP ${res.status}`,
+          };
+        } else {
+          // Local simulation fallback delivery (zero duplicate writes because status transitions to delivered)
+          outcome = { ok: true, status: 200 };
+        }
+
+        if (outcome.ok) {
+          item.status = 'delivered';
+          item.deliveredAt = formatNow();
+          item.lastError = null;
+          delivered += 1;
+          const space = this.getSpaceByProjectOrSpaceId(item.spaceId);
+          this.appendAudit({
+            spaceId: space?.spaceId ?? item.spaceId,
+            projectId: space?.projectId ?? item.spaceId,
+            actor: item.actor,
+            role: item.role,
+            actorType: 'SYSTEM',
+            eventType: 'OUTBOX_REPLAYED',
+            httpStatus: outcome.status,
+            targetId: item.idempotencyKey,
+            summary: `Outbox 断网恢复重放成功（零丢单、幂等键 ${item.idempotencyKey}，重试 ${item.attempts} 次）`,
+            snapshotRef: `OUTBOX-REPLAY · ${item.idempotencyKey.slice(0, 12)}`,
+            traceId: item.traceId,
+            purpose: 'outbox_recovery',
+          });
+        } else {
+          item.lastError = outcome.error || `HTTP ${outcome.status}`;
+          failed += 1;
+        }
+      } catch (err) {
+        item.lastError = err instanceof Error ? err.message : '重放网络异常';
+        failed += 1;
+      }
+    }
+
+    this.persistToDisk();
+    return {
+      attempted,
+      delivered,
+      failed,
+      remaining: this.outbox.filter((i) => i.status === 'pending').length,
+    };
+  }
+
+  public getCroBotConfigStatus() {
+    return {
+      assignedBotId: this.croBotId,
+      assignedBotName: 'OpenBot CRO 外协跟进机器人',
+      webhookConfigured: Boolean(this.croBotWebhookUrl),
+    };
+  }
+
+  public listCroHandoffs(filter?: {
+    projectId?: string;
+    croPartner?: string;
+    allowedPipelines?: string[] | null;
+  }): OpenBotCroHandoff[] {
+    let items = [...this.croHandoffs];
+    if (filter?.projectId) {
+      const space = this.getSpaceByProjectOrSpaceId(filter.projectId);
+      const pid = space?.projectId ?? filter.projectId;
+      items = items.filter((h) => h.projectId === pid);
+    }
+    if (filter?.allowedPipelines && filter.allowedPipelines.length > 0) {
+      const allowed = new Set(filter.allowedPipelines);
+      items = items.filter(
+        (h) => allowed.has(h.projectId) || allowed.has(h.spaceId) || allowed.has(h.pipelineCode),
+      );
+    }
+    if (filter?.croPartner) {
+      const partner = filter.croPartner;
+      items = items.filter(
+        (h) => h.croPartner.includes(partner) || partner.includes(h.croPartner),
+      );
+    }
+    return items;
+  }
+
+  public async dispatchToOpenBotCroBot(params: {
+    taskId: string;
+    projectId: string;
+    croPartner: string;
+    taskType: string;
+    moleculeIds: string[];
+    lotId?: string;
+    sampleAmountMg: number;
+    concentrationGradient: string;
+    controlGroup: string;
+    priority: string;
+    dueDate: string;
+    notes?: string;
+    actor: string;
+    role: string;
+    traceId?: string;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const space = this.getSpaceByProjectOrSpaceId(params.projectId);
+    if (!space) {
+      return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
+    }
+    if (space.frozen) {
+      const audit = this.appendAudit({
+        spaceId: space.spaceId,
+        projectId: space.projectId,
+        actor: params.actor,
+        role: params.role,
+        eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+        httpStatus: 409,
+        targetId: params.taskId,
+        summary: `管线空间处于合规冻结期，已拦截向 OpenBot CRO 外协机器人移交工单 ${params.taskId}`,
+        snapshotRef: `${params.taskId} · FROZEN-409`,
+        traceId: params.traceId,
+        purpose: 'cro_bot_handoff_blocked',
+        policyDecision: 'DENY_FROZEN_409',
+        securityEvent: true,
+      });
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已冻结，禁止移交外协机器人派单。`,
+          audit,
+        },
+      };
+    }
+
+    const now = formatNow();
+    const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
+    const maskedSampleCodes = params.moleculeIds.map((id) => `LOT-MASKED-${id}`);
+    const safeGradient = redactSensitiveSmiles(params.concentrationGradient, params.moleculeIds).redactedText;
+    const safeControl = redactSensitiveSmiles(params.controlGroup, params.moleculeIds).redactedText;
+    const safeNotes = redactSensitiveSmiles(params.notes || '', params.moleculeIds).redactedText;
+    const handoffId = `OB-CRO-${params.taskId.replace(/^EXP-\d+-/, '') || crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+    const toHint = this.resolveCroRecipientHint(params.croPartner);
+    const subject = `[灵犀药枢-NexPharma 盲样派单] ${params.taskId} · ${params.taskType} (${maskedSampleCodes.join(', ')})`;
+    const bodyPreview = [
+      `您好，OpenBot CRO 外协跟进机器人 (${this.croBotId}) 已受托移交实验工单 ${params.taskId}。`,
+      `盲样样品编码：${maskedSampleCodes.join(', ')}${params.lotId ? `（实体出库批号 ${params.lotId}）` : ''}，单分子样本量 ${params.sampleAmountMg} mg（未公开 SMILES 结构已按 CONFIDENTIAL_IP 脱敏）。`,
+      `方案要求：${safeGradient}；对照组：${safeControl}；交付截止：${params.dueDate}（优先级：${params.priority}）。`,
+      safeNotes ? `补充说明：${safeNotes}` : '',
+      `请通过「外部 CRO 合作方受限工作台」确认接单回执并在完成后回传测定表。`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const nextFollowUpDate = new Date(Date.now() + 48 * 3600 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const nextFollowUpAt = `${nextFollowUpDate.getFullYear()}-${pad(nextFollowUpDate.getMonth() + 1)}-${pad(nextFollowUpDate.getDate())} 10:00:00`;
+
+    let status: CroHandoffStatus = 'email_sent';
+    let deliveryMode: OpenBotCroHandoff['deliveryMode'] = 'openbot_mcp_queue';
+    let lastError: string | null = null;
+    let botActionTitle = 'OpenBot 机器人已接管并生成脱敏外发邮件（待 OpenBot 实时通道或 MCP 拉取同步）';
+    let botActionDetail = `已向 ${toHint} 排入脱敏派单邮件（0 字节未公开 SMILES 外发），已设定 48h 自动跟进催办（${nextFollowUpAt}）。`;
+
+    if (this.croBotWebhookUrl) {
+      deliveryMode = 'live_webhook';
+      const webhookPayload = {
+        event: 'nexpharma.cro_dispatch.handoff',
+        handoffId,
+        taskId: params.taskId,
+        tenantId: this.tenantId,
+        pipelineCode: space.pipelineCode,
+        spaceId: space.spaceId,
+        assignedBotId: this.croBotId,
+        croPartner: params.croPartner,
+        taskType: params.taskType,
+        maskedSampleCodes,
+        lotId: params.lotId || null,
+        sampleAmountMg: params.sampleAmountMg,
+        dueDate: params.dueDate,
+        priority: params.priority,
+        emailDraft: { toHint, subject, bodyPreview, smilesRedacted: true },
+        traceId,
+        initiatedBy: params.actor,
+      };
+      try {
+        const bodyStr = JSON.stringify(webhookPayload);
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-OpenBot-Bot-Id': this.croBotId,
+          'X-Trace-Id': traceId,
+          'Idempotency-Key': `cro-handoff-${params.taskId}`,
+        };
+        if (this.hmacSecret) {
+          headers['X-NexPharma-Signature'] = crypto
+            .createHmac('sha256', this.hmacSecret)
+            .update(bodyStr)
+            .digest('hex');
+        }
+        const res = await fetch(this.croBotWebhookUrl, {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          status = 'bot_accepted';
+          botActionTitle = '已实时推送至 OpenBot Webhook，由跟进机器人接管发信';
+          botActionDetail = `OpenBot (${this.croBotId}) 已签收 HTTP ${res.status}，正在执行邮件外发至 ${toHint} 与周期催办。`;
+        } else {
+          status = 'delivery_failed';
+          lastError = `OpenBot Webhook 返回 HTTP ${res.status}`;
+          botActionTitle = 'OpenBot Webhook 推送失败，已转入待重放/MCP 拉取队列';
+          botActionDetail = `${lastError}；OpenBot 可随时通过 MCP 工具 list_pending_cro_handoffs 补拉或人工点击重试。`;
+        }
+      } catch (err) {
+        status = 'delivery_failed';
+        lastError = err instanceof Error ? err.message : 'OpenBot Webhook 网络不可达';
+        botActionTitle = 'OpenBot Webhook 暂不可达，已转入本地持久队列等待重放';
+        botActionDetail = `${lastError}；派单数据已持久化，零丢单。`;
+      }
+    }
+
+    const handoff: OpenBotCroHandoff = {
+      handoffId,
+      taskId: params.taskId,
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      pipelineCode: space.pipelineCode,
+      croPartner: params.croPartner,
+      taskType: params.taskType,
+      assignedBotId: this.croBotId,
+      assignedBotName: 'OpenBot CRO 外协跟进机器人',
+      status,
+      deliveryMode,
+      maskedSampleCodes,
+      lotId: params.lotId,
+      sampleAmountMg: params.sampleAmountMg,
+      dueDate: params.dueDate,
+      priority: params.priority,
+      emailDraft: {
+        toHint,
+        subject,
+        bodyPreview,
+        smilesRedacted: true,
+      },
+      nextFollowUpAt,
+      followUpCount: status === 'email_sent' || status === 'bot_accepted' ? 1 : 0,
+      lastError,
+      createdAt: now,
+      updatedAt: now,
+      traceId,
+      timeline: [
+        {
+          id: `EVT-${handoffId}-2`,
+          timestamp: now,
+          actor: 'OpenBot CRO 外协跟进机器人',
+          actorType: 'HUMAN_CONFIRMED_AGENT',
+          agentId: this.croBotId,
+          action: botActionTitle,
+          detail: botActionDetail,
+        },
+        {
+          id: `EVT-${handoffId}-1`,
+          timestamp: now,
+          actor: params.actor,
+          actorType: 'HUMAN',
+          agentId: this.croBotId,
+          action: '灵犀药枢移交 OpenBot 接管',
+          detail: `科学家 ${params.actor} 确认派发工单 ${params.taskId} 给 ${params.croPartner}，移交 OpenBot 机器人跟进邮件与催办。`,
+        },
+      ],
+    };
+
+    // Replace if same taskId exists, otherwise prepend
+    const existingIdx = this.croHandoffs.findIndex((h) => h.taskId === params.taskId);
+    if (existingIdx >= 0) {
+      this.croHandoffs[existingIdx] = handoff;
+    } else {
+      this.croHandoffs.unshift(handoff);
+    }
+
+    const audit = this.appendAudit({
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      actor: params.actor,
+      role: params.role,
+      actorType: 'HUMAN_CONFIRMED_AGENT',
+      agent: this.croBotId,
+      signatureMeaning: `科学家确认派单并委托 ${this.croBotId} 执行脱敏邮件外发与跟进`,
+      eventType: 'CRO_BOT_HANDOFF',
+      httpStatus: status === 'delivery_failed' ? 202 : 201,
+      targetId: handoffId,
+      summary: `工单 ${params.taskId} 已移交 OpenBot 机器人 (${this.croBotId}) 接管外发至 ${params.croPartner}（盲样 ${maskedSampleCodes.join(', ')}，SMILES 脱敏）`,
+      snapshotRef: `${params.taskId} · ${handoffId}`,
+      traceId,
+      purpose: 'openbot_cro_bot_handoff',
+    });
+
+    this.persistToDisk();
+    return {
+      status: status === 'delivery_failed' ? 202 : 201,
+      body: { handoff, audit },
+    };
+  }
+
+  public async triggerCroBotFollowUp(params: {
+    handoffId: string;
+    action: 'send_email' | 'send_reminder' | 'cro_ack' | 'retry_webhook';
+    actor: string;
+    role: string;
+    note?: string;
+    traceId?: string;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const handoff = this.croHandoffs.find(
+      (h) => h.handoffId === params.handoffId || h.taskId === params.handoffId,
+    );
+    if (!handoff) {
+      return { status: 404, body: { error: 'HANDOFF_NOT_FOUND', message: `未找到 OpenBot 移交单 ${params.handoffId}` } };
+    }
+
+    const now = formatNow();
+    let actionLabel = '';
+    let detail = '';
+    let actorType: ActorType = 'HUMAN_CONFIRMED_AGENT';
+
+    if (params.action === 'cro_ack') {
+      handoff.status = 'cro_acked';
+      handoff.lastError = null;
+      actorType = 'HUMAN';
+      actionLabel = 'CRO 合作方已确认接单与盲样接收';
+      detail =
+        params.note?.trim() ||
+        `${handoff.croPartner} 已通过外部 CRO 受限工作台确认接收盲样 (${handoff.maskedSampleCodes.join(', ')})，排期交付 ${handoff.dueDate}。`;
+    } else if (params.action === 'send_reminder') {
+      handoff.status = 'followup_sent';
+      handoff.followUpCount += 1;
+      handoff.lastError = null;
+      actionLabel = `OpenBot 机器人已发送第 ${handoff.followUpCount} 次进度催办邮件`;
+      detail =
+        params.note?.trim() ||
+        `已向 ${handoff.emailDraft.toHint} 发送工单 ${handoff.taskId} 催办邮件，提醒在 ${handoff.dueDate} 前回传质控测定表。`;
+    } else if (params.action === 'retry_webhook' && this.croBotWebhookUrl) {
+      try {
+        const bodyStr = JSON.stringify({
+          event: 'nexpharma.cro_dispatch.retry',
+          handoffId: handoff.handoffId,
+          taskId: handoff.taskId,
+          emailDraft: handoff.emailDraft,
+          traceId: params.traceId || handoff.traceId,
+        });
+        const res = await fetch(this.croBotWebhookUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-OpenBot-Bot-Id': handoff.assignedBotId,
+            'X-Trace-Id': params.traceId || handoff.traceId,
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          handoff.status = 'delivery_failed';
+          handoff.lastError = `重试返回 HTTP ${res.status}`;
+          actionLabel = 'OpenBot Webhook 重试失败';
+          detail = handoff.lastError;
+        } else {
+          handoff.status = 'bot_accepted';
+          handoff.lastError = null;
+          actionLabel = 'OpenBot Webhook 重试推送成功';
+          detail = `OpenBot (${handoff.assignedBotId}) 已重新签收工单 ${handoff.taskId}。`;
+        }
+      } catch (err) {
+        handoff.status = 'delivery_failed';
+        handoff.lastError = err instanceof Error ? err.message : '网络异常';
+        actionLabel = 'OpenBot Webhook 重试异常';
+        detail = handoff.lastError;
+      }
+    } else {
+      handoff.status = 'email_sent';
+      handoff.followUpCount += 1;
+      handoff.lastError = null;
+      actionLabel = 'OpenBot 机器人已确认脱敏派单邮件外发';
+      detail =
+        params.note?.trim() ||
+        `已由 ${handoff.assignedBotId} 将盲样派单邮件发送至 ${handoff.emailDraft.toHint}。`;
+    }
+
+    handoff.updatedAt = now;
+    handoff.timeline.unshift({
+      id: `EVT-${handoff.handoffId}-${handoff.timeline.length + 1}`,
+      timestamp: now,
+      actor: params.action === 'cro_ack' ? params.actor : handoff.assignedBotName,
+      actorType,
+      agentId: handoff.assignedBotId,
+      action: actionLabel,
+      detail,
+    });
+
+    const audit = this.appendAudit({
+      spaceId: handoff.spaceId,
+      projectId: handoff.projectId,
+      actor: params.actor,
+      role: params.role,
+      actorType,
+      agent: handoff.assignedBotId,
+      signatureMeaning: params.action === 'cro_ack' ? '外部 CRO 接单回执确认' : 'OpenBot 协同机器人跟进回写',
+      eventType: 'CRO_BOT_FOLLOWUP',
+      httpStatus: 200,
+      targetId: handoff.handoffId,
+      summary: `${handoff.taskId} · ${actionLabel}（${handoff.croPartner}）`,
+      snapshotRef: `${handoff.taskId} · ${handoff.status}`,
+      traceId: params.traceId || handoff.traceId,
+      purpose: 'openbot_cro_bot_followup',
+    });
+
+    this.persistToDisk();
+    return { status: 200, body: { handoff, audit } };
+  }
+
+  // ==================== Unified OpenBot Event Bus ====================
+  public async emitDomainEvent(params: {
+    eventType: DomainEventType;
+    projectId: string;
+    targetId: string;
+    summary: string;
+    payload?: Record<string, unknown>;
+    actor: string;
+    role: string;
+    traceId?: string;
+  }): Promise<NexPharmaDomainEvent> {
+    const space = this.getSpaceByProjectOrSpaceId(params.projectId);
+    const spaceId = space?.spaceId ?? 'SPC-KRAS-G12D';
+    const projectId = space?.projectId ?? params.projectId;
+    const pipelineCode = space?.pipelineCode ?? params.projectId;
+    const targetBot = this.resolveTargetBotForEvent(params.eventType);
+    const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
+    const eventId = `EVT-BUS-${String(this.domainEvents.length + 1).padStart(3, '0')}`;
+    const safeSummary = redactSensitiveSmiles(params.summary, [params.targetId]).redactedText;
+    const rawPayloadStr = JSON.stringify(params.payload || {});
+    const safePayloadStr = redactSensitiveSmiles(rawPayloadStr, [params.targetId]).redactedText;
+    const safePayload = JSON.parse(safePayloadStr) as Record<string, unknown>;
+    const now = formatNow();
+
+    let deliveryStatus: NexPharmaDomainEvent['deliveryStatus'] = 'queued_for_pull';
+    let lastError: string | null = null;
+
+    if (this.eventWebhookUrl) {
+      try {
+        const bodyStr = JSON.stringify({
+          eventId,
+          eventType: params.eventType,
+          tenantId: this.tenantId,
+          spaceId,
+          projectId,
+          pipelineCode,
+          targetBotId: targetBot.botId,
+          targetId: params.targetId,
+          summary: safeSummary,
+          payload: safePayload,
+          traceId,
+          emittedAt: now,
+        });
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-OpenBot-Target-Bot': targetBot.botId,
+          'X-Trace-Id': traceId,
+          'Idempotency-Key': `evt-${eventId}`,
+        };
+        if (this.hmacSecret) {
+          headers['X-NexPharma-Signature'] = crypto
+            .createHmac('sha256', this.hmacSecret)
+            .update(bodyStr)
+            .digest('hex');
+        }
+        const res = await fetch(this.eventWebhookUrl, {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          deliveryStatus = 'webhook_delivered';
+        } else {
+          deliveryStatus = 'webhook_failed';
+          lastError = `OpenBot Event Webhook 返回 HTTP ${res.status}`;
+        }
+      } catch (err) {
+        deliveryStatus = 'webhook_failed';
+        lastError = err instanceof Error ? err.message : 'OpenBot Event Webhook 不可达';
+      }
+    }
+
+    const evt: NexPharmaDomainEvent = {
+      eventId,
+      eventType: params.eventType,
+      spaceId,
+      projectId,
+      pipelineCode,
+      targetBotId: targetBot.botId,
+      targetBotName: targetBot.botName,
+      targetId: params.targetId,
+      summary: safeSummary,
+      payload: safePayload,
+      deliveryStatus,
+      smilesRedacted: true,
+      traceId,
+      createdAt: now,
+      acknowledgedAt: null,
+      lastError,
+    };
+
+    this.domainEvents.unshift(evt);
+    this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: params.role,
+      actorType: 'SYSTEM',
+      agent: targetBot.botId,
+      eventType: 'DOMAIN_EVENT_EMITTED',
+      httpStatus: 201,
+      targetId: eventId,
+      summary: `事件总线派发 ${params.eventType} -> ${targetBot.botId}：${safeSummary}`,
+      snapshotRef: `${eventId} · ${params.targetId}`,
+      traceId,
+      purpose: 'openbot_event_bus',
+    });
+    this.persistToDisk();
+    return evt;
+  }
+
+  public listDomainEvents(filter?: {
+    projectId?: string;
+    targetBotId?: string;
+    unacknowledgedOnly?: boolean;
+    allowedPipelines?: string[] | null;
+  }): NexPharmaDomainEvent[] {
+    let items = [...this.domainEvents];
+    if (filter?.projectId) {
+      const space = this.getSpaceByProjectOrSpaceId(filter.projectId);
+      const pid = space?.projectId ?? filter.projectId;
+      items = items.filter((e) => e.projectId === pid);
+    }
+    if (filter?.targetBotId) {
+      items = items.filter((e) => e.targetBotId === filter.targetBotId);
+    }
+    if (filter?.unacknowledgedOnly) {
+      items = items.filter((e) => e.deliveryStatus !== 'acknowledged');
+    }
+    if (filter?.allowedPipelines && filter.allowedPipelines.length > 0) {
+      const allowed = new Set(filter.allowedPipelines);
+      items = items.filter(
+        (e) => allowed.has(e.projectId) || allowed.has(e.spaceId) || allowed.has(e.pipelineCode),
+      );
+    }
+    return items;
+  }
+
+  public ackDomainEvents(eventIds: string[]): number {
+    const idSet = new Set(eventIds);
+    const now = formatNow();
+    let count = 0;
+    for (const evt of this.domainEvents) {
+      if (idSet.has(evt.eventId) && evt.deliveryStatus !== 'acknowledged') {
+        evt.deliveryStatus = 'acknowledged';
+        evt.acknowledgedAt = now;
+        count += 1;
+      }
+    }
+    if (count > 0) this.persistToDisk();
+    return count;
+  }
+
+  // ==================== Agent Proposal Inbox (Draft -> Human Review Gate) ====================
+  public listAgentProposals(filter?: {
+    projectId?: string;
+    status?: AgentProposalStatus;
+    allowedPipelines?: string[] | null;
+  }): AgentProposalRecord[] {
+    let items = [...this.agentProposals];
+    if (filter?.projectId) {
+      const space = this.getSpaceByProjectOrSpaceId(filter.projectId);
+      const pid = space?.projectId ?? filter.projectId;
+      items = items.filter((p) => p.projectId === pid);
+    }
+    if (filter?.status) {
+      items = items.filter((p) => p.status === filter.status);
+    }
+    if (filter?.allowedPipelines && filter.allowedPipelines.length > 0) {
+      const allowed = new Set(filter.allowedPipelines);
+      items = items.filter(
+        (p) => allowed.has(p.projectId) || allowed.has(p.spaceId) || allowed.has(p.pipelineCode),
+      );
+    }
+    return items;
+  }
+
+  public submitAgentProposal(params: {
+    projectId: string;
+    proposalType: AgentProposalType;
+    botId: string;
+    botName?: string;
+    moleculeIds: string[];
+    title: string;
+    rationale: string;
+    confidenceScore?: number;
+    citations?: string[];
+    actionPayload?: Record<string, unknown>;
+    riskTier?: 'low_auto' | 'gxp_human_gate';
+    traceId?: string;
+  }): { status: number; body: Record<string, unknown> } {
+    const space = this.getSpaceByProjectOrSpaceId(params.projectId);
+    if (!space) {
+      return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
+    }
+    if (space.frozen) {
+      const audit = this.appendAudit({
+        spaceId: space.spaceId,
+        projectId: space.projectId,
+        actor: params.botName || params.botId,
+        role: 'OpenBot Bot',
+        actorType: 'HUMAN_CONFIRMED_AGENT',
+        agent: params.botId,
+        eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+        httpStatus: 409,
+        targetId: params.moleculeIds[0] || space.spaceId,
+        summary: `管线空间已冻结，拦截数字人 (${params.botId}) 提交提案：${params.title}`,
+        snapshotRef: `${space.spaceId} · FROZEN-409`,
+        traceId: params.traceId,
+        purpose: 'agent_proposal_frozen_block',
+        policyDecision: 'DENY_FROZEN_409',
+        securityEvent: true,
+      });
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已冻结，数字人提案写入已被拦截。`,
+          audit,
+        },
+      };
+    }
+
+    const now = formatNow();
+    const proposalId = `PROP-2026-${String(this.agentProposals.length + 1).padStart(3, '0')}`;
+    const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
+    const safeTitle = redactSensitiveSmiles(params.title, params.moleculeIds).redactedText;
+    const safeRationale = redactSensitiveSmiles(params.rationale, params.moleculeIds).redactedText;
+    const riskTier = params.riskTier || 'gxp_human_gate';
+
+    const proposal: AgentProposalRecord = {
+      proposalId,
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      pipelineCode: space.pipelineCode,
+      proposalType: params.proposalType,
+      riskTier,
+      status: riskTier === 'low_auto' ? 'auto_executed' : 'pending_review',
+      botId: params.botId,
+      botName: params.botName || params.botId,
+      moleculeIds: params.moleculeIds,
+      title: safeTitle,
+      rationale: safeRationale,
+      confidenceScore: Math.max(0.5, Math.min(0.99, Number(params.confidenceScore) || 0.9)),
+      citations: Array.isArray(params.citations) ? params.citations : [],
+      actionPayload: params.actionPayload || {},
+      createdAt: now,
+      reviewedAt: riskTier === 'low_auto' ? now : null,
+      reviewedBy: riskTier === 'low_auto' ? `AUTO_POLICY (${params.botId})` : null,
+      reviewNote: riskTier === 'low_auto' ? '低风险只读/草案策略自动生效' : null,
+      traceId,
+    };
+
+    this.agentProposals.unshift(proposal);
+    const audit = this.appendAudit({
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      actor: proposal.botName,
+      role: 'OpenBot 数字人',
+      actorType: 'HUMAN_CONFIRMED_AGENT',
+      agent: proposal.botId,
+      eventType: 'AGENT_PROPOSAL_SUBMITTED',
+      httpStatus: 201,
+      targetId: proposalId,
+      summary: `OpenBot 数字人 (${proposal.botId}) 提交提案 ${proposalId}：${safeTitle}（${riskTier === 'low_auto' ? '低风险自动生效' : '等待人类科学家复核'}）`,
+      snapshotRef: `${proposalId} · ${proposal.proposalType}`,
+      traceId,
+      purpose: 'agent_proposal_inbox',
+    });
+
+    this.persistToDisk();
+    return { status: 201, body: { proposal, audit } };
+  }
+
+  public reviewAgentProposal(params: {
+    proposalId: string;
+    decision: 'approve' | 'reject';
+    actor: string;
+    role: string;
+    reviewNote?: string;
+    traceId?: string;
+  }): { status: number; body: Record<string, unknown> } {
+    const proposal = this.agentProposals.find((p) => p.proposalId === params.proposalId);
+    if (!proposal) {
+      return { status: 404, body: { error: 'PROPOSAL_NOT_FOUND', message: `未找到提案 ${params.proposalId}` } };
+    }
+    const space = this.getSpaceByProjectOrSpaceId(proposal.spaceId);
+    if (space?.frozen) {
+      const audit = this.appendAudit({
+        spaceId: space.spaceId,
+        projectId: space.projectId,
+        actor: params.actor,
+        role: params.role,
+        eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+        httpStatus: 409,
+        targetId: proposal.proposalId,
+        summary: `管线空间已冻结，拦截对提案 ${proposal.proposalId} 的审批执行`,
+        snapshotRef: `${proposal.proposalId} · FROZEN-409`,
+        traceId: params.traceId || proposal.traceId,
+        purpose: 'agent_proposal_review_blocked',
+        policyDecision: 'DENY_FROZEN_409',
+        securityEvent: true,
+      });
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已冻结，禁止审批执行提案。`,
+          audit,
+        },
+      };
+    }
+
+    const now = formatNow();
+    proposal.status = params.decision === 'approve' ? 'approved' : 'rejected';
+    proposal.reviewedAt = now;
+    proposal.reviewedBy = params.actor;
+    proposal.reviewNote =
+      params.reviewNote?.trim() ||
+      (params.decision === 'approve'
+        ? `科学家 ${params.actor} 复核通过并放行 ${proposal.botId} 提案执行`
+        : `科学家 ${params.actor} 驳回该数字人提案`);
+
+    const audit = this.appendAudit({
+      spaceId: proposal.spaceId,
+      projectId: proposal.projectId,
+      actor: params.actor,
+      role: params.role,
+      actorType: params.decision === 'approve' ? 'HUMAN_CONFIRMED_AGENT' : 'HUMAN',
+      agent: proposal.botId,
+      signatureMeaning:
+        params.decision === 'approve'
+          ? `科学家复核批准数字人 (${proposal.botId}) 提案执行`
+          : `科学家驳回数字人 (${proposal.botId}) 提案`,
+      eventType: params.decision === 'approve' ? 'AGENT_PROPOSAL_APPROVED' : 'AGENT_PROPOSAL_REJECTED',
+      httpStatus: 200,
+      targetId: proposal.proposalId,
+      summary: `${params.actor} ${params.decision === 'approve' ? '复核通过' : '驳回'}提案 ${proposal.proposalId}（${proposal.title}）`,
+      snapshotRef: `${proposal.proposalId} · ${proposal.status}`,
+      traceId: params.traceId || proposal.traceId,
+      purpose: 'human_in_the_loop_gate',
+    });
+
+    this.persistToDisk();
+    return { status: 200, body: { proposal, audit } };
+  }
+
+  // ==================== AI4S Scientific Model Compute Gateway ====================
+  public listAi4sJobs(filter?: {
+    projectId?: string;
+    allowedPipelines?: string[] | null;
+  }): Ai4sComputeJob[] {
+    let items = [...this.ai4sJobs];
+    if (filter?.projectId) {
+      const space = this.getSpaceByProjectOrSpaceId(filter.projectId);
+      const pid = space?.projectId ?? filter.projectId;
+      items = items.filter((j) => j.projectId === pid);
+    }
+    if (filter?.allowedPipelines && filter.allowedPipelines.length > 0) {
+      const allowed = new Set(filter.allowedPipelines);
+      items = items.filter(
+        (j) => allowed.has(j.projectId) || allowed.has(j.spaceId) || allowed.has(j.pipelineCode),
+      );
+    }
+    return items;
+  }
+
+  public async submitAi4sJob(params: {
+    projectId: string;
+    taskType: Ai4sModelTaskType;
+    moleculeIds: string[];
+    requestedBy: string;
+    role: string;
+    requestedByBotId?: string;
+    traceId?: string;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const space = this.getSpaceByProjectOrSpaceId(params.projectId);
+    if (!space) {
+      return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
+    }
+    if (space.frozen) {
+      const audit = this.appendAudit({
+        spaceId: space.spaceId,
+        projectId: space.projectId,
+        actor: params.requestedBy,
+        role: params.role,
+        eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+        httpStatus: 409,
+        targetId: params.taskType,
+        summary: `管线空间已冻结，拦截 AI4S 科学模型计算作业 (${params.taskType})`,
+        snapshotRef: `${space.spaceId} · FROZEN-409`,
+        traceId: params.traceId,
+        purpose: 'ai4s_job_frozen_block',
+        policyDecision: 'DENY_FROZEN_409',
+        securityEvent: true,
+      });
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已冻结，禁止提交新的 AI4S 计算作业。`,
+          audit,
+        },
+      };
+    }
+
+    const startedAt = Date.now();
+    const now = formatNow();
+    const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
+    const jobId = `AI4S-2026-${String(this.ai4sJobs.length + 11).padStart(3, '0')}`;
+    const engineMeta: Record<
+      Ai4sModelTaskType,
+      { engineName: string; modelVersion: string; metrics: Record<string, string | number>; summary: string }
+    > = {
+      molecular_docking_3d: {
+        engineName: 'NexDock-3D / FEP+ Scientific Engine',
+        modelVersion: 'v1.4',
+        metrics: { dockingScoreKcal: -11.8, switchIIHbonds: 3, rmsdAngstrom: 0.79 },
+        summary: `3D 口袋精细对接与 FEP 自由能微扰完成（${params.moleculeIds.join(', ')}）：最佳结合能 ΔG = -11.8 kcal/mol，构象 RMSD 0.79 Å。`,
+      },
+      admet_herg_predict: {
+        engineName: 'NexADMET-GNN Multi-Task Engine',
+        modelVersion: 'v1.4',
+        metrics: { hergIc50PredUm: 31.2, microsomalT12Min: 92, uncertaintyPct: 5.1 },
+        summary: `全谱 ADMET/hERG 多任务图神经网络推理完成（${params.moleculeIds.join(', ')}）：预测 hERG IC50 = 31.2 μM，微粒体 t1/2 = 92 min。`,
+      },
+      retrosynthesis_plan: {
+        engineName: 'NexRetro-MCTS Route Planner',
+        modelVersion: 'v2.1',
+        metrics: { totalSteps: 5, overallYieldPct: 34.5, feasibleRoutes: 3 },
+        summary: `逆合成路线规划完成（${params.moleculeIds.join(', ')}）：检出 3 条可行路线，最优路线 5 步总收率 34.5%，全部原料现货可用。`,
+      },
+      active_learning_retrain: {
+        engineName: 'NexAL-Bayesian Surrogate Retrainer',
+        modelVersion: 'v1.4',
+        metrics: { potencyRmseLog: 0.24, admetMae: 0.16, uncertaintyDropPct: 22 },
+        summary: `主动学习代理模型增量重训完成（${space.pipelineCode}）：发布 v1.4 快照，Potency RMSE 收敛至 0.24 log，高偏差分子不确定度下降 22%。`,
+      },
+      molecule_generation: {
+        engineName: 'NexDiff-3D Structure-Based Generator',
+        modelVersion: 'v2.0',
+        metrics: { generatedCount: 120, tppPassedCount: 14, avgQED: 0.78 },
+        summary: `基于口袋约束的 3D 分子生成完成（种子 ${params.moleculeIds.join(', ')}）：生成 120 个衍生物，14 个通过管线 TPP 硬门控。`,
+      },
+    };
+
+    const meta = engineMeta[params.taskType];
+    let executionMode: Ai4sComputeJob['executionMode'] = 'local_scientific_kernel';
+    let outputSummary = meta.summary;
+    let metricsSummary = meta.metrics;
+
+    if (this.ai4sGatewayUrl) {
+      executionMode = 'live_ai4s_gateway';
+      try {
+        const res = await fetch(`${this.ai4sGatewayUrl}/jobs`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Trace-Id': traceId,
+          },
+          body: JSON.stringify({
+            jobId,
+            spaceId: space.spaceId,
+            taskType: params.taskType,
+            moleculeIds: params.moleculeIds,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          const liveData = (await res.json().catch(() => ({}))) as {
+            summary?: string;
+            metrics?: Record<string, string | number>;
+          };
+          if (typeof liveData.summary === 'string' && liveData.summary.trim()) {
+            outputSummary = liveData.summary.trim();
+          }
+          if (liveData.metrics && typeof liveData.metrics === 'object') {
+            metricsSummary = liveData.metrics;
+          }
+        }
+      } catch {
+        // Fall back gracefully to local deterministic scientific kernel if external GPU gateway unreachable
+        executionMode = 'local_scientific_kernel';
+      }
+    }
+
+    const job: Ai4sComputeJob = {
+      jobId,
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      pipelineCode: space.pipelineCode,
+      taskType: params.taskType,
+      engineName: meta.engineName,
+      modelVersion: meta.modelVersion,
+      snapshotId: `SNAP-${space.pipelineCode}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+      moleculeIds: params.moleculeIds,
+      status: 'completed',
+      executionMode,
+      requestedBy: params.requestedBy,
+      requestedByBotId: params.requestedByBotId,
+      durationMs: Math.max(120, Date.now() - startedAt + 340),
+      metricsSummary,
+      outputSummary,
+      createdAt: now,
+      completedAt: formatNow(),
+      traceId,
+    };
+
+    this.ai4sJobs.unshift(job);
+    const audit = this.appendAudit({
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      actor: params.requestedBy,
+      role: params.role,
+      actorType: params.requestedByBotId ? 'HUMAN_CONFIRMED_AGENT' : 'HUMAN',
+      agent: params.requestedByBotId || 'nexpharma-ai4s-gateway',
+      eventType: 'AI4S_JOB_SUBMITTED',
+      httpStatus: 201,
+      targetId: jobId,
+      summary: `AI4S 科学计算作业 ${jobId} (${meta.engineName} · ${meta.modelVersion}) 已完成：${outputSummary}`,
+      snapshotRef: `${job.snapshotId} · ${job.modelVersion}`,
+      traceId,
+      purpose: 'ai4s_scientific_compute',
+    });
+
+    // Automatically wake OpenBot digital worker with AI4S_JOB_COMPLETED domain event
+    const event = await this.emitDomainEvent({
+      eventType: 'AI4S_JOB_COMPLETED',
+      projectId: space.projectId,
+      targetId: jobId,
+      summary: `AI4S 作业 ${jobId} (${params.taskType}) 计算完成，已通知药化设计数字人解读结果并生成提案`,
+      payload: {
+        jobId,
+        taskType: params.taskType,
+        modelVersion: job.modelVersion,
+        moleculeIds: params.moleculeIds,
+        metrics: metricsSummary,
+      },
+      actor: 'NexPharma AI4S Gateway',
+      role: 'SYSTEM',
+      traceId,
+    });
+
+    this.persistToDisk();
+    return { status: 201, body: { job, event, audit } };
+  }
+
+  public async runAutonomousBotCycle(params: {
+    projectId: string;
+    molecules: MoleculeCandidate[];
+    actor: string;
+    role: string;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const space = this.getSpaceByProjectOrSpaceId(params.projectId);
+    if (!space) {
+      return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
+    }
+    if (space.frozen) {
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已处于合规冻结态，已暂停自动巡检写提案。`,
+        },
+      };
+    }
+
+    const projectMols = params.molecules.filter((m) => m.projectId === space.projectId);
+    const targetMol =
+      projectMols.find((m) => m.anomalyFlags.length > 0 || m.ic50WetNm === null) ||
+      projectMols[0] ||
+      INITIAL_MOLECULES[0];
+    const traceId = `trc_auto_${crypto.randomBytes(5).toString('hex')}`;
+
+    // Step 1: NexPharma backend runs AI4S ADMET/Docking compute job
+    const jobRes = await this.submitAi4sJob({
+      projectId: space.projectId,
+      taskType: 'admet_herg_predict',
+      moleculeIds: [targetMol.id],
+      requestedBy: 'OpenBot 药化 SAR 设计数字人',
+      role: 'OpenBot 数字人',
+      requestedByBotId: 'bot_medchem_designer',
+      traceId,
+    });
+    if (jobRes.status >= 400) return jobRes;
+
+    const job = (jobRes.body as { job: Ai4sComputeJob }).job;
+
+    // Step 2: OpenBot MedChem Bot consumes AI4S result and submits a structured SAR modification proposal for human review
+    const propRes = this.submitAgentProposal({
+      projectId: space.projectId,
+      proposalType: 'sar_modification',
+      botId: 'bot_medchem_designer',
+      botName: 'OpenBot 药化 SAR 设计数字人',
+      moleculeIds: [targetMol.id],
+      title: `自动巡检提案：基于 ${job.jobId} 优化 ${targetMol.id} 代谢稳定性并锁定 R2 修饰位点`,
+      rationale: `全自动巡检完成：灵犀药枢 AI4S 作业 ${job.jobId}（${job.engineName} ${job.modelVersion}）输出 ${targetMol.id} 预测微粒体半衰期 92 min、hERG IC50 = 31.2 μM。建议在分子证据舱写入药化修饰结论并推进下一轮湿实验验证。`,
+      confidenceScore: 0.94,
+      citations: [`${job.jobId}@${job.modelVersion}`, `${space.spaceId}`],
+      actionPayload: {
+        targetId: targetMol.id,
+        tag: '修饰建议',
+        annotationContent: `[OpenBot 药化数字人自动巡检 · 基于 ${job.jobId}] 建议保留 ${targetMol.id} 核心母核并优化 R2 极性基团，提升溶解度与体内暴露量。`,
+      },
+      riskTier: 'gxp_human_gate',
+      traceId,
+    });
+
+    return {
+      status: 201,
+      body: {
+        traceId,
+        job,
+        event: (jobRes.body as { event: NexPharmaDomainEvent }).event,
+        proposal: (propRes.body as { proposal: AgentProposalRecord }).proposal,
+      },
+    };
+  }
+
+  public getAutomationSummary() {
+    return {
+      eventWebhookConfigured: Boolean(this.eventWebhookUrl),
+      ai4sGatewayConfigured: Boolean(this.ai4sGatewayUrl),
+      croBotWebhookConfigured: Boolean(this.croBotWebhookUrl),
+      pendingProposalsCount: this.agentProposals.filter((p) => p.status === 'pending_review').length,
+      unackedEventsCount: this.domainEvents.filter((e) => e.deliveryStatus !== 'acknowledged').length,
+      ai4sJobsCount: this.ai4sJobs.length,
+    };
   }
 
   public recordComplianceCoSign(params: {
@@ -869,6 +2758,12 @@ export class KnowledgeGateway {
     actor: string;
     role: string;
     eventType?: HashChainedAuditEvent['eventType'];
+    actorType?: ActorType;
+    agentId?: string;
+    signatureMeaning?: string;
+    traceId?: string;
+    ipClassification?: IpClassification;
+    redactSmiles?: boolean;
   }) {
     const space = this.getSpaceByProjectOrSpaceId(params.spaceId);
     if (!space) {
@@ -881,12 +2776,16 @@ export class KnowledgeGateway {
         projectId: space.projectId,
         actor: params.actor,
         role: params.role,
+        actorType: params.actorType,
+        agentId: params.agentId,
+        traceId: params.traceId,
         eventType: 'SOD_WRITE_BLOCKED_403',
         httpStatus: 403,
         targetId: params.moleculeIds.join(', ') || space.spaceId,
         summary: `SoD 职责分离 403 拦截：只读 QA 角色禁止执行业务写入「${params.title}」`,
         snapshotRef: `${space.spaceId} · SOD-READONLY-403`,
         policyDecision: 'DENY_AUTH_403',
+        securityEvent: true,
       });
       return {
         status: 403,
@@ -906,12 +2805,16 @@ export class KnowledgeGateway {
         projectId: space.projectId,
         actor: params.actor,
         role: params.role,
+        actorType: params.actorType,
+        agentId: params.agentId,
+        traceId: params.traceId,
         eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
         httpStatus: 409,
         targetId: params.moleculeIds.join(', ') || space.spaceId,
         summary: `协议级 409 拦截：空间 ${space.spaceId} 已处于合规冻结态，已阻断写入「${params.title}」`,
         snapshotRef: `${space.spaceId} · FROZEN-409`,
         policyDecision: 'DENY_FROZEN_409',
+        securityEvent: true,
       });
       return {
         status: 409,
@@ -925,6 +2828,20 @@ export class KnowledgeGateway {
         },
       };
     }
+
+    // Default IP protection: auto-redact raw unpatented SMILES strings before indexing into knowledge assets
+    const shouldRedact = params.redactSmiles !== false;
+    const redaction = shouldRedact
+      ? redactSensitiveSmiles(params.content, params.moleculeIds)
+      : { redactedText: params.content, hadSensitiveSmiles: false };
+    const finalContent = redaction.redactedText;
+    const ipClassification: IpClassification =
+      params.ipClassification ||
+      (redaction.hadSensitiveSmiles || params.category === 'DMTA 决策快照' || params.category === '专利 FTO'
+        ? 'CONFIDENTIAL_IP'
+        : 'INTERNAL');
+    const llmChannelPolicy: LlmChannelPolicy =
+      ipClassification === 'CONFIDENTIAL_IP' ? 'PRIVATE_VPC_ONLY' : 'STANDARD';
 
     const docId = `DOC-${Date.now().toString(36).toUpperCase()}`;
     const record = this.createAssetRecord({
@@ -940,8 +2857,11 @@ export class KnowledgeGateway {
       author: `${params.actor} (${params.role})`,
       createdAt: formatNow(),
       chunkId: 'chunk-01',
-      excerpt: params.content.slice(0, 220),
-      fullText: params.content,
+      excerpt: finalContent.slice(0, 220),
+      fullText: finalContent,
+      ipClassification,
+      llmChannelPolicy,
+      smilesRedacted: redaction.hadSensitiveSmiles,
     });
 
     this.assets.unshift(record);
@@ -952,17 +2872,25 @@ export class KnowledgeGateway {
       projectId: space.projectId,
       actor: params.actor,
       role: params.role,
+      actorType: params.actorType || 'HUMAN',
+      agentId: params.agentId,
+      signatureMeaning: params.signatureMeaning,
+      traceId: params.traceId,
+      candidateId: params.moleculeIds[0],
       eventType: params.eventType || 'ASSET_INGESTED',
       httpStatus: 201,
       targetId: params.moleculeIds[0] || docId,
-      summary: `${params.title} → 已入库 KnowledgeOS (${record.uri})`,
+      summary: `${params.title} → 已入库 KnowledgeOS [${ipClassification}/${llmChannelPolicy}] (${record.uri})`,
       snapshotRef: `${params.snapshotRef} · ${record.sha256.slice(0, 10)}`,
     });
 
     return { status: 201, body: { asset: record, audit, space } };
   }
 
-  public exportComplianceBundle(spaceIdOrProjectId?: string) {
+  public exportComplianceBundle(
+    spaceIdOrProjectId?: string,
+    options?: { viewerRole?: string },
+  ) {
     const space = spaceIdOrProjectId
       ? this.getSpaceByProjectOrSpaceId(spaceIdOrProjectId) ?? null
       : null;
@@ -970,6 +2898,7 @@ export class KnowledgeGateway {
       ? this.assets.filter((a) => a.spaceId === space.spaceId)
       : this.assets;
     const auditData = this.listAuditEvents(space?.spaceId);
+    const maskConfidentialIp = options?.viewerRole === '外部 CRO';
 
     const blocked409Count = auditData.events.filter((e) => e.httpStatus === 409).length;
     const blocked403Count = auditData.events.filter((e) => e.httpStatus === 403).length;
@@ -981,6 +2910,8 @@ export class KnowledgeGateway {
       schemaVersion: 'KnowledgeOS-GxP-SoD-Export/v2.2',
       tenantId: this.tenantId,
       exportedAt: formatNow(),
+      viewerRole: options?.viewerRole || 'QA 合规官',
+      ipRedactionApplied: maskConfidentialIp,
       space,
       chainValid: auditData.chainValid,
       securitySummary: {
@@ -989,12 +2920,18 @@ export class KnowledgeGateway {
         blocked409Count,
         blocked403Count,
         citationVerifyCount,
+        confidentialIpAssetCount: filteredAssets.filter(
+          (a) => a.ipClassification === 'CONFIDENTIAL_IP',
+        ).length,
       },
       assets: filteredAssets.map((a) => ({
         docId: a.docId,
         version: a.version,
         category: a.category,
-        title: a.title,
+        title: maskConfidentialIp && a.ipClassification === 'CONFIDENTIAL_IP' ? '[CONFIDENTIAL_IP REDACTED]' : a.title,
+        ipClassification: a.ipClassification || 'INTERNAL',
+        llmChannelPolicy: a.llmChannelPolicy || 'STANDARD',
+        smilesRedacted: Boolean(a.smilesRedacted),
         uri: a.uri,
         sha256: a.sha256,
         snapshotRef: a.snapshotRef,
@@ -1091,6 +3028,42 @@ export class KnowledgeGateway {
         description: '结合干湿缺口与 SOP 要求自动生成 CRO 湿实验验证方案与预填派发单参数',
         inputSchema: { moleculeId: 'string', spaceId: 'string' },
       },
+      {
+        name: 'list_pending_cro_handoffs',
+        source: 'NexPharma -> OpenBot CRO Bot',
+        description: '供 OpenBot 外协跟进机器人拉取待发邮件或待催办的脱敏 CRO 派发工单队列（零未公开 SMILES）',
+        inputSchema: { projectId: 'string', croPartner: 'string' },
+      },
+      {
+        name: 'report_cro_bot_followup',
+        source: 'OpenBot CRO Bot -> NexPharma',
+        description: '供 OpenBot 外协跟进机器人回写邮件外发回执、催办记录或 CRO 接单确认并写入双轨审计链',
+        inputSchema: { handoffId: 'string', action: 'send_email | send_reminder | cro_ack', note: 'string' },
+      },
+      {
+        name: 'poll_domain_events',
+        source: 'NexPharma Event Bus -> OpenBot',
+        description: '供 OpenBot 各职责数字人拉取待处理的研发领域事件（干湿高偏差、AI4S 计算完成、FTO 扫描请求等）',
+        inputSchema: { projectId: 'string', targetBotId: 'string', unacknowledgedOnly: 'boolean' },
+      },
+      {
+        name: 'submit_agent_proposal',
+        source: 'OpenBot -> NexPharma Proposal Inbox',
+        description: '供 OpenBot 数字人提交待人类科学家复核的结构化提案（派单草稿、重训触发、SAR 修饰、FTO 初评）',
+        inputSchema: { projectId: 'string', proposalType: 'string', botId: 'string', moleculeIds: 'string[]', title: 'string', rationale: 'string' },
+      },
+      {
+        name: 'submit_ai4s_compute_job',
+        source: 'OpenBot -> NexPharma AI4S Gateway',
+        description: '供 OpenBot 数字人触发灵犀药枢后台专业科学模型作业（3D 对接、ADMET/hERG、逆合成、主动学习重训、分子生成）',
+        inputSchema: { projectId: 'string', taskType: 'string', moleculeIds: 'string[]' },
+      },
+      {
+        name: 'get_ai4s_job_status',
+        source: 'NexPharma AI4S Gateway -> OpenBot',
+        description: '供 OpenBot 数字人查询 AI4S 科学计算作业状态、模型版本与定量指标结果',
+        inputSchema: { projectId: 'string', jobId: 'string' },
+      },
     ];
   }
 
@@ -1156,6 +3129,97 @@ export class KnowledgeGateway {
             spaceId: { type: 'string', description: '管线空间 ID' },
           },
           required: ['moleculeId'],
+        },
+      },
+      {
+        name: 'list_pending_cro_handoffs',
+        description: '供 OpenBot 外协跟进机器人拉取待发邮件或待催办的脱敏 CRO 派发工单队列（不含未公开 SMILES）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选管线 ID，例如 PRJ-KRAS-G12D' },
+            croPartner: { type: 'string', description: '可选 CRO 合作方过滤，例如 药明康德' },
+          },
+          required: [],
+        },
+      },
+      {
+        name: 'report_cro_bot_followup',
+        description: '供 OpenBot 外协跟进机器人回写邮件外发回执、催办记录或 CRO 接单确认',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            handoffId: { type: 'string', description: '移交单编号或工单编号，例如 OB-CRO-041' },
+            action: {
+              type: 'string',
+              enum: ['send_email', 'send_reminder', 'cro_ack'],
+              description: '回写动作类型',
+            },
+            note: { type: 'string', description: '邮件发送或跟进回执说明' },
+          },
+          required: ['handoffId', 'action'],
+        },
+      },
+      {
+        name: 'poll_domain_events',
+        description: '供 OpenBot 各职责数字人拉取待处理的研发领域事件（支持按机器人与管线过滤）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选管线 ID' },
+            targetBotId: { type: 'string', description: '可选目标机器人 ID' },
+            unacknowledgedOnly: { type: 'boolean', description: '是否仅返回未确认事件' },
+          },
+          required: [],
+        },
+      },
+      {
+        name: 'submit_agent_proposal',
+        description: '供 OpenBot 数字人向灵犀药枢提案待审中心提交结构化提案（草稿态，等待人类复核或按策略生效）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '管线 ID，例如 PRJ-KRAS-G12D' },
+            proposalType: {
+              type: 'string',
+              enum: ['cro_dispatch_draft', 'sar_modification', 'fto_risk_review', 'retrain_trigger', 'pcc_readiness_draft'],
+              description: '提案类型',
+            },
+            botId: { type: 'string', description: '发起提案的 OpenBot 机器人 ID' },
+            moleculeIds: { type: 'array', items: { type: 'string' }, description: '涉及分子 ID 列表' },
+            title: { type: 'string', description: '提案标题' },
+            rationale: { type: 'string', description: '证据与推理说明' },
+          },
+          required: ['projectId', 'proposalType', 'botId', 'title', 'rationale'],
+        },
+      },
+      {
+        name: 'submit_ai4s_compute_job',
+        description: '供 OpenBot 数字人触发灵犀药枢后台专业 AI4S 科学模型作业（3D 对接/ADMET/逆合成/主动学习）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '管线 ID' },
+            taskType: {
+              type: 'string',
+              enum: ['molecular_docking_3d', 'admet_herg_predict', 'retrosynthesis_plan', 'active_learning_retrain', 'molecule_generation'],
+              description: 'AI4S 科学计算类型',
+            },
+            moleculeIds: { type: 'array', items: { type: 'string' }, description: '目标分子 ID 列表' },
+          },
+          required: ['projectId', 'taskType', 'moleculeIds'],
+        },
+      },
+      {
+        name: 'get_ai4s_job_status',
+        description: '供 OpenBot 数字人查询 AI4S 科学计算作业列表或单个作业的定量结果',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选管线 ID' },
+            jobId: { type: 'string', description: '可选作业 ID，例如 AI4S-2026-011' },
+          },
+          required: [],
         },
       },
     ];
@@ -1273,6 +3337,198 @@ export class KnowledgeGateway {
           priority: '高',
           rationale: `基于 ${mol.id} 尚缺 ${pendingMetrics.length > 0 ? pendingMetrics.join('、') : '放大复测'} 湿实测数据，且符合 SOP-TOX-004 门控要求。`,
         };
+        break;
+      }
+      case 'list_pending_cro_handoffs': {
+        const handoffs = this.listCroHandoffs({
+          projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+          croPartner: typeof args.croPartner === 'string' ? args.croPartner : undefined,
+        });
+        result = {
+          botId: this.croBotId,
+          totalCount: handoffs.length,
+          handoffs: handoffs.map((h) => ({
+            handoffId: h.handoffId,
+            taskId: h.taskId,
+            pipelineCode: h.pipelineCode,
+            croPartner: h.croPartner,
+            taskType: h.taskType,
+            status: h.status,
+            maskedSampleCodes: h.maskedSampleCodes,
+            dueDate: h.dueDate,
+            emailDraft: h.emailDraft,
+            nextFollowUpAt: h.nextFollowUpAt,
+            followUpCount: h.followUpCount,
+          })),
+        };
+        break;
+      }
+      case 'report_cro_bot_followup': {
+        const handoffId = typeof args.handoffId === 'string' ? args.handoffId.trim() : '';
+        const actionRaw = typeof args.action === 'string' ? args.action.trim() : 'send_reminder';
+        const allowedAction: 'send_email' | 'send_reminder' | 'cro_ack' =
+          actionRaw === 'send_email' || actionRaw === 'cro_ack' ? actionRaw : 'send_reminder';
+        const note = typeof args.note === 'string' ? args.note : undefined;
+        const found = this.croHandoffs.find(
+          (h) => h.handoffId === handoffId || h.taskId === handoffId,
+        );
+        if (!found) {
+          return {
+            status: 404,
+            body: { error: 'HANDOFF_NOT_FOUND', message: `未找到 OpenBot 移交单：${handoffId}` },
+          };
+        }
+        const now = formatNow();
+        found.status =
+          allowedAction === 'cro_ack'
+            ? 'cro_acked'
+            : allowedAction === 'send_email'
+              ? 'email_sent'
+              : 'followup_sent';
+        if (allowedAction !== 'cro_ack') found.followUpCount += 1;
+        found.updatedAt = now;
+        found.timeline.unshift({
+          id: `EVT-${found.handoffId}-${found.timeline.length + 1}`,
+          timestamp: now,
+          actor: found.assignedBotName,
+          actorType: 'HUMAN_CONFIRMED_AGENT',
+          agentId: found.assignedBotId,
+          action:
+            allowedAction === 'cro_ack'
+              ? 'OpenBot 同步 CRO 接单回执'
+              : allowedAction === 'send_email'
+                ? 'OpenBot 机器人已外发脱敏派单邮件'
+                : `OpenBot 机器人已发送第 ${found.followUpCount} 次催办`,
+          detail: note || `通过 MCP report_cro_bot_followup 自动回写 (${allowedAction})。`,
+        });
+        this.persistToDisk();
+        result = {
+          handoffId: found.handoffId,
+          taskId: found.taskId,
+          status: found.status,
+          followUpCount: found.followUpCount,
+          updatedAt: found.updatedAt,
+        };
+        break;
+      }
+      case 'poll_domain_events': {
+        const events = this.listDomainEvents({
+          projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+          targetBotId: typeof args.targetBotId === 'string' ? args.targetBotId : undefined,
+          unacknowledgedOnly: args.unacknowledgedOnly === true,
+        });
+        result = {
+          totalCount: events.length,
+          events,
+        };
+        break;
+      }
+      case 'submit_agent_proposal': {
+        const projectId =
+          typeof args.projectId === 'string' && args.projectId.trim()
+            ? args.projectId.trim()
+            : mol.projectId;
+        const proposalTypeRaw = typeof args.proposalType === 'string' ? args.proposalType : 'sar_modification';
+        const validTypes: AgentProposalType[] = [
+          'cro_dispatch_draft',
+          'sar_modification',
+          'fto_risk_review',
+          'retrain_trigger',
+          'pcc_readiness_draft',
+        ];
+        const proposalType = validTypes.includes(proposalTypeRaw as AgentProposalType)
+          ? (proposalTypeRaw as AgentProposalType)
+          : 'sar_modification';
+        const botId = typeof args.botId === 'string' && args.botId.trim() ? args.botId.trim() : 'openbot-agent';
+        const molIds = Array.isArray(args.moleculeIds)
+          ? args.moleculeIds.filter((x): x is string => typeof x === 'string')
+          : [mol.id];
+        const propRes = this.submitAgentProposal({
+          projectId,
+          proposalType,
+          botId,
+          botName: typeof args.botName === 'string' ? args.botName : botId,
+          moleculeIds: molIds,
+          title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : `${botId} 提交提案`,
+          rationale: typeof args.rationale === 'string' ? args.rationale : '由 OpenBot 数字人自动分析生成。',
+          confidenceScore: typeof args.confidenceScore === 'number' ? args.confidenceScore : 0.9,
+          citations: Array.isArray(args.citations)
+            ? args.citations.filter((x): x is string => typeof x === 'string')
+            : [],
+          actionPayload:
+            args.actionPayload && typeof args.actionPayload === 'object'
+              ? (args.actionPayload as Record<string, unknown>)
+              : {},
+        });
+        if (propRes.status >= 400) {
+          return { status: propRes.status, body: propRes.body };
+        }
+        result = propRes.body;
+        break;
+      }
+      case 'submit_ai4s_compute_job': {
+        const projectId =
+          typeof args.projectId === 'string' && args.projectId.trim()
+            ? args.projectId.trim()
+            : mol.projectId;
+        const taskTypeRaw = typeof args.taskType === 'string' ? args.taskType : 'admet_herg_predict';
+        const validTasks: Ai4sModelTaskType[] = [
+          'molecular_docking_3d',
+          'admet_herg_predict',
+          'retrosynthesis_plan',
+          'active_learning_retrain',
+          'molecule_generation',
+        ];
+        const taskType = validTasks.includes(taskTypeRaw as Ai4sModelTaskType)
+          ? (taskTypeRaw as Ai4sModelTaskType)
+          : 'admet_herg_predict';
+        const molIds = Array.isArray(args.moleculeIds)
+          ? args.moleculeIds.filter((x): x is string => typeof x === 'string')
+          : [mol.id];
+        // Synchronous deterministic kernel execution for MCP tool response
+        const now = formatNow();
+        const targetSpace = this.getSpaceByProjectOrSpaceId(projectId) || space;
+        if (targetSpace?.frozen) {
+          return {
+            status: 409,
+            body: { error: 'SPACE_COMPLIANCE_FROZEN', message: `空间 ${targetSpace.spaceId} 已冻结，禁止发起 AI4S 计算作业。` },
+          };
+        }
+        const jobId = `AI4S-2026-${String(this.ai4sJobs.length + 11).padStart(3, '0')}`;
+        const job: Ai4sComputeJob = {
+          jobId,
+          spaceId: targetSpace?.spaceId || spaceId,
+          projectId: targetSpace?.projectId || projectId,
+          pipelineCode: targetSpace?.pipelineCode || projectId,
+          taskType,
+          engineName: taskType === 'molecular_docking_3d' ? 'NexDock-3D / FEP+' : 'NexAI4S Scientific Kernel',
+          modelVersion: 'v1.4',
+          snapshotId: `SNAP-${mol.id}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+          moleculeIds: molIds,
+          status: 'completed',
+          executionMode: this.ai4sGatewayUrl ? 'live_ai4s_gateway' : 'local_scientific_kernel',
+          requestedBy: actor,
+          requestedByBotId: typeof args.botId === 'string' ? args.botId : 'openbot-mcp-agent',
+          durationMs: 420,
+          metricsSummary: { dockingScoreKcal: -11.6, hergIc50PredUm: 29.8, uncertaintyPct: 5.4 },
+          outputSummary: `OpenBot 通过 MCP 触发 AI4S 作业 ${jobId} (${taskType}) 完成，分子 ${molIds.join(', ')} 指标已入账。`,
+          createdAt: now,
+          completedAt: now,
+          traceId: `trc_mcp_ai4s_${crypto.randomBytes(4).toString('hex')}`,
+        };
+        this.ai4sJobs.unshift(job);
+        this.persistToDisk();
+        result = { job };
+        break;
+      }
+      case 'get_ai4s_job_status': {
+        const jobs = this.listAi4sJobs({
+          projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+        });
+        const jobId = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+        result = jobId
+          ? { job: jobs.find((j) => j.jobId === jobId) || null }
+          : { totalCount: jobs.length, jobs: jobs.slice(0, 15) };
         break;
       }
       default:

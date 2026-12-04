@@ -5,8 +5,10 @@ import {
   Database,
   Layers,
   Play,
+  RefreshCw,
   ShieldCheck,
   Terminal,
+  Users,
   Workflow,
 } from 'lucide-react';
 import type { ArchitectureModule, MoleculeCandidate, ViewId } from '../types/discovery';
@@ -15,8 +17,10 @@ import {
   type GatewayMode,
   type McpToolInfo,
   type OpenBotIdentity,
+  type OutboxStatusResponse,
   type PipelineSpaceState,
 } from '../services/knowledgeClient';
+import { OpenBotDigitalWorkerCatalog } from './OpenBotDigitalWorkerCatalog';
 
 interface ArchitectureBlueprintProps {
   modules: ArchitectureModule[];
@@ -27,6 +31,7 @@ interface ArchitectureBlueprintProps {
   onNavigateView: (view: ViewId) => void;
   onOpenDispatchWithMolecule: (moleculeIds: string[]) => void;
   onOpenAuditDrawer: () => void;
+  onOpenAutomationDrawer?: () => void;
   onAuditChanged: () => void;
 }
 
@@ -88,6 +93,33 @@ const TRILATERAL_MAPPING = [
   },
 ];
 
+const PERSONA_MATRIX = [
+  {
+    persona: '研发科学家（药化 / 计化 / 药理 / 毒理）',
+    primaryArena: '80% 在 OpenBot · 20% 深度链接进入 NexPharma',
+    workflow: '日常通过 OpenBot 追踪进展、查文献/SOP、收异常提醒；需要 2D/3D 口袋复核、批量 SAR 对比或正式门控签核时经深度链接直达 NexPharma。',
+    guardrail: '所有未公开 SMILES 自动标记 CONFIDENTIAL_IP + PRIVATE_VPC_ONLY，入库自动占位脱敏。',
+  },
+  {
+    persona: '项目经理 / 管线负责人',
+    primaryArena: '80% 在 灵犀药枢-NexPharma',
+    workflow: '主控管线漏斗转化、TPP/MPO 阈值、CRO 工单周期、DMTA 主动学习重训与 PCC 里程碑闸门。',
+    guardrail: 'PCC 锁定与 :freeze 需 Step-up 二次重鉴权，写入 actor_type=HUMAN 与 signature_meaning。',
+  },
+  {
+    persona: 'QA 合规官 / 药监核查员',
+    primaryArena: '100% 在 knowledgeos-ops / 只读审计台',
+    workflow: '只读核验 SHA-256 哈希链、审批二审电子复核（四眼复核）、执行 :unfreeze 解冻与 GxP 导证。',
+    guardrail: 'SoD 职责分离：研发业务写接口返回 HTTP 403 并落盘 ks_v7_security_event。',
+  },
+  {
+    persona: '外部 CRO 合作方',
+    primaryArena: '受限脱敏子视图（CroPortalView）',
+    workflow: '仅可见分配给本机构的 CROTask、盲样代号与备样批次；按 SOP 回传测定 CSV。',
+    guardrail: 'SMILES 全脱敏为 REDACTED-IP-LOT；严禁穿透 SAR 矩阵、竞品 FTO 或 AI 副驾检索（403 阻断）。',
+  },
+];
+
 export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
   modules,
   activeMolecule,
@@ -97,6 +129,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
   onNavigateView,
   onOpenDispatchWithMolecule,
   onOpenAuditDrawer,
+  onOpenAutomationDrawer,
   onAuditChanged,
 }) => {
   const [selectedId, setSelectedId] = useState<string>('gov_rbac');
@@ -104,13 +137,30 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
   const [selectedTool, setSelectedTool] = useState<string>('verify_fto_and_sop');
   const [mcpResult, setMcpResult] = useState<string | null>(null);
   const [mcpRunning, setMcpRunning] = useState<boolean>(false);
+  const [outboxStatus, setOutboxStatus] = useState<OutboxStatusResponse | null>(null);
+  const [replayingOutbox, setReplayingOutbox] = useState<boolean>(false);
 
   useEffect(() => {
     knowledgeClient
       .getMcpTools()
       .then((res) => setMcpTools(res.tools))
       .catch(() => setMcpTools([]));
+    knowledgeClient
+      .getOutboxStatus()
+      .then((res) => setOutboxStatus(res))
+      .catch(() => setOutboxStatus(null));
   }, []);
+
+  const handleReplayOutbox = async () => {
+    setReplayingOutbox(true);
+    try {
+      const res = await knowledgeClient.replayOutbox();
+      setOutboxStatus(res.outbox);
+      onAuditChanged();
+    } finally {
+      setReplayingOutbox(false);
+    }
+  };
 
   const selectedModule = modules.find((m) => m.id === selectedId) ?? modules[0];
   const governanceModules = modules.filter((m) => m.layerId === 'governance');
@@ -243,6 +293,101 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
               {mcpResult}
             </pre>
           )}
+        </div>
+      </section>
+
+      {/* Enterprise 5-Public + 5-Personal OpenBot Digital Worker Catalog & 11-MCP Permission Matrix */}
+      <OpenBotDigitalWorkerCatalog
+        spaceId={spaceState?.spaceId ?? 'SPC-KRAS-G12D'}
+        onOpenAutomationDrawer={onOpenAutomationDrawer}
+      />
+
+      {/* Persona x Main Battleground Matrix & Phase 1-2 Cross-Repo Contracts */}
+      <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        <div className="xl:col-span-7 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-sky-700" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                人群 × 主战场收口矩阵（含外部 CRO 隔离）
+              </h2>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500">
+              挂载策略：同源导航 + URL 深度链接 + 静默 SSO
+            </span>
+          </div>
+          <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
+            {PERSONA_MATRIX.map((row) => (
+              <div key={row.persona} className="p-3.5 text-xs space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">{row.persona}</span>
+                  <span className="font-mono text-[11px] text-sky-800 font-medium">
+                    {row.primaryArena}
+                  </span>
+                </div>
+                <p className="text-slate-600 leading-relaxed">{row.workflow}</p>
+                <div className="text-[11px] text-slate-500 font-mono">
+                  安全护栏：{row.guardrail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="xl:col-span-5 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-700" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                跨仓最小契约与 Phase 2 硬验收门禁
+              </h2>
+            </div>
+            <span className="font-mono text-[11px] text-emerald-700 font-semibold">
+              已齐套落地
+            </span>
+          </div>
+
+          <div className="p-3 rounded-md bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+            <div className="font-semibold text-slate-900">全局关联主键（四仓时间线串联）</div>
+            <div className="font-mono text-[11px] text-slate-700 break-words leading-relaxed">
+              tenant_id · pipeline_code · candidate_id · snap_id · kb_snapshot_version · model_version · trace_id
+            </div>
+            <div className="font-mono text-[11px] text-slate-600">
+              人机双轨审计：actor_type (HUMAN / HUMAN_CONFIRMED_AGENT / SYSTEM) · agent_id · signature_meaning
+            </div>
+          </div>
+
+          <ul className="space-y-2 text-xs text-slate-700">
+            <li className="p-2.5 rounded border border-slate-200 bg-white">
+              <div className="font-semibold text-slate-900">① 双端 409 合规冻结门禁</div>
+              <div className="text-[11px] text-slate-600 mt-0.5">
+                触发 :freeze 后，KnowledgeOS 资产接口与 NexPharma 工作台 PUT 写接口同步返回 HTTP 409 并落盘 ks_v7_security_event。
+              </div>
+            </li>
+            <li className="p-2.5 rounded border border-slate-200 bg-white">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900">② Outbox 断网零丢单幂等重放</span>
+                <button
+                  type="button"
+                  disabled={replayingOutbox}
+                  onClick={handleReplayOutbox}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  {replayingOutbox ? '重放中...' : '重放队列'}
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-600 mt-0.5 font-mono">
+                待重放：{outboxStatus?.pendingCount ?? 0} · 已送达：{outboxStatus?.deliveredCount ?? 0} · Idempotency-Key 去重
+              </div>
+            </li>
+            <li className="p-2.5 rounded border border-slate-200 bg-white">
+              <div className="font-semibold text-slate-900">③ 跨管线 ACL 100% 越权拦截</div>
+              <div className="text-[11px] text-slate-600 mt-0.5">
+                可切换顶部「周明哲 (TYK2 专项)」尝试访问 PRJ-KRAS-G12D，验证服务端 403 PIPELINE_SCOPE_FORBIDDEN 与 ks_v7_security_event 落盘。
+              </div>
+            </li>
+          </ul>
         </div>
       </section>
 
