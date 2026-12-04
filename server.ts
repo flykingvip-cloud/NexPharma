@@ -1270,7 +1270,13 @@ async function startServer() {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled('GET', '/v2/spaces', getActor(req));
       if (proxied.proxied) {
         const status = proxied.status || 200;
-        res.status(status).json(status >= 200 && status < 300 ? normalizeSpacesPayload(proxied.data) : proxied.data);
+        if (status >= 200 && status < 300) {
+          const normalized = normalizeSpacesPayload(proxied.data);
+          knowledgeGateway.syncSpacesFromUpstream(normalized.spaces);
+          res.status(status).json(normalized);
+          return;
+        }
+        res.status(status).json(proxied.data);
         return;
       }
       res.json({ spaces: knowledgeGateway.listSpaces() });
@@ -1325,6 +1331,14 @@ async function startServer() {
       );
       if (proxied.proxied) {
         const status = proxied.status || 200;
+        if (status >= 200 && status < 300) {
+          knowledgeGateway.freezeSpace(
+            spaceId,
+            reason || 'Live 申报期合规只读冻结',
+            actor,
+            role,
+          );
+        }
         res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
         return;
       }
@@ -1372,6 +1386,23 @@ async function startServer() {
       return;
     }
 
+    if (role !== 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: spaceId,
+        actor,
+        role,
+        action: `POST /v2/spaces/${spaceId}:unfreeze`,
+        targetId: spaceId,
+        message: '解除申报期合规冻结必须由「QA 合规官」角色审批执行（SoD 职责分离约束）。',
+        traceId,
+      });
+      res.status(403).json({
+        ...blocked.body,
+        error: 'QA_APPROVAL_REQUIRED',
+      });
+      return;
+    }
+
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled(
         'POST',
@@ -1381,6 +1412,14 @@ async function startServer() {
       );
       if (proxied.proxied) {
         const status = proxied.status || 200;
+        if (status >= 200 && status < 300) {
+          knowledgeGateway.unfreezeSpace(
+            spaceId,
+            reason || 'QA 合规审批解除冻结',
+            actor,
+            role,
+          );
+        }
         res.status(status).json(normalizeSpaceMutationPayload(proxied.data));
         return;
       }
@@ -1611,6 +1650,20 @@ async function startServer() {
       return;
     }
 
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: spaceId || 'SPC-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /v2/assets',
+        targetId: title || spaceId || 'assets',
+        message: '职责分离 (SoD) 拦截：QA 合规官为只读核查与导证角色，禁止向 KnowledgeOS 写入研发业务资产。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
     if (!spaceId || !title || !content) {
       res.status(400).json({ error: 'INVALID_ASSET_PAYLOAD', message: 'spaceId、title、content 均为必填项' });
       return;
@@ -1658,7 +1711,24 @@ async function startServer() {
       );
       if (proxied.proxied) {
         const status = proxied.status || 201;
-        res.status(status).json(normalizeAssetIngestPayload(proxied.data, spaceId));
+        const normalized = normalizeAssetIngestPayload(proxied.data, spaceId);
+        if (status === 409) {
+          const recorded = knowledgeGateway.recordUpstreamFrozenWriteBlock({
+            spaceIdOrProjectId: spaceId,
+            actor,
+            role,
+            targetId: moleculeIds[0] || title || spaceId,
+            action: 'POST /v2/assets',
+            traceId,
+          });
+          res.status(409).json({
+            ...normalized,
+            error: 'SPACE_COMPLIANCE_FROZEN',
+            audit: recorded.audit,
+          });
+          return;
+        }
+        res.status(status).json(normalized);
         return;
       }
     } catch (err) {

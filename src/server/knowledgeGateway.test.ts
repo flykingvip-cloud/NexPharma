@@ -969,6 +969,67 @@ test('Four-repo contract alignment: CRO retry_webhook HMAC+Idempotency-Key, MCP 
   }
 });
 
+test('Live proxy alignment: auto-live startup, upstream space freeze sync, upstream 409 audit mirroring, and export counters', () => {
+  const prevBase = process.env.KNOWLEDGE_SDK_BASE_URL;
+  process.env.KNOWLEDGE_SDK_BASE_URL = 'http://127.0.0.1:8088';
+  try {
+    const gw = new KnowledgeGateway(null);
+    assert.equal(gw.getStatus().mode, 'live');
+
+    // Upstream space sync toggles local frozen state cleanly
+    gw.syncSpacesFromUpstream([
+      { spaceId: 'SPC-KRAS-G12D', frozen: true, freezeReason: 'Upstream IND Hold' },
+    ]);
+    assert.equal(gw.isSpaceFrozen('PRJ-KRAS-G12D').frozen, true);
+
+    gw.syncSpacesFromUpstream([{ spaceId: 'SPC-KRAS-G12D', frozen: false, freezeReason: null }]);
+    assert.equal(gw.isSpaceFrozen('PRJ-KRAS-G12D').frozen, false);
+
+    // Upstream 409 block records COMPLIANCE_WRITE_BLOCKED_409 + marks space frozen + appears in export bundle
+    const up409 = gw.recordUpstreamFrozenWriteBlock({
+      spaceIdOrProjectId: 'SPC-KRAS-G12D',
+      actor: '陈明远 博士',
+      role: '药物化学',
+      targetId: 'MF-108',
+      action: 'POST /v2/assets',
+      traceId: 'trc_live_409',
+    });
+    assert.equal(up409.status, 409);
+    assert.equal(up409.audit.eventType, 'COMPLIANCE_WRITE_BLOCKED_409');
+    assert.equal(up409.audit.v21Trace.security_event_schema, 'ks_v7_security_event');
+    assert.equal(gw.isSpaceFrozen('PRJ-KRAS-G12D').frozen, true);
+
+    // QA SoD block records SOD_WRITE_BLOCKED_403 and appears in export bundle
+    const sod403 = gw.recordSodWriteBlocked({
+      spaceIdOrProjectId: 'SPC-KRAS-G12D',
+      actor: '赵谨言 (QA)',
+      role: 'QA 合规官',
+      action: 'POST /v2/assets',
+      traceId: 'trc_live_qa_403',
+    });
+    assert.equal(sod403.status, 403);
+
+    const bundle = gw.exportComplianceBundle('SPC-KRAS-G12D', { viewerRole: 'QA 合规官' });
+    assert.equal(bundle.chainValid, true);
+    assert.ok(bundle.securitySummary.blocked409Count >= 1);
+    assert.ok(bundle.securitySummary.blocked403Count >= 1);
+    assert.ok(
+      bundle.auditEvents.some(
+        (e) => e.eventType === 'COMPLIANCE_WRITE_BLOCKED_409' && e.v21Trace.trace_id === 'trc_live_409',
+      ),
+    );
+    assert.ok(
+      bundle.auditEvents.some(
+        (e) => e.eventType === 'SOD_WRITE_BLOCKED_403' && e.v21Trace.trace_id === 'trc_live_qa_403',
+      ),
+    );
+  } finally {
+    if (prevBase === undefined) delete process.env.KNOWLEDGE_SDK_BASE_URL;
+    else process.env.KNOWLEDGE_SDK_BASE_URL = prevBase;
+  }
+});
+
+
 
 
 

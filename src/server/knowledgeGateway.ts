@@ -1273,6 +1273,67 @@ export class KnowledgeGateway {
     };
   }
 
+  public syncSpacesFromUpstream(
+    upstreamSpaces: Array<{ spaceId?: string; frozen?: boolean; freezeReason?: string | null }>,
+  ): void {
+    let changed = false;
+    for (const item of upstreamSpaces) {
+      if (!item.spaceId) continue;
+      const local = this.getSpaceByProjectOrSpaceId(item.spaceId);
+      if (!local) continue;
+      const nextFrozen = Boolean(item.frozen);
+      if (local.frozen !== nextFrozen) {
+        local.frozen = nextFrozen;
+        local.freezeReason = nextFrozen ? item.freezeReason || 'Live 上游合规只读冻结' : null;
+        if (!nextFrozen) {
+          local.frozenAt = null;
+          local.frozenBy = null;
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persistToDisk();
+    }
+  }
+
+  public recordUpstreamFrozenWriteBlock(params: {
+    spaceIdOrProjectId: string;
+    actor: string;
+    role: string;
+    targetId?: string;
+    action?: string;
+    traceId?: string;
+  }) {
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId);
+    const spaceId = space?.spaceId ?? params.spaceIdOrProjectId;
+    const projectId = space?.projectId ?? params.spaceIdOrProjectId;
+    if (space && !space.frozen) {
+      space.frozen = true;
+      space.freezeReason = space.freezeReason || 'Live 上游空间处于申报期合规冻结态';
+      space.frozenAt = space.frozenAt || formatNow();
+    }
+    const audit = this.appendAudit({
+      spaceId,
+      projectId,
+      actor: params.actor,
+      role: params.role,
+      eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+      httpStatus: 409,
+      targetId: params.targetId || spaceId,
+      summary: `Live 上游 409 合规冻结拦截：空间 ${spaceId} 已阻断 ${params.action || 'POST /v2/assets'} 写入`,
+      snapshotRef: `${spaceId} · LIVE-409-BLOCK`,
+      traceId: params.traceId,
+      purpose: 'live_freeze_guard',
+      policyDecision: 'DENY_FROZEN_409',
+      securityEvent: true,
+    });
+    return {
+      status: 409 as const,
+      audit,
+    };
+  }
+
   public checkPipelineAccess(params: {
     spaceIdOrProjectId: string;
     allowedPipelines: string[] | null;
@@ -2680,11 +2741,13 @@ export class KnowledgeGateway {
         snapshotRef: `${space.spaceId} · UNFREEZE-DENY`,
         purpose: 'sod_qa_unfreeze_guard',
         policyDecision: 'DENY_AUTH_403',
+        securityEvent: true,
       });
       return {
         status: 403,
         body: {
           error: 'QA_APPROVAL_REQUIRED',
+          securityEventSchema: 'ks_v7_security_event',
           message: '解除申报期合规冻结必须由「QA 合规官」角色审批执行（SoD 职责分离约束）。',
           audit,
         },
