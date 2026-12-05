@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { INITIAL_MOLECULES, PROJECTS } from '../data/seedData';
 import type { MoleculeCandidate } from '../types/discovery';
 import {
@@ -307,6 +307,55 @@ function normalizePriority(raw: unknown, fallback: '高' | '中'): '高' | '中'
   return raw === '高' || raw === '中' ? raw : fallback;
 }
 
+export function buildGeminiGenerateConfig(model: string, systemInstruction: string) {
+  const isGemini4 = /^gemini-4(?:-|$)/i.test(model.trim());
+  return {
+    systemInstruction,
+    ...(isGemini4
+      ? {
+          maxOutputTokens: 2048,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        }
+      : {
+          temperature: 0.2,
+          maxOutputTokens: 2048,
+          thinkingConfig: { thinkingBudget: 0 },
+        }),
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        summaryLines: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            '3 到 5 条简洁专业的中文科研研判结论，凡引用知识库依据必须在句尾标注真实存在的 [DOC-xxx] 编号。',
+        },
+        citedDocIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '本次结论引用的 KnowledgeOS 检索文档 docId 列表（仅限输入上下文中提供的 docId）。',
+        },
+        dispatchDraft: {
+          type: Type.OBJECT,
+          description: '仅当建议执行湿实验或 CRO 验证且当前角色非 QA 时返回。',
+          properties: {
+            recommended: { type: Type.BOOLEAN },
+            taskType: { type: Type.STRING },
+            croPartner: { type: Type.STRING },
+            sampleAmountMg: { type: Type.NUMBER },
+            concentrationGradient: { type: Type.STRING },
+            controlGroup: { type: Type.STRING },
+            priority: { type: Type.STRING },
+            rationale: { type: Type.STRING },
+          },
+        },
+      },
+      required: ['summaryLines', 'citedDocIds'],
+    },
+  };
+}
+
 async function defaultGeminiGenerateContent(params: {
   apiKey: string;
   model: string;
@@ -325,41 +374,7 @@ async function defaultGeminiGenerateContent(params: {
   const response = await ai.models.generateContent({
     model: params.model,
     contents: params.prompt,
-    config: {
-      systemInstruction: params.systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          summaryLines: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description:
-              '3 到 5 条简洁专业的中文科研研判结论，凡引用知识库依据必须在句尾标注真实存在的 [DOC-xxx] 编号。',
-          },
-          citedDocIds: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '本次结论引用的 KnowledgeOS 检索文档 docId 列表（仅限输入上下文中提供的 docId）。',
-          },
-          dispatchDraft: {
-            type: Type.OBJECT,
-            description: '仅当建议执行湿实验或 CRO 验证且当前角色非 QA 时返回。',
-            properties: {
-              recommended: { type: Type.BOOLEAN },
-              taskType: { type: Type.STRING },
-              croPartner: { type: Type.STRING },
-              sampleAmountMg: { type: Type.NUMBER },
-              concentrationGradient: { type: Type.STRING },
-              controlGroup: { type: Type.STRING },
-              priority: { type: Type.STRING },
-              rationale: { type: Type.STRING },
-            },
-          },
-        },
-        required: ['summaryLines', 'citedDocIds'],
-      },
-    },
+    config: buildGeminiGenerateConfig(params.model, params.systemInstruction),
   });
 
   const text = response.text?.trim() ?? '';
@@ -708,6 +723,7 @@ export async function runCopilotChat(params: {
       '如果当前角色为 QA 合规官，禁止生成派单建议（dispatchDraft.recommended 必须为 false）。',
       '如果空间已处于 frozen=true 申报期冻结状态，必须在结论中明确提醒只读冻结约束。',
       '请仅返回符合 responseSchema 的 JSON。',
+      '严格输出紧凑 JSON，禁止多余空白或重复字符，单条 summaryLines 不超过 120 字。',
     ].join('\n');
 
     const groundedPayload = {

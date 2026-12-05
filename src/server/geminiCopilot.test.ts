@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { INITIAL_MOLECULES } from '../data/seedData';
 import { KnowledgeGateway } from './knowledgeGateway';
 import {
+  buildGeminiGenerateConfig,
   redactSmilesForLlm,
   runCopilotChat,
   validateGroundedCitations,
@@ -328,4 +329,52 @@ test('404 on primary Gemini model automatically retries fallback model (gemini-f
   assert.equal(res.model, 'gemini-flash-latest');
   assert.equal(res.redacted, true);
 });
+
+test('buildGeminiGenerateConfig sets temperature=0.2, maxOutputTokens=2048, thinkingBudget=0 for Flash/2.5 and compact JSON instruction', async () => {
+  const flashCfg = buildGeminiGenerateConfig('gemini-flash-latest', 'sys') as Record<string, unknown>;
+  assert.equal(flashCfg.temperature, 0.2);
+  assert.equal(flashCfg.maxOutputTokens, 2048);
+  assert.deepEqual(flashCfg.thinkingConfig, { thinkingBudget: 0 });
+
+  const v25Cfg = buildGeminiGenerateConfig('gemini-2.5-flash', 'sys') as Record<string, unknown>;
+  assert.equal(v25Cfg.temperature, 0.2);
+  assert.equal(v25Cfg.maxOutputTokens, 2048);
+  assert.deepEqual(v25Cfg.thinkingConfig, { thinkingBudget: 0 });
+
+  const v4Cfg = buildGeminiGenerateConfig('gemini-4-hydrogen', 'sys') as Record<string, unknown>;
+  assert.equal(v4Cfg.maxOutputTokens, 2048);
+  assert.equal('temperature' in v4Cfg, false);
+
+  const gw = new KnowledgeGateway(null);
+  const realDocId = gw.listAssets('SPC-KRAS-G12D')[0].docId;
+  let capturedSystem = '';
+  await runCopilotChat({
+    request: {
+      projectId: 'PRJ-KRAS-G12D',
+      moleculeId: 'MF-108',
+      prompt: '简要核查 MF-108',
+      role: '药物化学',
+      actor: '陈明远 博士',
+      mode: 'fto_sop_verify',
+    },
+    knowledgeGateway: gw,
+    molecules: INITIAL_MOLECULES,
+    env: {
+      GEMINI_API_KEY: 'test-standalone-key',
+      GEMINI_COPILOT_MODEL: 'gemini-flash-latest',
+      COPILOT_ALLOW_GEMINI_DEMO: 'true',
+    },
+    generateContentFn: async ({ systemInstruction }) => {
+      capturedSystem = systemInstruction;
+      return JSON.stringify({
+        summaryLines: [`核查完成 [${realDocId}]`],
+        citedDocIds: [realDocId],
+      });
+    },
+  });
+  assert.ok(
+    capturedSystem.includes('严格输出紧凑 JSON，禁止多余空白或重复字符，单条 summaryLines 不超过 120 字。'),
+  );
+});
+
 
