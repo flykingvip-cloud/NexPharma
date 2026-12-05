@@ -83,7 +83,10 @@ export type DomainEventType =
   | 'CANDIDATE_FTO_SCAN_NEEDED'
   | 'CRO_ASSAY_RETURNED'
   | 'AI4S_JOB_COMPLETED'
-  | 'COMPLIANCE_SECURITY_ALERT';
+  | 'COMPLIANCE_SECURITY_ALERT'
+  | 'AGENT_PROPOSAL_SUBMITTED'
+  | 'AGENT_PROPOSAL_APPROVED'
+  | 'AGENT_PROPOSAL_REJECTED';
 
 export interface NexPharmaDomainEvent {
   eventId: string;
@@ -820,6 +823,46 @@ export class KnowledgeGateway {
         return { botId: 'bot_fto_analyst', botName: 'OpenBot 专利 FTO 核查数字人' };
       case 'COMPLIANCE_SECURITY_ALERT':
         return { botId: 'bot_qa_auditor', botName: 'OpenBot QA 合规巡检数字人 (只读)' };
+      case 'AGENT_PROPOSAL_SUBMITTED':
+        return { botId: 'human_reviewer', botName: '科学家审批人 (Human Gate)' };
+      case 'AGENT_PROPOSAL_APPROVED':
+      case 'AGENT_PROPOSAL_REJECTED':
+        return { botId: 'bot_medchem_designer', botName: 'OpenBot 药化 SAR 设计数字人' };
+    }
+  }
+
+  public resolveNextStageForProposal(proposalType: AgentProposalType): {
+    botId: string;
+    botName: string;
+    nextStage: string;
+  } {
+    switch (proposalType) {
+      case 'cro_dispatch_draft':
+        return {
+          botId: this.croBotId,
+          botName: 'CRO 外协协调数字人',
+          nextStage: 'cro_blind_dispatch',
+        };
+      case 'fto_risk_review':
+        return {
+          botId: 'bot_pcc_writer',
+          botName: 'PCC 申报材料编撰数字人',
+          nextStage: 'pcc_dossier_drafting',
+        };
+      case 'pcc_readiness_draft':
+        return {
+          botId: 'bot_qa_auditor',
+          botName: 'QA 合规巡检数字人（严格只读）',
+          nextStage: 'qa_pre_freeze_audit',
+        };
+      case 'sar_modification':
+      case 'retrain_trigger':
+      default:
+        return {
+          botId: 'bot_fto_analyst',
+          botName: '专利 FTO 与文献核查数字人',
+          nextStage: 'fto_and_sop_verification',
+        };
     }
   }
 
@@ -2024,12 +2067,13 @@ export class KnowledgeGateway {
     actor: string;
     role: string;
     traceId?: string;
+    targetBotOverride?: { botId: string; botName: string };
   }): Promise<NexPharmaDomainEvent> {
     const space = this.getSpaceByProjectOrSpaceId(params.projectId);
     const spaceId = space?.spaceId ?? 'SPC-KRAS-G12D';
     const projectId = space?.projectId ?? params.projectId;
     const pipelineCode = space?.pipelineCode ?? params.projectId;
-    const targetBot = this.resolveTargetBotForEvent(params.eventType);
+    const targetBot = params.targetBotOverride ?? this.resolveTargetBotForEvent(params.eventType);
     const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
     const eventId = `EVT-BUS-${String(this.domainEvents.length + 1).padStart(3, '0')}`;
     const safeSummary = redactSensitiveSmiles(params.summary, [params.targetId]).redactedText;
@@ -2360,6 +2404,75 @@ export class KnowledgeGateway {
 
     this.persistToDisk();
     return { status: 200, body: { proposal, audit } };
+  }
+
+  public async emitProposalSubmittedEvent(
+    proposal: AgentProposalRecord,
+  ): Promise<NexPharmaDomainEvent> {
+    return await this.emitDomainEvent({
+      eventType: 'AGENT_PROPOSAL_SUBMITTED',
+      projectId: proposal.projectId,
+      targetId: proposal.proposalId,
+      summary: `数字人 (${proposal.botName}) 提交了待审提案 ${proposal.proposalId}：${proposal.title}，请负责人前往收件箱复核批准或驳回。`,
+      payload: {
+        proposalId: proposal.proposalId,
+        proposalType: proposal.proposalType,
+        riskTier: proposal.riskTier,
+        status: proposal.status,
+        botId: proposal.botId,
+        botName: proposal.botName,
+        moleculeIds: proposal.moleculeIds,
+        moleculeId: proposal.moleculeIds[0] || '',
+        title: proposal.title,
+        confidenceScore: proposal.confidenceScore,
+      },
+      actor: proposal.botName,
+      role: 'OpenBot 数字人',
+      traceId: proposal.traceId,
+    });
+  }
+
+  public async emitProposalReviewedEvent(params: {
+    proposal: AgentProposalRecord;
+    decision: 'approve' | 'reject';
+    actor: string;
+    role: string;
+    reviewNote?: string;
+    traceId?: string;
+  }): Promise<NexPharmaDomainEvent> {
+    const { proposal, decision, actor, role } = params;
+    const reviewNote = params.reviewNote?.trim() || proposal.reviewNote || '';
+    const nextStage = this.resolveNextStageForProposal(proposal.proposalType);
+    const targetBotOverride =
+      decision === 'approve'
+        ? { botId: nextStage.botId, botName: nextStage.botName }
+        : { botId: proposal.botId, botName: proposal.botName };
+    return await this.emitDomainEvent({
+      eventType: decision === 'approve' ? 'AGENT_PROPOSAL_APPROVED' : 'AGENT_PROPOSAL_REJECTED',
+      projectId: proposal.projectId,
+      targetId: proposal.proposalId,
+      summary:
+        decision === 'approve'
+          ? `${actor} 已批准提案 ${proposal.proposalId}（${proposal.title}），自动路由至 ${nextStage.botName}（${nextStage.botId}）推进下一阶段（${nextStage.nextStage}）。`
+          : `${actor} 已驳回提案 ${proposal.proposalId}（${proposal.title}），批注：${reviewNote || '请补充证据后重提'}，已打回给 ${proposal.botName}（${proposal.botId}）修订。`,
+      payload: {
+        proposalId: proposal.proposalId,
+        proposalType: proposal.proposalType,
+        decision,
+        reviewedBy: actor,
+        reviewNote,
+        originBotId: proposal.botId,
+        nextTargetBotId: targetBotOverride.botId,
+        nextStage: decision === 'approve' ? nextStage.nextStage : 'proposal_revision',
+        moleculeIds: proposal.moleculeIds,
+        moleculeId: proposal.moleculeIds[0] || '',
+        title: proposal.title,
+      },
+      actor,
+      role,
+      traceId: params.traceId || proposal.traceId,
+      targetBotOverride,
+    });
   }
 
   // ==================== AI4S Scientific Model Compute Gateway ====================
@@ -3642,6 +3755,10 @@ export class KnowledgeGateway {
         });
         if (propRes.status >= 400) {
           return { status: propRes.status, body: propRes.body };
+        }
+        const submittedProposal = propRes.body.proposal as AgentProposalRecord | undefined;
+        if (submittedProposal && submittedProposal.status === 'pending_review') {
+          void this.emitProposalSubmittedEvent(submittedProposal).catch(() => undefined);
         }
         result = propRes.body;
         break;
