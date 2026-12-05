@@ -7,6 +7,7 @@ import {
   GitCompareArrows,
   Play,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -47,10 +48,24 @@ interface CopilotRunRecord {
   title: string;
   prompt: string;
   timestamp: string;
+  engine: 'gemini' | 'deterministic-fallback';
+  model: string;
+  redacted: boolean;
+  fallbackReason?: string;
+  auditEventId: string;
   toolTraces: { toolName: string; auditEventId: string }[];
   summaryLines: string[];
   citations: VerifiedCitationItem[];
   dispatchDraft?: DispatchDraftPayload;
+}
+
+function formatGeminiModelLabel(model: string): string {
+  if (!model) return 'Gemini 2.5 Flash';
+  if (model.toLowerCase() === 'gemini-2.5-flash') return 'Gemini 2.5 Flash';
+  return model
+    .split('-')
+    .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
+    .join(' ');
 }
 
 export const ResearchCopilotDrawer: React.FC<ResearchCopilotDrawerProps> = ({
@@ -109,137 +124,63 @@ export const ResearchCopilotDrawer: React.FC<ResearchCopilotDrawerProps> = ({
     setRunning(true);
     setErrorMsg(null);
     try {
-      const traces: { toolName: string; auditEventId: string }[] = [];
-      const summaryLines: string[] = [];
-      let citations: VerifiedCitationItem[] = [];
-      let dispatchDraft: DispatchDraftPayload | undefined;
-      let title = '';
-      let promptText = promptOverride || '';
+      const peerForCall =
+        (workflow === 'full_cro_plan' || workflow === 'custom') &&
+        compareMol &&
+        compareMol.id !== focusMol.id
+          ? compareMol.id
+          : undefined;
 
-      if (workflow === 'full_cro_plan' || workflow === 'custom') {
-        title =
-          workflow === 'custom'
-            ? '双脑联合研判与行动建议'
-            : `端到端闭环：对比 ${focusMol.id} / ${compareMol.id} + FTO/SOP 核验 + CRO 方案起草`;
-        promptText =
-          promptOverride ||
-          `对比 ${focusMol.id} 与 ${compareMol.id}，结合 KnowledgeOS 专利 FTO 与内部毒理 SOP，生成下一轮 CRO 湿实验验证方案并预填派发单。`;
+      const title =
+        workflow === 'custom'
+          ? '双脑联合研判与行动建议'
+          : workflow === 'full_cro_plan'
+            ? `端到端闭环：对比 ${focusMol.id} / ${compareMol.id} + FTO/SOP 核验 + CRO 方案起草`
+            : workflow === 'dmta_deviation'
+              ? `干湿实验偏差与主动学习重训诊断 · ${focusMol.id}`
+              : `专利 FTO 与内部 SOP 句级引用核验 · ${spaceId}`;
 
-        const [cmpRes, ftoRes, draftRes] = await Promise.all([
-          knowledgeClient.invokeMcpTool(identity, 'compare_candidates', {
-            moleculeIds: focusMol.id === compareMol.id ? [focusMol.id] : [focusMol.id, compareMol.id],
-            spaceId,
-          }),
-          knowledgeClient.invokeMcpTool(identity, 'verify_fto_and_sop', {
-            moleculeId: focusMol.id,
-            spaceId,
-            query: workflow === 'custom' && customPrompt.trim() ? customPrompt.trim() : `${focusMol.id} hERG FTO`,
-          }),
-          knowledgeClient.invokeMcpTool(identity, 'draft_cro_dispatch', {
-            moleculeId: focusMol.id,
-            spaceId,
-          }),
-        ]);
+      const promptText =
+        promptOverride ||
+        (workflow === 'dmta_deviation'
+          ? `核查 ${focusMol.id} 全部指标的干湿实验偏差倍数，识别待补测与需回流重训项。`
+          : workflow === 'fto_sop_verify'
+            ? `在隔离空间 ${spaceId} 中检索与 ${focusMol.id} 相关的专利权利要求与门控 SOP 并执行哈希校验。`
+            : `对比 ${focusMol.id} 与 ${compareMol.id}，结合 KnowledgeOS 专利 FTO 与内部毒理 SOP，生成下一轮 CRO 湿实验验证方案并预填派发单。`);
 
-        traces.push(
-          { toolName: 'compare_candidates', auditEventId: cmpRes.auditEventId },
-          { toolName: 'verify_fto_and_sop', auditEventId: ftoRes.auditEventId },
-          { toolName: 'draft_cro_dispatch', auditEventId: draftRes.auditEventId },
-        );
-
-        const compared = (cmpRes.result.compared as Array<{
-          id: string;
-          compositeScore: number;
-          ic50: number;
-          saScore: number;
-          anomalies: string[];
-        }>) || [];
-        compared.forEach((item) => {
-          summaryLines.push(
-            `${item.id}：综合分 ${item.compositeScore.toFixed(1)}，IC50 ${item.ic50} nM，SA ${item.saScore}${
-              item.anomalies.length > 0 ? `（预警：${item.anomalies[0]}）` : '（指标达标）'
-            }`,
-          );
-        });
-
-        citations = (ftoRes.result.verifiedCitations as VerifiedCitationItem[]) || [];
-
-        const d = draftRes.result as unknown as DispatchDraftPayload;
-        if (d && d.taskType) {
-          dispatchDraft = d;
-          summaryLines.push(
-            `建议派发：${d.taskType} → ${d.croPartner}（${d.sampleAmountMg} mg，优先级：${d.priority}）。${d.rationale || ''}`,
-          );
-        }
-      } else if (workflow === 'dmta_deviation') {
-        title = `干湿实验偏差与主动学习重训诊断 · ${focusMol.id}`;
-        promptText = `核查 ${focusMol.id} 全部指标的干湿实验偏差倍数，识别待补测与需回流重训项。`;
-
-        const devRes = await knowledgeClient.invokeMcpTool(identity, 'query_dmta_deviation', {
-          moleculeId: focusMol.id,
-          spaceId,
-        });
-        traces.push({ toolName: 'query_dmta_deviation', auditEventId: devRes.auditEventId });
-
-        const highCnt = Number(devRes.result.highDeviationCount || 0);
-        const pendingCnt = Number(devRes.result.pendingWetCount || 0);
-        summaryLines.push(
-          `${focusMol.id} 共检出 ${highCnt} 项高偏差预警指标、${pendingCnt} 项待湿实验回流指标。`,
-        );
-        const list = (devRes.result.deviations as Array<{
-          metric: string;
-          predicted: string;
-          wetMeasured: string;
-          summaryLabel: string;
-        }>) || [];
-        list.forEach((row) => {
-          summaryLines.push(
-            `${row.metric}：预测 ${row.predicted} vs 实测 ${row.wetMeasured}（${row.summaryLabel}）`,
-          );
-        });
-      } else if (workflow === 'fto_sop_verify') {
-        title = `专利 FTO 与内部 SOP 句级引用核验 · ${spaceId}`;
-        promptText = `在隔离空间 ${spaceId} 中检索与 ${focusMol.id} 相关的专利权利要求与门控 SOP 并执行哈希校验。`;
-
-        const ftoRes = await knowledgeClient.invokeMcpTool(identity, 'verify_fto_and_sop', {
-          moleculeId: focusMol.id,
-          spaceId,
-          query: focusMol.id,
-        });
-        traces.push({ toolName: 'verify_fto_and_sop', auditEventId: ftoRes.auditEventId });
-        citations = (ftoRes.result.verifiedCitations as VerifiedCitationItem[]) || [];
-        summaryLines.push(
-          citations.length > 0
-            ? `已完成 ${citations.length} 份受控知识资产的句级哈希核验（均属于 ${spaceId} 权限边界内）。`
-            : `当前隔离空间 ${spaceId} 内暂无直接命中条目。`,
-        );
-      }
-
-      const involvedIds = Array.from(
-        new Set(
-          workflow === 'full_cro_plan' || workflow === 'custom'
-            ? [focusMol.id, compareMol.id]
-            : [focusMol.id],
-        ),
-      );
+      const chatRes = await knowledgeClient.chatCopilot(identity, {
+        projectId: focusMol.projectId,
+        moleculeId: focusMol.id,
+        peerMoleculeId: peerForCall,
+        prompt: promptText,
+        mode: workflow,
+      });
 
       const record: CopilotRunRecord = {
         id: `RUN-${Date.now()}`,
-        spaceId,
-        moleculeIds: involvedIds,
+        spaceId: chatRes.spaceId || spaceId,
+        moleculeIds:
+          chatRes.moleculeIds && chatRes.moleculeIds.length > 0
+            ? chatRes.moleculeIds
+            : [focusMol.id],
         title,
         prompt: promptText,
         timestamp: nowTime(),
-        toolTraces: traces,
-        summaryLines,
-        citations,
-        dispatchDraft,
+        engine: chatRes.engine,
+        model: chatRes.model,
+        redacted: chatRes.redacted,
+        fallbackReason: chatRes.fallbackReason,
+        auditEventId: chatRes.auditEventId,
+        toolTraces: chatRes.toolTraces || [],
+        summaryLines: chatRes.summaryLines || [],
+        citations: chatRes.citations || [],
+        dispatchDraft: chatRes.dispatchDraft,
       };
       setRuns((prev) => [record, ...prev]);
       if (workflow === 'custom') setCustomPrompt('');
       onAuditChanged();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '双脑工具编排执行失败');
+      setErrorMsg(err instanceof Error ? err.message : '双脑科研副驾执行失败');
     } finally {
       setRunning(false);
     }
@@ -405,25 +346,50 @@ export const ResearchCopilotDrawer: React.FC<ResearchCopilotDrawerProps> = ({
                 key={run.id}
                 className="border border-slate-200 rounded-lg bg-white overflow-hidden"
               >
-                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-slate-900">{run.title}</div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {onInspectMolecule &&
-                      run.moleculeIds.map((molId) => (
-                        <button
-                          key={molId}
-                          type="button"
-                          onClick={() => {
-                            onInspectMolecule(molId);
-                            onClose();
-                          }}
-                          className="font-mono text-[11px] text-sky-700 hover:text-sky-900 hover:underline underline-offset-2"
-                        >
-                          {molId}
-                        </button>
-                      ))}
-                    <span className="font-mono text-[11px] text-slate-500">{run.timestamp}</span>
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-900">{run.title}</div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onInspectMolecule &&
+                        run.moleculeIds.map((molId) => (
+                          <button
+                            key={molId}
+                            type="button"
+                            onClick={() => {
+                              onInspectMolecule(molId);
+                              onClose();
+                            }}
+                            className="font-mono text-[11px] text-sky-700 hover:text-sky-900 hover:underline underline-offset-2"
+                          >
+                            {molId}
+                          </button>
+                        ))}
+                      <span className="font-mono text-[11px] text-slate-500">{run.timestamp}</span>
+                    </div>
                   </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {run.engine === 'gemini' ? (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-800">
+                        <Sparkles className="w-3 h-3 text-emerald-700 shrink-0" />
+                        <span>
+                          {formatGeminiModelLabel(run.model)} · SMILES 已脱敏
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-amber-200 bg-amber-50 text-[11px] font-medium text-amber-900">
+                        <ShieldCheck className="w-3 h-3 text-amber-700 shrink-0" />
+                        <span>确定性引擎（Fallback）</span>
+                      </span>
+                    )}
+                    <span className="font-mono text-[10px] text-slate-500">
+                      审计事件：{run.auditEventId}
+                    </span>
+                  </div>
+                  {run.engine === 'deterministic-fallback' && run.fallbackReason && (
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      {run.fallbackReason}
+                    </p>
+                  )}
                 </div>
 
                 <div className="p-4 space-y-3.5 text-xs">

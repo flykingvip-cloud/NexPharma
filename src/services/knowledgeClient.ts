@@ -94,7 +94,8 @@ export interface HashChainedAuditEvent {
     | 'AGENT_PROPOSAL_APPROVED'
     | 'AGENT_PROPOSAL_REJECTED'
     | 'AI4S_JOB_SUBMITTED'
-    | 'DOMAIN_EVENT_EMITTED';
+    | 'DOMAIN_EVENT_EMITTED'
+    | 'COPILOT_GEMINI_INFERENCE';
   httpStatus: number;
   targetId: string;
   summary: string;
@@ -120,6 +121,9 @@ export interface HashChainedAuditEvent {
     request_id: string;
     policy_decision: 'ALLOW' | 'DENY_FROZEN_409' | 'DENY_AUTH_403';
     security_event_schema?: 'ks_v7_security_event';
+    redacted?: boolean;
+    citation_ids?: string[];
+    copilot_engine?: 'gemini' | 'deterministic-fallback';
   };
 }
 
@@ -837,6 +841,72 @@ export const knowledgeClient = {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.message || 'MCP 工具调用失败');
+    }
+    return res.json();
+  },
+
+  async chatCopilot(
+    identity: OpenBotIdentity,
+    params: {
+      projectId: string;
+      moleculeId: string;
+      peerMoleculeId?: string;
+      prompt: string;
+      mode?: 'full_cro_plan' | 'dmta_deviation' | 'fto_sop_verify' | 'custom';
+    },
+  ): Promise<{
+    ok: boolean;
+    engine: 'gemini' | 'deterministic-fallback';
+    model: string;
+    redacted: boolean;
+    fallbackReason?: string;
+    spaceId: string;
+    projectId: string;
+    moleculeIds: string[];
+    summaryLines: string[];
+    citations: Array<{
+      docId: string;
+      title: string;
+      category: string;
+      uri: string;
+      sha256Prefix: string;
+      excerpt: string;
+      verified: boolean;
+    }>;
+    toolTraces: Array<{ toolName: string; auditEventId: string }>;
+    dispatchDraft?: {
+      moleculeIds: string[];
+      taskType: '化学合成' | '体外生化/细胞测定' | '体内 PK/PD 与安全性';
+      croPartner: string;
+      sampleAmountMg: number;
+      concentrationGradient: string;
+      controlGroup: string;
+      priority: '高' | '中';
+      rationale: string;
+      sourceLabel?: string;
+    };
+    auditEventId: string;
+    traceId: string;
+  }> {
+    const res = await fetch('/api/copilot/chat', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        actorType: 'HUMAN_CONFIRMED_AGENT',
+        pipelineId: params.projectId,
+      }),
+      body: JSON.stringify({
+        projectId: params.projectId,
+        moleculeId: params.moleculeId,
+        ...(params.peerMoleculeId ? { peerMoleculeId: params.peerMoleculeId } : {}),
+        prompt: params.prompt,
+        role: identity.role,
+        actor: identity.actor,
+        mode: params.mode ?? 'custom',
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || '双脑科研副驾推理失败');
     }
     return res.json();
   },

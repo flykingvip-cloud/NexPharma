@@ -131,7 +131,11 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       if (auditFilter === 'citation' && evt.eventType !== 'CITATION_VERIFIED') {
         return false;
       }
-      if (auditFilter === 'mcp' && evt.eventType !== 'MCP_TOOL_INVOKED') {
+      if (
+        auditFilter === 'mcp' &&
+        evt.eventType !== 'MCP_TOOL_INVOKED' &&
+        evt.eventType !== 'COPILOT_GEMINI_INFERENCE'
+      ) {
         return false;
       }
       if (q) {

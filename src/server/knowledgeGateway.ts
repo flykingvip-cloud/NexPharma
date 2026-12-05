@@ -230,7 +230,8 @@ export interface HashChainedAuditEvent {
     | 'AGENT_PROPOSAL_APPROVED'
     | 'AGENT_PROPOSAL_REJECTED'
     | 'AI4S_JOB_SUBMITTED'
-    | 'DOMAIN_EVENT_EMITTED';
+    | 'DOMAIN_EVENT_EMITTED'
+    | 'COPILOT_GEMINI_INFERENCE';
   httpStatus: number;
   targetId: string;
   summary: string;
@@ -256,6 +257,9 @@ export interface HashChainedAuditEvent {
     request_id: string;
     policy_decision: 'ALLOW' | 'DENY_FROZEN_409' | 'DENY_AUTH_403';
     security_event_schema?: 'ks_v7_security_event';
+    redacted?: boolean;
+    citation_ids?: string[];
+    copilot_engine?: 'gemini' | 'deterministic-fallback';
   };
 }
 
@@ -478,6 +482,9 @@ export class KnowledgeGateway {
     purpose?: string;
     policyDecision?: 'ALLOW' | 'DENY_FROZEN_409' | 'DENY_AUTH_403';
     securityEvent?: boolean;
+    redacted?: boolean;
+    citationIds?: string[];
+    copilotEngine?: 'gemini' | 'deterministic-fallback';
   }): HashChainedAuditEvent {
     const prevHash =
       this.auditChain.length > 0 ? this.auditChain[0].entryHash : '0'.repeat(64);
@@ -491,7 +498,7 @@ export class KnowledgeGateway {
       params.securityEvent || params.httpStatus === 403 || params.httpStatus === 409;
     const resolvedActorType: ActorType =
       params.actorType ||
-      (params.eventType === 'MCP_TOOL_INVOKED'
+      (params.eventType === 'MCP_TOOL_INVOKED' || params.eventType === 'COPILOT_GEMINI_INFERENCE'
         ? 'HUMAN_CONFIRMED_AGENT'
         : params.eventType === 'OUTBOX_REPLAYED'
           ? 'SYSTEM'
@@ -541,6 +548,9 @@ export class KnowledgeGateway {
         request_id: requestId,
         policy_decision: params.policyDecision || 'ALLOW',
         ...(isSecurityDeny ? { security_event_schema: 'ks_v7_security_event' as const } : {}),
+        ...(typeof params.redacted === 'boolean' ? { redacted: params.redacted } : {}),
+        ...(params.citationIds ? { citation_ids: params.citationIds } : {}),
+        ...(params.copilotEngine ? { copilot_engine: params.copilotEngine } : {}),
       },
     };
     this.auditChain.unshift(entry);
@@ -3731,6 +3741,99 @@ export class KnowledgeGateway {
         auditEventId: audit.eventId,
       },
     };
+  }
+
+  public getSpaceComplianceStatus(spaceIdOrProjectId: string): {
+    space: PipelineSpaceState;
+    frozen: boolean;
+    freezeReason: string | null;
+    frozenAt: string | null;
+    frozenBy: string | null;
+    ipClassification: IpClassification;
+    llmChannelPolicy: LlmChannelPolicy;
+    assetCount: number;
+  } {
+    const space =
+      this.getSpaceByProjectOrSpaceId(spaceIdOrProjectId) ??
+      Array.from(this.spaces.values())[0];
+    const spaceAssets = this.assets.filter((a) => a.spaceId === space.spaceId);
+    const hasConfidentialOrVpc =
+      spaceAssets.some(
+        (a) =>
+          a.ipClassification === 'CONFIDENTIAL_IP' ||
+          a.llmChannelPolicy === 'PRIVATE_VPC_ONLY' ||
+          a.category === '专利 FTO' ||
+          a.category === 'DMTA 决策快照',
+      ) || space.spaceId.startsWith('SPC-');
+
+    const ipClassification: IpClassification = hasConfidentialOrVpc
+      ? 'CONFIDENTIAL_IP'
+      : 'INTERNAL';
+    const llmChannelPolicy: LlmChannelPolicy =
+      ipClassification === 'CONFIDENTIAL_IP' ? 'PRIVATE_VPC_ONLY' : 'STANDARD';
+
+    return {
+      space,
+      frozen: space.frozen,
+      freezeReason: space.freezeReason,
+      frozenAt: space.frozenAt,
+      frozenBy: space.frozenBy,
+      ipClassification,
+      llmChannelPolicy,
+      assetCount: spaceAssets.length,
+    };
+  }
+
+  public recordCopilotInferenceAudit(params: {
+    spaceIdOrProjectId: string;
+    actor: string;
+    role: string;
+    moleculeId: string;
+    engine: 'gemini' | 'deterministic-fallback';
+    model: string;
+    redacted: boolean;
+    citationIds: string[];
+    fallbackReason?: string;
+    traceId?: string;
+  }): HashChainedAuditEvent {
+    const space =
+      this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId) ??
+      Array.from(this.spaces.values())[0];
+    const citationLabel =
+      params.citationIds.length > 0 ? params.citationIds.join(', ') : 'none';
+    const summary =
+      params.engine === 'gemini'
+        ? `双脑副驾 Gemini 推理完成 (${params.model}) · SMILES 已脱敏 · 核验引用 [${citationLabel}]`
+        : `双脑副驾降级确定性引擎 (${params.model}) · SMILES 已脱敏 · 引用 [${citationLabel}]${params.fallbackReason ? ` · 原因：${params.fallbackReason}` : ''}`;
+
+    const audit = this.appendAudit({
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      actor: params.actor,
+      role: params.role,
+      eventType: 'COPILOT_GEMINI_INFERENCE',
+      httpStatus: 200,
+      targetId: params.moleculeId,
+      summary,
+      snapshotRef: `COPILOT · ${params.model} · ${params.moleculeId}`,
+      agent:
+        params.engine === 'gemini'
+          ? 'nexpharma-gemini-copilot'
+          : 'nexpharma-deterministic-copilot',
+      actorType: 'HUMAN_CONFIRMED_AGENT',
+      agentId:
+        params.engine === 'gemini'
+          ? `gemini:${params.model}`
+          : 'deterministic-fallback',
+      candidateId: params.moleculeId,
+      modelVersion: params.model,
+      purpose: 'copilot_grounded_inference',
+      traceId: params.traceId,
+      redacted: params.redacted,
+      citationIds: params.citationIds,
+      copilotEngine: params.engine,
+    });
+    return audit;
   }
 }
 

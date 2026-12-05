@@ -25,6 +25,10 @@ import {
   normalizeSpacesPayload,
 } from './src/server/liveAdapters.ts';
 import { workbenchStore, type WorkbenchSnapshot } from './src/server/workbenchStore.ts';
+import {
+  runCopilotChat,
+  type CopilotWorkflowMode,
+} from './src/server/geminiCopilot.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2071,6 +2075,101 @@ async function startServer() {
       id: rpcId,
       error: { code: -32601, message: `Method not found: ${method}` },
     });
+  });
+
+  // Dual-Brain Research Copilot (Server-side Direct Gemini + Grounded RAG + SMILES Redaction + VPC Fallback)
+  app.post('/api/copilot/chat', async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const headerActor = safeDecodeHeader(req.header('X-KB-Actor'));
+    const headerRole = safeDecodeHeader(req.header('X-OpenBot-Role'));
+    const bodyActor =
+      typeof body.actor === 'string' ? body.actor.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 120) : '';
+    const bodyRole =
+      typeof body.role === 'string' ? body.role.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 60) : '';
+
+    const actor = headerActor || bodyActor || getActor(req);
+    const role = headerRole || bodyRole || getRole(req);
+    const traceId = getTraceId(req);
+
+    const projectId = typeof body.projectId === 'string' ? body.projectId.trim().slice(0, 64) : undefined;
+    const moleculeId = typeof body.moleculeId === 'string' ? body.moleculeId.trim().slice(0, 64) : undefined;
+    const peerMoleculeId =
+      typeof body.peerMoleculeId === 'string' ? body.peerMoleculeId.trim().slice(0, 64) : undefined;
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : '';
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim() : 'custom';
+    const mode: CopilotWorkflowMode =
+      rawMode === 'full_cro_plan' ||
+      rawMode === 'dmta_deviation' ||
+      rawMode === 'fto_sop_verify' ||
+      rawMode === 'custom'
+        ? rawMode
+        : 'custom';
+
+    const molecules = workbenchStore.getState().molecules;
+    const resolvedTargetSpace =
+      projectId ||
+      molecules.find((m) => m.id === moleculeId)?.projectId ||
+      'PRJ-KRAS-G12D';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: resolvedTargetSpace,
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'COPILOT:chat',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const targetSpaces = resolveMcpTargetSpaces(
+        {
+          ...(projectId ? { projectId } : {}),
+          ...(moleculeId ? { moleculeId } : {}),
+          ...(peerMoleculeId ? { moleculeIds: [moleculeId, peerMoleculeId].filter(Boolean) } : {}),
+        },
+        molecules,
+      );
+      for (const target of targetSpaces) {
+        const acl = knowledgeGateway.checkPipelineAccess({
+          spaceIdOrProjectId: target,
+          allowedPipelines,
+          actor,
+          role,
+          targetId: `copilot:${moleculeId || target}`,
+          traceId,
+          channel: 'NexPharma-Copilot',
+        });
+        if (!acl.allowed) {
+          res.status(acl.status).json(acl.body);
+          return;
+        }
+      }
+    }
+
+    try {
+      const result = await runCopilotChat({
+        request: {
+          projectId,
+          moleculeId,
+          peerMoleculeId,
+          prompt,
+          role,
+          actor,
+          mode,
+          traceId,
+        },
+        knowledgeGateway,
+        molecules,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '双脑副驾推理失败';
+      res.status(500).json({ ok: false, error: 'COPILOT_INTERNAL_ERROR', message });
+    }
   });
 
   if (!IS_PROD) {
