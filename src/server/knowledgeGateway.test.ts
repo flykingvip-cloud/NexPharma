@@ -1096,6 +1096,35 @@ test('Proposal lifecycle events: submitted -> human gate, approved -> next stage
     assert.equal(delivered[0].body.eventType, 'AGENT_PROPOSAL_SUBMITTED');
     assert.equal(delivered[1].targetBot, 'bot_fto_analyst');
     assert.equal(delivered[2].targetBot, 'bot_medchem_designer');
+
+    // Verify PipelineStageRun state machine projection by traceId
+    const runsPending = gw.listPipelineStageRuns({ traceId: 'trc_prop_lifecycle_1' });
+    assert.equal(runsPending.length, 1);
+    assert.equal(runsPending[0].status, 'awaiting_human_gate');
+    assert.deepEqual(runsPending[0].pendingProposalIds, [proposal.proposalId]);
+    assert.ok(runsPending[0].timeline.length >= 4);
+
+    // Approve the proposal in store -> state advances to in_progress / fto_and_sop_verification
+    const reviewRes = gw.reviewAgentProposal({
+      proposalId: proposal.proposalId,
+      decision: 'approve',
+      actor: '陈明远 博士',
+      role: '项目负责人',
+      traceId: 'trc_prop_lifecycle_1',
+    });
+    assert.equal(reviewRes.status, 200);
+    await gw.emitProposalReviewedEvent({
+      proposal,
+      decision: 'approve',
+      actor: '陈明远 博士',
+      role: '项目负责人',
+      traceId: 'trc_prop_lifecycle_1',
+    });
+    const runsApproved = gw.listPipelineStageRuns({ traceId: 'trc_prop_lifecycle_1' });
+    assert.equal(runsApproved[0].pendingProposalIds.length, 0);
+    assert.deepEqual(runsApproved[0].approvedProposalIds, [proposal.proposalId]);
+    assert.equal(runsApproved[0].currentStage, 'fto_and_sop_verification');
+    assert.equal(runsApproved[0].currentBotId, 'bot_fto_analyst');
   } finally {
     globalThis.fetch = origFetch;
     if (prevWebhook === undefined) delete process.env.OPENBOT_EVENT_WEBHOOK_URL;
