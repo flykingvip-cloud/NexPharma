@@ -88,6 +88,40 @@ export type DomainEventType =
   | 'AGENT_PROPOSAL_APPROVED'
   | 'AGENT_PROPOSAL_REJECTED';
 
+export type PipelineStageId =
+  | 'dmta_deviation'
+  | 'cro_blind_dispatch'
+  | 'fto_and_sop_verification'
+  | 'pcc_dossier_drafting'
+  | 'qa_pre_freeze_audit'
+  | 'human_gate_release';
+
+export interface PipelineStageTimelineEntry {
+  id: string;
+  kind: 'domain_event' | 'proposal';
+  stage: PipelineStageId;
+  eventType: string;
+  botId: string;
+  summary: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface PipelineStageRun {
+  traceId: string;
+  projectId: string;
+  spaceId: string;
+  moleculeIds: string[];
+  currentStage: PipelineStageId;
+  status: 'in_progress' | 'awaiting_human_gate' | 'revision_required' | 'completed';
+  currentBotId: string;
+  pendingProposalIds: string[];
+  approvedProposalIds: string[];
+  rejectedProposalIds: string[];
+  updatedAt: string;
+  timeline: PipelineStageTimelineEntry[];
+}
+
 export interface NexPharmaDomainEvent {
   eventId: string;
   eventType: DomainEventType;
@@ -2473,6 +2507,184 @@ export class KnowledgeGateway {
       traceId: params.traceId || proposal.traceId,
       targetBotOverride,
     });
+  }
+
+  private resolveStageFromEventOrProposal(params: {
+    eventType?: DomainEventType;
+    proposalType?: AgentProposalType;
+    nextStage?: string;
+  }): PipelineStageId {
+    if (
+      params.nextStage === 'dmta_deviation' ||
+      params.nextStage === 'cro_blind_dispatch' ||
+      params.nextStage === 'fto_and_sop_verification' ||
+      params.nextStage === 'pcc_dossier_drafting' ||
+      params.nextStage === 'qa_pre_freeze_audit' ||
+      params.nextStage === 'human_gate_release'
+    ) {
+      return params.nextStage;
+    }
+    if (params.proposalType) {
+      switch (params.proposalType) {
+        case 'cro_dispatch_draft':
+          return 'cro_blind_dispatch';
+        case 'fto_risk_review':
+          return 'fto_and_sop_verification';
+        case 'pcc_readiness_draft':
+          return 'pcc_dossier_drafting';
+        case 'sar_modification':
+        case 'retrain_trigger':
+        default:
+          return 'dmta_deviation';
+      }
+    }
+    switch (params.eventType) {
+      case 'CRO_TASK_DISPATCHED':
+      case 'CRO_ASSAY_RETURNED':
+        return 'cro_blind_dispatch';
+      case 'CANDIDATE_FTO_SCAN_NEEDED':
+        return 'fto_and_sop_verification';
+      case 'COMPLIANCE_SECURITY_ALERT':
+        return 'qa_pre_freeze_audit';
+      case 'WET_LAB_DEVIATION_HIGH':
+      case 'AI4S_JOB_COMPLETED':
+      default:
+        return 'dmta_deviation';
+    }
+  }
+
+  public listPipelineStageRuns(params?: {
+    projectId?: string;
+    traceId?: string;
+    limit?: number;
+  }): PipelineStageRun[] {
+    const projectFilter = params?.projectId?.trim() || '';
+    const traceFilter = params?.traceId?.trim() || '';
+    const limit = Math.max(1, Math.min(50, params?.limit ?? 20));
+
+    const runsByTrace = new Map<
+      string,
+      {
+        traceId: string;
+        projectId: string;
+        spaceId: string;
+        moleculeIds: Set<string>;
+        events: NexPharmaDomainEvent[];
+        proposals: AgentProposalRecord[];
+      }
+    >();
+
+    const ensureBucket = (traceId: string, projectId: string, spaceId: string) => {
+      let bucket = runsByTrace.get(traceId);
+      if (!bucket) {
+        bucket = {
+          traceId,
+          projectId,
+          spaceId,
+          moleculeIds: new Set<string>(),
+          events: [],
+          proposals: [],
+        };
+        runsByTrace.set(traceId, bucket);
+      }
+      return bucket;
+    };
+
+    for (const evt of this.domainEvents) {
+      if (projectFilter && evt.projectId !== projectFilter && evt.spaceId !== projectFilter) continue;
+      if (traceFilter && evt.traceId !== traceFilter) continue;
+      const bucket = ensureBucket(evt.traceId, evt.projectId, evt.spaceId);
+      bucket.events.push(evt);
+      const molId = typeof evt.payload?.moleculeId === 'string' ? evt.payload.moleculeId.trim() : '';
+      if (molId) bucket.moleculeIds.add(molId);
+    }
+
+    for (const prop of this.agentProposals) {
+      if (projectFilter && prop.projectId !== projectFilter && prop.spaceId !== projectFilter) continue;
+      if (traceFilter && prop.traceId !== traceFilter) continue;
+      const bucket = ensureBucket(prop.traceId, prop.projectId, prop.spaceId);
+      bucket.proposals.push(prop);
+      for (const m of prop.moleculeIds) {
+        if (m.trim()) bucket.moleculeIds.add(m.trim());
+      }
+    }
+
+    const runs: PipelineStageRun[] = [];
+    for (const bucket of runsByTrace.values()) {
+      const timeline: PipelineStageTimelineEntry[] = [];
+      for (const prop of [...bucket.proposals].reverse()) {
+        timeline.push({
+          id: prop.proposalId,
+          kind: 'proposal',
+          stage: this.resolveStageFromEventOrProposal({ proposalType: prop.proposalType }),
+          eventType: `PROPOSAL:${prop.proposalType}`,
+          botId: prop.botId,
+          summary: prop.title,
+          status: prop.status,
+          createdAt: prop.reviewedAt || prop.createdAt,
+        });
+      }
+      for (const evt of [...bucket.events].reverse()) {
+        const nextStage = typeof evt.payload?.nextStage === 'string' ? evt.payload.nextStage : undefined;
+        timeline.push({
+          id: evt.eventId,
+          kind: 'domain_event',
+          stage: this.resolveStageFromEventOrProposal({
+            eventType: evt.eventType,
+            nextStage,
+          }),
+          eventType: evt.eventType,
+          botId: evt.targetBotId,
+          summary: evt.summary,
+          status: evt.deliveryStatus,
+          createdAt: evt.createdAt,
+        });
+      }
+      timeline.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      const pendingProposalIds = bucket.proposals
+        .filter((p) => p.status === 'pending_review')
+        .map((p) => p.proposalId);
+      const approvedProposalIds = bucket.proposals
+        .filter((p) => p.status === 'approved' || p.status === 'auto_executed')
+        .map((p) => p.proposalId);
+      const rejectedProposalIds = bucket.proposals
+        .filter((p) => p.status === 'rejected')
+        .map((p) => p.proposalId);
+
+      const latest = timeline[timeline.length - 1];
+      let status: PipelineStageRun['status'] = 'in_progress';
+      if (pendingProposalIds.length > 0) {
+        status = 'awaiting_human_gate';
+      } else if (latest?.eventType === 'AGENT_PROPOSAL_REJECTED') {
+        status = 'revision_required';
+      } else if (
+        latest?.stage === 'qa_pre_freeze_audit' &&
+        approvedProposalIds.length > 0 &&
+        pendingProposalIds.length === 0
+      ) {
+        status = 'completed';
+      }
+
+      runs.push({
+        traceId: bucket.traceId,
+        projectId: bucket.projectId,
+        spaceId: bucket.spaceId,
+        moleculeIds: Array.from(bucket.moleculeIds),
+        currentStage: latest?.stage ?? 'dmta_deviation',
+        status,
+        currentBotId: latest?.botId ?? 'bot_medchem_designer',
+        pendingProposalIds,
+        approvedProposalIds,
+        rejectedProposalIds,
+        updatedAt: latest?.createdAt ?? formatNow(),
+        timeline,
+      });
+    }
+
+    return runs
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, limit);
   }
 
   // ==================== AI4S Scientific Model Compute Gateway ====================

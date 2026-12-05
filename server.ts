@@ -864,6 +864,24 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
+  // ==================== Pipeline Stage State Machine Runs ====================
+  app.get('/api/integration/openbot/pipeline-runs', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : undefined;
+    const traceId = typeof req.query.traceId === 'string' ? req.query.traceId.trim() : undefined;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    const runs = knowledgeGateway.listPipelineStageRuns({
+      projectId,
+      traceId,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    res.json({ ok: true, count: runs.length, runs });
+  });
+
   // ==================== AI4S Scientific Model Compute Gateway ====================
   app.get('/api/ai4s/jobs', (req, res) => {
     const role = getRole(req);
