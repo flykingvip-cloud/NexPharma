@@ -2509,6 +2509,118 @@ export class KnowledgeGateway {
     });
   }
 
+  public async recordProposalLearningFeedback(params: {
+    proposal: AgentProposalRecord;
+    decision: 'approve' | 'reject';
+    actor: string;
+    role: string;
+    reviewNote?: string;
+    auditEventId?: string;
+    traceId?: string;
+  }): Promise<{
+    synced: boolean;
+    status?: number;
+    capsuleDocId?: string;
+    weightDelta?: number;
+    supersededDocIds?: string[];
+    impactAlertsCreated?: number;
+    reason?: string;
+  }> {
+    const { proposal, decision, actor, role } = params;
+    const reviewNote = params.reviewNote?.trim() || proposal.reviewNote || '';
+    const traceId = params.traceId || proposal.traceId;
+    const payload = {
+      space_id: proposal.spaceId,
+      decision: decision === 'approve' ? 'approved' : 'rejected',
+      title: proposal.title,
+      content: [
+        `提案类型：${proposal.proposalType}（风险等级：${proposal.riskTier}）`,
+        `数字人依据：${proposal.rationale}`,
+        `建议动作载荷：${JSON.stringify(proposal.actionPayload ?? {})}`,
+        `人工复核结论：${decision === 'approve' ? '批准放行' : '驳回修订'}`,
+        `人工批注：${reviewNote || '无'}`,
+      ].join('\n'),
+      proposal_id: proposal.proposalId,
+      agent_id: proposal.botId,
+      actor_name: actor,
+      role,
+      review_note: reviewNote,
+      trace_id: traceId,
+      audit_event_id: params.auditEventId || '',
+      molecule_ids: proposal.moleculeIds,
+      tags: [proposal.proposalType, `risk:${proposal.riskTier}`, `bot:${proposal.botId}`],
+    };
+
+    try {
+      const proxied = await this.proxyLiveIfEnabled<{
+        ok?: boolean;
+        capsule_doc_id?: string;
+        weight_delta?: number;
+        superseded_doc_ids?: string[];
+        impact_alerts_created?: number;
+        error?: string;
+      }>('POST', '/v2/learning:feedback', actor, payload);
+      if (!proxied.proxied) {
+        return { synced: false, reason: 'knowledge_sdk_not_in_live_mode' };
+      }
+      if (proxied.status && proxied.status >= 200 && proxied.status < 300) {
+        return {
+          synced: true,
+          status: proxied.status,
+          capsuleDocId: proxied.data?.capsule_doc_id,
+          weightDelta: proxied.data?.weight_delta,
+          supersededDocIds: proxied.data?.superseded_doc_ids ?? [],
+          impactAlertsCreated: proxied.data?.impact_alerts_created ?? 0,
+        };
+      }
+      return {
+        synced: false,
+        status: proxied.status,
+        reason: proxied.data?.error || `http_${proxied.status ?? 'unknown'}`,
+      };
+    } catch (err) {
+      return {
+        synced: false,
+        reason: err instanceof Error ? err.message : 'learning_feedback_failed',
+      };
+    }
+  }
+
+  public async getKnowledgeLearningStats(params: {
+    actor: string;
+    spaceId?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams();
+    if (params.spaceId?.trim()) {
+      query.set('space_id', params.spaceId.trim());
+    }
+    if (typeof params.limit === 'number' && Number.isFinite(params.limit) && params.limit > 0) {
+      query.set('limit', String(Math.floor(params.limit)));
+    }
+    const qs = query.toString();
+    const v2Path = `/v2/learning:stats${qs ? `?${qs}` : ''}`;
+    try {
+      const proxied = await this.proxyLiveIfEnabled<Record<string, unknown>>('GET', v2Path, params.actor);
+      if (proxied.proxied && proxied.data) {
+        return { mode: 'live', ...proxied.data };
+      }
+    } catch {
+      // Fall back to degraded summary
+    }
+    return {
+      ok: true,
+      mode: this.mode,
+      total_capsules: 0,
+      approved_count: 0,
+      rejected_count: 0,
+      impact_alerts_count: 0,
+      calibrated_doc_count: 0,
+      calibrated_docs: [],
+      recent_feedback: [],
+    };
+  }
+
   private resolveStageFromEventOrProposal(params: {
     eventType?: DomainEventType;
     proposalType?: AgentProposalType;

@@ -1134,6 +1134,77 @@ test('Proposal lifecycle events: submitted -> human gate, approved -> next stage
   }
 });
 
+test('P2: recordProposalLearningFeedback posts HMAC-signed capsule to /v2/learning:feedback', async () => {
+  const prevBase = process.env.KNOWLEDGE_SDK_BASE_URL;
+  const prevSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+  process.env.KNOWLEDGE_SDK_BASE_URL = 'http://127.0.0.1:8088';
+  process.env.KNOWLEDGE_SDK_HMAC_SECRET = 'test-p2-learning-hmac-secret-32chars';
+
+  const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const hdrs: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === 'object') {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+        hdrs[k.toLowerCase()] = v;
+      }
+    }
+    calls.push({ url, headers: hdrs, body: JSON.parse(String(init?.body || '{}')) });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        capsule_doc_id: 'doc_capsule_p2_001',
+        weight_delta: 0.15,
+        superseded_doc_ids: ['doc_old_001'],
+        impact_alerts_created: 1,
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const gw = new KnowledgeGateway();
+    const submitted = gw.submitAgentProposal({
+      botId: 'bot_medchem_designer',
+      projectId: 'PRJ-KRAS-G12D',
+      proposalType: 'sar_modification',
+      title: 'MF-108 氯代优化经验沉淀',
+      rationale: '降低 hERG 抑制风险',
+      actionPayload: { nextStep: '推进 FTO 核查' },
+      moleculeIds: ['MF-108'],
+      traceId: 'trc_p2_test_001',
+    });
+    assert.equal(submitted.status, 201);
+    const proposal = submitted.body.proposal as import('./knowledgeGateway.ts').AgentProposalRecord;
+
+    const syncRes = await gw.recordProposalLearningFeedback({
+      proposal,
+      decision: 'approve',
+      actor: '陈明远 博士',
+      role: '项目负责人',
+      reviewNote: '复核通过，写入经验胶囊',
+      auditEventId: 'AUD-P2-001',
+      traceId: 'trc_p2_test_001',
+    });
+    assert.equal(syncRes.synced, true);
+    assert.equal(syncRes.capsuleDocId, 'doc_capsule_p2_001');
+    assert.equal(syncRes.weightDelta, 0.15);
+    assert.deepEqual(syncRes.supersededDocIds, ['doc_old_001']);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'http://127.0.0.1:8088/v2/learning:feedback');
+    assert.equal(calls[0].body.decision, 'approved');
+    assert.equal(calls[0].body.proposal_id, proposal.proposalId);
+    assert.ok(calls[0].headers['x-kb-signature']);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevBase === undefined) delete process.env.KNOWLEDGE_SDK_BASE_URL;
+    else process.env.KNOWLEDGE_SDK_BASE_URL = prevBase;
+    if (prevSecret === undefined) delete process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+    else process.env.KNOWLEDGE_SDK_HMAC_SECRET = prevSecret;
+  }
+});
+
 
 
 
