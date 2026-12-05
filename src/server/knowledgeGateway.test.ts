@@ -1029,6 +1029,82 @@ test('Live proxy alignment: auto-live startup, upstream space freeze sync, upstr
   }
 });
 
+test('Proposal lifecycle events: submitted -> human gate, approved -> next stage bot, rejected -> origin bot', async () => {
+  const prevWebhook = process.env.OPENBOT_EVENT_WEBHOOK_URL;
+  const prevSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+  const origFetch = globalThis.fetch;
+  const delivered: Array<{ url: string; body: Record<string, unknown>; targetBot: string | null }> = [];
+  process.env.OPENBOT_EVENT_WEBHOOK_URL = 'https://openbot.internal.test/webhooks/nexpharma-events';
+  process.env.KNOWLEDGE_SDK_HMAC_SECRET = 'test-proposal-lifecycle-secret-32chars';
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    delivered.push({
+      url: String(input),
+      body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+      targetBot: headers.get('x-openbot-target-bot'),
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const gw = new KnowledgeGateway(null);
+    const submitRes = gw.submitAgentProposal({
+      projectId: 'PRJ-KRAS-G12D',
+      proposalType: 'sar_modification',
+      botId: 'bot_medchem_designer',
+      botName: 'DMTA 与算力守护数字人',
+      moleculeIds: ['MF-108'],
+      title: 'MF-108 氯代优化提案',
+      rationale: '降低 hERG 风险并维持 IC50 < 2 nM',
+      traceId: 'trc_prop_lifecycle_1',
+    });
+    assert.equal(submitRes.status, 201);
+    const proposal = submitRes.body.proposal as import('./knowledgeGateway.ts').AgentProposalRecord;
+
+    const subEvt = await gw.emitProposalSubmittedEvent(proposal);
+    assert.equal(subEvt.eventType, 'AGENT_PROPOSAL_SUBMITTED');
+    assert.equal(subEvt.targetBotId, 'human_reviewer');
+    assert.equal(subEvt.deliveryStatus, 'webhook_delivered');
+
+    const approveEvt = await gw.emitProposalReviewedEvent({
+      proposal,
+      decision: 'approve',
+      actor: '陈明远 博士',
+      role: '项目负责人',
+      reviewNote: '同意进入专利 FTO 复核',
+      traceId: proposal.traceId,
+    });
+    assert.equal(approveEvt.eventType, 'AGENT_PROPOSAL_APPROVED');
+    assert.equal(approveEvt.targetBotId, 'bot_fto_analyst');
+    assert.equal(approveEvt.payload.nextStage, 'fto_and_sop_verification');
+    assert.equal(approveEvt.deliveryStatus, 'webhook_delivered');
+
+    const rejectEvt = await gw.emitProposalReviewedEvent({
+      proposal,
+      decision: 'reject',
+      actor: '陈明远 博士',
+      role: '项目负责人',
+      reviewNote: '请补充溶解度与 hERG 对比数据后再提',
+      traceId: proposal.traceId,
+    });
+    assert.equal(rejectEvt.eventType, 'AGENT_PROPOSAL_REJECTED');
+    assert.equal(rejectEvt.targetBotId, 'bot_medchem_designer');
+    assert.equal(rejectEvt.payload.nextStage, 'proposal_revision');
+    assert.equal(rejectEvt.deliveryStatus, 'webhook_delivered');
+
+    assert.equal(delivered.length, 3);
+    assert.equal(delivered[0].body.eventType, 'AGENT_PROPOSAL_SUBMITTED');
+    assert.equal(delivered[1].targetBot, 'bot_fto_analyst');
+    assert.equal(delivered[2].targetBot, 'bot_medchem_designer');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevWebhook === undefined) delete process.env.OPENBOT_EVENT_WEBHOOK_URL;
+    else process.env.OPENBOT_EVENT_WEBHOOK_URL = prevWebhook;
+    if (prevSecret === undefined) delete process.env.KNOWLEDGE_SDK_HMAC_SECRET;
+    else process.env.KNOWLEDGE_SDK_HMAC_SECRET = prevSecret;
+  }
+});
+
 
 
 

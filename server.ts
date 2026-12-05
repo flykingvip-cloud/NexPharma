@@ -710,7 +710,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/integration/openbot/proposals', (req, res) => {
+  app.post('/api/integration/openbot/proposals', async (req, res) => {
     const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
     if (!auth.ok) {
       res.status(401).json({ error: auth.error, message: auth.message });
@@ -795,10 +795,18 @@ async function startServer() {
       riskTier: req.body?.riskTier === 'low_auto' ? 'low_auto' : 'gxp_human_gate',
       traceId: getTraceId(req),
     });
+    if (result.status === 201 && result.body.proposal) {
+      const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
+      if (proposal.status === 'pending_review') {
+        const emittedEvent = await knowledgeGateway.emitProposalSubmittedEvent(proposal);
+        res.status(result.status).json({ ...result.body, emittedEvent });
+        return;
+      }
+    }
     res.status(result.status).json(result.body);
   });
 
-  app.post('/api/integration/openbot/proposals/:proposalId/review', (req, res) => {
+  app.post('/api/integration/openbot/proposals/:proposalId/review', async (req, res) => {
     const actor = getActor(req);
     const role = getRole(req);
     const traceId = getTraceId(req);
@@ -831,14 +839,28 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_DECISION', message: 'decision 必须为 approve 或 reject。' });
       return;
     }
+    const reviewNote = typeof req.body?.reviewNote === 'string' ? req.body.reviewNote : undefined;
     const result = knowledgeGateway.reviewAgentProposal({
       proposalId: String(req.params.proposalId || '').trim(),
       decision,
       actor,
       role,
-      reviewNote: typeof req.body?.reviewNote === 'string' ? req.body.reviewNote : undefined,
+      reviewNote,
       traceId,
     });
+    if (result.status === 200 && result.body.proposal) {
+      const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
+      const followUpEvent = await knowledgeGateway.emitProposalReviewedEvent({
+        proposal,
+        decision,
+        actor,
+        role,
+        reviewNote,
+        traceId,
+      });
+      res.status(result.status).json({ ...result.body, followUpEvent });
+      return;
+    }
     res.status(result.status).json(result.body);
   });
 
