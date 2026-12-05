@@ -5,6 +5,7 @@ import { INITIAL_MOLECULES, PROJECTS } from '../data/seedData.ts';
 import type { MoleculeCandidate } from '../types/discovery.ts';
 import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
+import { buildProposalReviewFormDocument } from './knowledgeAssetTemplates.ts';
 
 export type GatewayMode = 'simulation' | 'live';
 export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
@@ -2517,9 +2518,11 @@ export class KnowledgeGateway {
     reviewNote?: string;
     auditEventId?: string;
     traceId?: string;
+    molecules?: MoleculeCandidate[];
   }): Promise<{
     synced: boolean;
     status?: number;
+    docCode?: string;
     capsuleDocId?: string;
     weightDelta?: number;
     supersededDocIds?: string[];
@@ -2529,17 +2532,25 @@ export class KnowledgeGateway {
     const { proposal, decision, actor, role } = params;
     const reviewNote = params.reviewNote?.trim() || proposal.reviewNote || '';
     const traceId = params.traceId || proposal.traceId;
+    const moleculePool =
+      Array.isArray(params.molecules) && params.molecules.length > 0
+        ? params.molecules
+        : INITIAL_MOLECULES;
+    const structuredDoc = buildProposalReviewFormDocument({
+      proposal,
+      decision,
+      actor,
+      role,
+      reviewNote,
+      auditEventId: params.auditEventId,
+      traceId,
+      molecules: moleculePool,
+    });
     const payload = {
       space_id: proposal.spaceId,
       decision: decision === 'approve' ? 'approved' : 'rejected',
-      title: proposal.title,
-      content: [
-        `提案类型：${proposal.proposalType}（风险等级：${proposal.riskTier}）`,
-        `数字人依据：${proposal.rationale}`,
-        `建议动作载荷：${JSON.stringify(proposal.actionPayload ?? {})}`,
-        `人工复核结论：${decision === 'approve' ? '批准放行' : '驳回修订'}`,
-        `人工批注：${reviewNote || '无'}`,
-      ].join('\n'),
+      title: structuredDoc.cleanTitle,
+      content: structuredDoc.markdown,
       proposal_id: proposal.proposalId,
       agent_id: proposal.botId,
       actor_name: actor,
@@ -2548,7 +2559,7 @@ export class KnowledgeGateway {
       trace_id: traceId,
       audit_event_id: params.auditEventId || '',
       molecule_ids: proposal.moleculeIds,
-      tags: [proposal.proposalType, `risk:${proposal.riskTier}`, `bot:${proposal.botId}`],
+      tags: structuredDoc.tags,
     };
 
     try {
@@ -2561,12 +2572,13 @@ export class KnowledgeGateway {
         error?: string;
       }>('POST', '/v2/learning:feedback', actor, payload);
       if (!proxied.proxied) {
-        return { synced: false, reason: 'knowledge_sdk_not_in_live_mode' };
+        return { synced: false, docCode: structuredDoc.docCode, reason: 'knowledge_sdk_not_in_live_mode' };
       }
       if (proxied.status && proxied.status >= 200 && proxied.status < 300) {
         return {
           synced: true,
           status: proxied.status,
+          docCode: structuredDoc.docCode,
           capsuleDocId: proxied.data?.capsule_doc_id,
           weightDelta: proxied.data?.weight_delta,
           supersededDocIds: proxied.data?.superseded_doc_ids ?? [],
@@ -2576,11 +2588,13 @@ export class KnowledgeGateway {
       return {
         synced: false,
         status: proxied.status,
+        docCode: structuredDoc.docCode,
         reason: proxied.data?.error || `http_${proxied.status ?? 'unknown'}`,
       };
     } catch (err) {
       return {
         synced: false,
+        docCode: structuredDoc.docCode,
         reason: err instanceof Error ? err.message : 'learning_feedback_failed',
       };
     }
