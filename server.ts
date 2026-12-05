@@ -24,6 +24,13 @@ import {
   normalizeSpaceMutationPayload,
   normalizeSpacesPayload,
 } from './src/server/liveAdapters.ts';
+import {
+  renderPipelineCompendiumHtml,
+  renderSingleAssetPrintHtml,
+  type PrintableKnowledgeAsset,
+  type PrintableLearningStats,
+  type PrintablePipelineSpace,
+} from './src/server/knowledgePublicationRenderer.ts';
 import { workbenchStore, type WorkbenchSnapshot } from './src/server/workbenchStore.ts';
 import {
   runCopilotChat,
@@ -1688,6 +1695,87 @@ async function startServer() {
       return;
     }
     res.json({ assets: knowledgeGateway.listAssets(spaceId) });
+  });
+
+  // GET /api/knowledge/v2/assets/:docId/print — Single-document A4 printable HTML report (with SVG chart & GxP stamp)
+  app.get('/api/knowledge/v2/assets/:docId/print', async (req, res) => {
+    const docId = String(req.params.docId || '').trim();
+    const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId.trim() : '';
+    const actor = getActor(req);
+    let assets: PrintableKnowledgeAsset[] = [];
+    try {
+      const proxied = await knowledgeGateway.proxyLiveIfEnabled(
+        'GET',
+        spaceId ? `/v2/assets?space_id=${encodeURIComponent(spaceId)}` : '/v2/assets',
+        actor,
+      );
+      if (proxied.proxied && proxied.status && proxied.status >= 200 && proxied.status < 300) {
+        const normalized = normalizeAssetsPayload(proxied.data, spaceId);
+        assets = (normalized.assets ?? []) as PrintableKnowledgeAsset[];
+      } else {
+        assets = knowledgeGateway.listAssets(spaceId || undefined) as PrintableKnowledgeAsset[];
+      }
+    } catch {
+      assets = knowledgeGateway.listAssets(spaceId || undefined) as PrintableKnowledgeAsset[];
+    }
+    const target = assets.find((a) => a.docId === docId);
+    if (!target) {
+      res.status(404).type('text/plain; charset=utf-8').send(`未找到文档 ${docId}`);
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderSingleAssetPrintHtml(target));
+  });
+
+  // GET /api/knowledge/v2/spaces/:spaceId/compendium — Full Pipeline Dossier Compendium (A4 printable HTML/PDF)
+  app.get('/api/knowledge/v2/spaces/:spaceId/compendium', async (req, res) => {
+    const spaceId = String(req.params.spaceId || '').trim();
+    const actor = getActor(req);
+    let space: PrintablePipelineSpace | undefined;
+    let assets: PrintableKnowledgeAsset[] = [];
+    try {
+      const [spacesRes, assetsRes] = await Promise.all([
+        knowledgeGateway.proxyLiveIfEnabled('GET', '/v2/spaces', actor),
+        knowledgeGateway.proxyLiveIfEnabled('GET', `/v2/assets?space_id=${encodeURIComponent(spaceId)}`, actor),
+      ]);
+      if (spacesRes.proxied && spacesRes.status && spacesRes.status >= 200 && spacesRes.status < 300) {
+        const normSpaces = normalizeSpacesPayload(spacesRes.data);
+        space = (normSpaces.spaces ?? []).find((s) => s.spaceId === spaceId || s.projectId === spaceId);
+      }
+      if (assetsRes.proxied && assetsRes.status && assetsRes.status >= 200 && assetsRes.status < 300) {
+        const normAssets = normalizeAssetsPayload(assetsRes.data, spaceId);
+        assets = (normAssets.assets ?? []) as PrintableKnowledgeAsset[];
+      }
+    } catch {
+      // Fall back to local gateway state
+    }
+    if (!space) {
+      const localSpace = knowledgeGateway.listSpaces().find((s) => s.spaceId === spaceId || s.projectId === spaceId);
+      if (localSpace) {
+        space = localSpace;
+      } else {
+        space = { spaceId, name: spaceId };
+      }
+    }
+    if (assets.length === 0) {
+      assets = knowledgeGateway.listAssets(space.spaceId) as PrintableKnowledgeAsset[];
+    }
+    const learningStats = (await knowledgeGateway.getKnowledgeLearningStats({
+      actor,
+      spaceId: space.spaceId,
+      limit: 20,
+    })) as PrintableLearningStats;
+    const status = knowledgeGateway.getStatus();
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(
+      renderPipelineCompendiumHtml({
+        space,
+        assets,
+        learningStats,
+        chainValid: status.chainValid,
+        auditCount: status.auditCount,
+      }),
+    );
   });
 
   // POST /api/knowledge/v2/assets (enforces 409 SPACE_COMPLIANCE_FROZEN, CONFIDENTIAL_IP SMILES redaction & Outbox durability)
