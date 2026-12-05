@@ -868,6 +868,7 @@ async function startServer() {
           reviewNote,
           auditEventId: audit?.eventId,
           traceId,
+          molecules: workbenchStore.getState().molecules,
         }),
       ]);
       res.status(result.status).json({ ...result.body, followUpEvent, learningSync });
