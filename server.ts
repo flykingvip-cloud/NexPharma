@@ -850,18 +850,47 @@ async function startServer() {
     });
     if (result.status === 200 && result.body.proposal) {
       const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
-      const followUpEvent = await knowledgeGateway.emitProposalReviewedEvent({
-        proposal,
-        decision,
-        actor,
-        role,
-        reviewNote,
-        traceId,
-      });
-      res.status(result.status).json({ ...result.body, followUpEvent });
+      const audit = result.body.audit as { eventId?: string } | undefined;
+      const [followUpEvent, learningSync] = await Promise.all([
+        knowledgeGateway.emitProposalReviewedEvent({
+          proposal,
+          decision,
+          actor,
+          role,
+          reviewNote,
+          traceId,
+        }),
+        knowledgeGateway.recordProposalLearningFeedback({
+          proposal,
+          decision,
+          actor,
+          role,
+          reviewNote,
+          auditEventId: audit?.eventId,
+          traceId,
+        }),
+      ]);
+      res.status(result.status).json({ ...result.body, followUpEvent, learningSync });
       return;
     }
     res.status(result.status).json(result.body);
+  });
+
+  // ==================== KnowledgeOS Self-Learning Telemetry ====================
+  app.get('/api/integration/knowledge/learning-stats', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const spaceId = typeof req.query.spaceId === 'string' ? req.query.spaceId.trim() : undefined;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    const stats = await knowledgeGateway.getKnowledgeLearningStats({
+      actor: getActor(req),
+      spaceId,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    res.json(stats);
   });
 
   // ==================== Pipeline Stage State Machine Runs ====================
