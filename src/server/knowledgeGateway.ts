@@ -2447,13 +2447,33 @@ export class KnowledgeGateway {
     let liveSynced = false;
     if (this.mode === 'live') {
       try {
+        const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+        const pipelineCodeSafe = project.id.replace(/[^A-Z0-9_-]/gi, '_').slice(0, 64);
         const res = await this.proxyLiveIfEnabled('POST', '/v2/spaces', actor, {
-          space_id: space.spaceId,
-          project_id: space.projectId,
-          pipeline_code: space.pipelineCode,
+          kb_id: space.spaceId,
+          tenant_id: this.tenantId,
           name: space.name,
-          indication: space.indication,
-          rd_stage: space.rdStage,
+          visibility: 'team',
+          space_type: 'department',
+          owner_department_id: 'dept_rd',
+          owner_user_id: 'nexpharma-bootstrap',
+          governance_tier: 'l1_agile',
+          status: 'active',
+          description: space.indication.slice(0, 120) || space.name,
+          tags: ['pharma_rd', pipelineCodeSafe],
+          metadata: {
+            industry_module: 'pharma_rd',
+            pharma: {
+              pipeline_code: pipelineCodeSafe,
+              project_id: space.projectId,
+              indication: space.indication.slice(0, 120) || space.name,
+              rd_stage: 'target_discovery',
+              confidentiality_tier: 'confidential',
+              compliance_freeze: false,
+            },
+          },
+          created_at: nowIso,
+          updated_at: nowIso,
         });
         if (res.proxied && typeof res.status === 'number' && res.status >= 200 && res.status < 300) {
           liveSynced = true;
