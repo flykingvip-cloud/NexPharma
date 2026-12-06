@@ -7,6 +7,7 @@ import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 import { buildProposalReviewFormDocument } from './knowledgeAssetTemplates.ts';
 import { delegationPolicyStore } from './delegationPolicyStore.ts';
+import { croCommGovernanceStore } from './croCommGovernanceStore.ts';
 
 export type GatewayMode = 'simulation' | 'live';
 export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
@@ -1815,7 +1816,12 @@ export class KnowledgeGateway {
     const safeNotes = redactSensitiveSmiles(params.notes || '', params.moleculeIds).redactedText;
     const handoffId = `OB-CRO-${params.taskId.replace(/^EXP-\d+-/, '') || crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-    const toHint = this.resolveCroRecipientHint(params.croPartner);
+    const senderIdentity = croCommGovernanceStore.getSenderIdentity();
+    const whitelistedRecipients = croCommGovernanceStore.listProjectWhitelist(params.projectId);
+    const toHint =
+      whitelistedRecipients.length > 0
+        ? whitelistedRecipients.map((e) => e.email).join(', ')
+        : this.resolveCroRecipientHint(params.croPartner);
     const subject = `[灵犀药枢-NexPharma 盲样派单] ${params.taskId} · ${params.taskType} (${maskedSampleCodes.join(', ')})`;
     const bodyPreview = [
       `您好，OpenBot CRO 外协跟进机器人 (${this.croBotId}) 已受托移交实验工单 ${params.taskId}。`,
@@ -1855,6 +1861,21 @@ export class KnowledgeGateway {
         dueDate: params.dueDate,
         priority: params.priority,
         emailDraft: { toHint, subject, bodyPreview, smilesRedacted: true },
+        senderIdentity: {
+          authorizedSenderEmail: senderIdentity.authorizedSenderEmail,
+          senderDisplayName: senderIdentity.senderDisplayName,
+          replyToEmail: senderIdentity.replyToEmail,
+          enabled: senderIdentity.enabled,
+          grantorActor: senderIdentity.grantorActor,
+          transportMode: senderIdentity.transportMode,
+        },
+        whitelistedRecipients: whitelistedRecipients.map((e) => ({
+          email: e.email,
+          croPartner: e.croPartner,
+          contactName: e.contactName,
+          addedBy: e.addedBy,
+          addedVia: e.addedVia,
+        })),
         traceId,
         initiatedBy: params.actor,
       };
@@ -3863,6 +3884,18 @@ export class KnowledgeGateway {
           projectId: 'string?',
         },
       },
+      {
+        name: 'manage_cro_email_whitelist',
+        source: 'OpenBot CRO Assistant -> NexPharma CRO Comm Governance',
+        description: '供前端「CRO 运营助理」或项目负责人按研发项目查询/添加/移除外部 CRO 收件人邮箱白名单，并查看 CRO 外协协调数字人的对外发信运营身份授权状态',
+        inputSchema: {
+          operation: 'list|add|remove|get_sender_identity',
+          projectId: 'string?',
+          email: 'string?',
+          croPartner: 'string?',
+          contactName: 'string?',
+        },
+      },
     ];
   }
 
@@ -4067,6 +4100,25 @@ export class KnowledgeGateway {
             projectId: { type: 'string', description: '可选管线 ID，例如 PRJ-MTRJ-01；不传则返回全管线实时进展' },
           },
           required: [],
+        },
+      },
+      {
+        name: 'manage_cro_email_whitelist',
+        description: '按研发项目查询、添加或移除外部 CRO 联络邮箱白名单，并查询 CRO 外协协调数字人的对外发信运营身份授权状态（未在白名单内的外部邮箱禁止发单）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            operation: {
+              type: 'string',
+              enum: ['list', 'add', 'remove', 'get_sender_identity'],
+              description: '操作类型：list（查询项目白名单）、add（添加外部 CRO 邮箱）、remove（移除）、get_sender_identity（查看发件人运营身份授权）',
+            },
+            projectId: { type: 'string', description: '项目 ID，例如 PRJ-MTRJ-01' },
+            email: { type: 'string', description: '外部 CRO 联络邮箱地址（add/remove 时必填）' },
+            croPartner: { type: 'string', description: 'CRO 合作方名称（例如药明康德、康龙化成）' },
+            contactName: { type: 'string', description: '外协方联系人姓名' },
+          },
+          required: ['operation'],
         },
       },
     ];
@@ -4600,6 +4652,69 @@ export class KnowledgeGateway {
           })),
           nextRecommendedAction,
         };
+        break;
+      }
+      case 'manage_cro_email_whitelist': {
+        const operation = String(args.operation || 'list').trim().toLowerCase();
+        const reqPid =
+          typeof args.projectId === 'string' && args.projectId.trim()
+            ? args.projectId.trim()
+            : '';
+        if (operation === 'add' || operation === 'remove') {
+          if (role === 'QA 合规官' || role === '外部 CRO') {
+            result = {
+              ok: false,
+              error: 'CRO_WHITELIST_FORBIDDEN',
+              message: `${role} 无权变更项目外部 CRO 邮箱白名单。`,
+            };
+            break;
+          }
+        }
+        if (operation === 'add') {
+          const added = croCommGovernanceStore.addWhitelistEntry({
+            projectId: reqPid,
+            email: typeof args.email === 'string' ? args.email : '',
+            croPartner: typeof args.croPartner === 'string' ? args.croPartner : undefined,
+            contactName: typeof args.contactName === 'string' ? args.contactName : undefined,
+            addedBy: actor,
+            addedVia: 'openbot_cro_assistant',
+          });
+          result = added.ok
+            ? {
+                ok: true,
+                operation: 'add',
+                created: added.created,
+                entry: added.entry,
+                senderIdentity: croCommGovernanceStore.getSenderIdentity(),
+                projectWhitelist: croCommGovernanceStore.listProjectWhitelist(reqPid),
+              }
+            : { ok: false, error: added.code, message: added.message };
+        } else if (operation === 'remove') {
+          const email = typeof args.email === 'string' ? args.email : '';
+          const removed = croCommGovernanceStore.removeWhitelistEntry(reqPid, email);
+          result = {
+            ok: true,
+            operation: 'remove',
+            removed,
+            projectId: reqPid,
+            email,
+            projectWhitelist: croCommGovernanceStore.listProjectWhitelist(reqPid),
+          };
+        } else if (operation === 'get_sender_identity') {
+          result = {
+            ok: true,
+            operation: 'get_sender_identity',
+            senderIdentity: croCommGovernanceStore.getSenderIdentity(),
+          };
+        } else {
+          result = {
+            ok: true,
+            operation: 'list',
+            projectId: reqPid || 'ALL',
+            senderIdentity: croCommGovernanceStore.getSenderIdentity(),
+            entries: croCommGovernanceStore.listProjectWhitelist(reqPid || undefined),
+          };
+        }
         break;
       }
       case 'submit_ai4s_compute_job': {

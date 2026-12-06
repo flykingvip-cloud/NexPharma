@@ -38,6 +38,7 @@ import {
   type WorkerTelemetryReportInput,
 } from './src/server/workerTelemetry.ts';
 import { delegationPolicyStore } from './src/server/delegationPolicyStore.ts';
+import { croCommGovernanceStore } from './src/server/croCommGovernanceStore.ts';
 import {
   runCopilotChat,
   type CopilotWorkflowMode,
@@ -1124,6 +1125,110 @@ async function startServer() {
       role,
     });
     res.status(result.status).json(result.body);
+  });
+
+  // ==================== CRO Operational Email Identity & Per-Project Whitelist ====================
+  app.get('/api/integration/openbot/cro-comm/config', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    if (getRole(req) === '外部 CRO') {
+      res.status(403).json({
+        error: 'CRO_GOVERNANCE_FORBIDDEN',
+        message: '外部 CRO 角色不可查看或修改企业 CRO 联络邮箱授权与白名单配置。',
+      });
+      return;
+    }
+    res.json({ ok: true, ...croCommGovernanceStore.getSnapshot() });
+  });
+
+  app.put('/api/integration/openbot/cro-comm/sender-identity', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO' || role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'CRO_SENDER_AUTH_FORBIDDEN',
+        message: `${role} 不可变更 CRO 外协协调数字人的对外发信运营身份授权。`,
+      });
+      return;
+    }
+    const result = croCommGovernanceStore.updateSenderIdentity({
+      authorizedSenderEmail:
+        typeof req.body?.authorizedSenderEmail === 'string'
+          ? req.body.authorizedSenderEmail
+          : undefined,
+      senderDisplayName:
+        typeof req.body?.senderDisplayName === 'string' ? req.body.senderDisplayName : undefined,
+      replyToEmail:
+        typeof req.body?.replyToEmail === 'string' ? req.body.replyToEmail : undefined,
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+      grantorActor: getActor(req),
+      grantorRole: role,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.code, message: result.message });
+      return;
+    }
+    res.json({ ok: true, senderIdentity: result.senderIdentity });
+  });
+
+  app.post('/api/integration/openbot/cro-comm/whitelist', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO' || role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'CRO_WHITELIST_FORBIDDEN',
+        message: `${role} 不可修改项目外部 CRO 邮箱白名单。`,
+      });
+      return;
+    }
+    const result = croCommGovernanceStore.addWhitelistEntry({
+      projectId: String(req.body?.projectId || '').trim(),
+      email: String(req.body?.email || '').trim(),
+      croPartner: typeof req.body?.croPartner === 'string' ? req.body.croPartner : undefined,
+      contactName: typeof req.body?.contactName === 'string' ? req.body.contactName : undefined,
+      role: typeof req.body?.role === 'string' ? req.body.role : undefined,
+      addedBy: getActor(req),
+      addedVia:
+        req.body?.addedVia === 'project_init' || req.body?.addedVia === 'openbot_cro_assistant'
+          ? req.body.addedVia
+          : 'nexpharma_web_ui',
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.code, message: result.message });
+      return;
+    }
+    res.status(result.created ? 201 : 200).json({ ok: true, entry: result.entry });
+  });
+
+  app.delete('/api/integration/openbot/cro-comm/whitelist', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO' || role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'CRO_WHITELIST_FORBIDDEN',
+        message: `${role} 不可删除项目外部 CRO 邮箱白名单。`,
+      });
+      return;
+    }
+    const projectId = String(req.body?.projectId || req.query.projectId || '').trim();
+    const email = String(req.body?.email || req.query.email || '').trim();
+    const removed = croCommGovernanceStore.removeWhitelistEntry(projectId, email);
+    res.json({ ok: true, removed, projectId, email });
   });
 
   // ==================== Digital Worker Command Center Telemetry ====================

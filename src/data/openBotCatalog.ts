@@ -427,6 +427,16 @@ export const MCP_PERMISSION_MATRIX: McpPermissionMatrixRow[] = [
     qaReadOnly: 'read_only',
     externalCro: 'deny_403',
   },
+  {
+    toolName: 'manage_cro_email_whitelist',
+    category: 'CRO 外协',
+    publicCroBot: 'read_only',
+    publicDmtaFtoBot: 'deny_403',
+    scientistCopilot: 'deny_403',
+    pmCopilot: 'allow',
+    qaReadOnly: 'deny_403',
+    externalCro: 'deny_403',
+  },
 ];
 
 export function buildOpenBotAgentManifest(
