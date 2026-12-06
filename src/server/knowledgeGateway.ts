@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { INITIAL_MOLECULES, PROJECTS } from '../data/seedData.ts';
-import type { MoleculeCandidate } from '../types/discovery.ts';
+import type { MoleculeCandidate, ProjectInfo } from '../types/discovery.ts';
 import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 import { buildProposalReviewFormDocument } from './knowledgeAssetTemplates.ts';
@@ -143,6 +143,7 @@ export interface NexPharmaDomainEvent {
 }
 
 export type AgentProposalType =
+  | 'project_initiation'
   | 'cro_dispatch_draft'
   | 'sar_modification'
   | 'fto_risk_review'
@@ -872,6 +873,12 @@ export class KnowledgeGateway {
     nextStage: string;
   } {
     switch (proposalType) {
+      case 'project_initiation':
+        return {
+          botId: 'bot_medchem_designer',
+          botName: 'DMTA 与算力守护数字人',
+          nextStage: 'initial_dmta_kickoff',
+        };
       case 'cro_dispatch_draft':
         return {
           botId: this.croBotId,
@@ -1568,7 +1575,8 @@ export class KnowledgeGateway {
       toolName === 'draft_cro_dispatch' ||
       toolName === 'report_cro_bot_followup' ||
       toolName === 'submit_agent_proposal' ||
-      toolName === 'submit_ai4s_compute_job'
+      toolName === 'submit_ai4s_compute_job' ||
+      toolName === 'propose_project_initiation'
     );
   }
 
@@ -2105,7 +2113,14 @@ export class KnowledgeGateway {
     targetBotOverride?: { botId: string; botName: string };
   }): Promise<NexPharmaDomainEvent> {
     const space = this.getSpaceByProjectOrSpaceId(params.projectId);
-    const spaceId = space?.spaceId ?? 'SPC-KRAS-G12D';
+    const derivedSpaceId = params.projectId?.trim().startsWith('PRJ-')
+      ? params.projectId.trim().replace(/^PRJ-/, 'SPC-')
+      : params.projectId?.trim().startsWith('SPC-')
+        ? params.projectId.trim()
+        : params.projectId?.trim()
+          ? `SPC-${params.projectId.trim()}`
+          : 'SPC-KRAS-G12D';
+    const spaceId = space?.spaceId ?? derivedSpaceId;
     const projectId = space?.projectId ?? params.projectId;
     const pipelineCode = space?.pipelineCode ?? params.projectId;
     const targetBot = params.targetBotOverride ?? this.resolveTargetBotForEvent(params.eventType);
@@ -2286,10 +2301,10 @@ export class KnowledgeGateway {
     traceId?: string;
   }): { status: number; body: Record<string, unknown> } {
     const space = this.getSpaceByProjectOrSpaceId(params.projectId);
-    if (!space) {
+    if (!space && params.proposalType !== 'project_initiation') {
       return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
     }
-    if (space.frozen) {
+    if (space?.frozen) {
       const audit = this.appendAudit({
         spaceId: space.spaceId,
         projectId: space.projectId,
@@ -2317,18 +2332,32 @@ export class KnowledgeGateway {
       };
     }
 
+    const normalizedProjectId = space?.projectId || (
+      params.projectId.trim().toUpperCase().startsWith('PRJ-')
+        ? params.projectId.trim().toUpperCase()
+        : `PRJ-${params.projectId.trim().toUpperCase().replace(/[^A-Z0-9-]+/g, '-')}`
+    );
+    const derivedSpaceId =
+      space?.spaceId || normalizedProjectId.replace(/^PRJ-/, 'SPC-');
+    const derivedPipelineCode =
+      space?.pipelineCode ||
+      (typeof params.actionPayload?.code === 'string' && params.actionPayload.code.trim()
+        ? params.actionPayload.code.trim()
+        : normalizedProjectId.replace(/^PRJ-/, 'NP-'));
+
     const now = formatNow();
     const proposalId = `PROP-2026-${String(this.agentProposals.length + 1).padStart(3, '0')}`;
     const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
     const safeTitle = redactSensitiveSmiles(params.title, params.moleculeIds).redactedText;
     const safeRationale = redactSensitiveSmiles(params.rationale, params.moleculeIds).redactedText;
-    const riskTier = params.riskTier || 'gxp_human_gate';
+    const riskTier =
+      params.proposalType === 'project_initiation' ? 'gxp_human_gate' : params.riskTier || 'gxp_human_gate';
 
     const proposal: AgentProposalRecord = {
       proposalId,
-      spaceId: space.spaceId,
-      projectId: space.projectId,
-      pipelineCode: space.pipelineCode,
+      spaceId: derivedSpaceId,
+      projectId: normalizedProjectId,
+      pipelineCode: derivedPipelineCode,
       proposalType: params.proposalType,
       riskTier,
       status: riskTier === 'low_auto' ? 'auto_executed' : 'pending_review',
@@ -2349,8 +2378,8 @@ export class KnowledgeGateway {
 
     this.agentProposals.unshift(proposal);
     const audit = this.appendAudit({
-      spaceId: space.spaceId,
-      projectId: space.projectId,
+      spaceId: proposal.spaceId,
+      projectId: proposal.projectId,
       actor: proposal.botName,
       role: 'OpenBot 数字人',
       actorType: 'HUMAN_CONFIRMED_AGENT',
@@ -2366,6 +2395,75 @@ export class KnowledgeGateway {
 
     this.persistToDisk();
     return { status: 201, body: { proposal, audit } };
+  }
+
+  public async ensureSpaceForProject(params: {
+    project: ProjectInfo;
+    actor: string;
+    role: string;
+    traceId?: string;
+  }): Promise<{ space: PipelineSpaceState; created: boolean; liveSynced: boolean }> {
+    const { project, actor, role, traceId } = params;
+    const existing = this.getSpaceByProjectOrSpaceId(project.id);
+    const spaceId = existing?.spaceId || project.id.replace(/^PRJ-/, 'SPC-');
+    const shortLower = spaceId.replace(/^SPC-/, '').toLowerCase();
+    let created = false;
+    let space = existing;
+    if (!space) {
+      space = {
+        spaceId,
+        projectId: project.id,
+        pipelineCode: project.code,
+        name: `${project.code} · ${project.name}`,
+        indication: project.indication,
+        rdStage: 'Target-to-Hit / DMTA R1',
+        kbIds: [`kb-${shortLower}-patents`, `kb-${shortLower}-sop`, `kb-${shortLower}-dmta`],
+        frozen: false,
+        freezeReason: null,
+        frozenAt: null,
+        frozenBy: null,
+        assetCount: 0,
+      };
+      this.spaces.set(spaceId, space);
+      created = true;
+      this.appendAudit({
+        spaceId,
+        projectId: project.id,
+        actor,
+        role,
+        actorType: 'HUMAN_CONFIRMED_AGENT',
+        agent: 'nexpharma-project-initiator',
+        eventType: 'ASSET_INGESTED',
+        httpStatus: 201,
+        targetId: spaceId,
+        summary: `立项确认生效：已为新管线 ${project.id}（${project.name}）开通隔离知识空间 ${spaceId}`,
+        snapshotRef: `${project.id} · ${spaceId}`,
+        traceId,
+        purpose: 'project_initiation_space_provision',
+      });
+      this.persistToDisk();
+    }
+
+    let liveSynced = false;
+    if (this.mode === 'live') {
+      try {
+        const res = await this.proxyLiveIfEnabled('POST', '/v2/spaces', actor, {
+          space_id: space.spaceId,
+          project_id: space.projectId,
+          pipeline_code: space.pipelineCode,
+          name: space.name,
+          indication: space.indication,
+          rd_stage: space.rdStage,
+        });
+        if (res.proxied && typeof res.status === 'number' && res.status >= 200 && res.status < 300) {
+          liveSynced = true;
+        }
+      } catch {
+        liveSynced = false;
+      }
+    }
+
+    return { space, created, liveSynced };
   }
 
   public reviewAgentProposal(params: {
@@ -3674,6 +3772,25 @@ export class KnowledgeGateway {
         description: '供 OpenBot 数字人查询 AI4S 科学计算作业状态、模型版本与定量指标结果',
         inputSchema: { projectId: 'string', jobId: 'string' },
       },
+      {
+        name: 'propose_project_initiation',
+        source: 'OpenBot Conversational Steward -> NexPharma',
+        description: '供用户端数字人在与用户对话确认靶点、适应症、分子模态与 TPP 门槛后，代为在灵犀药枢提交研发管线立项草案等待用户最终确认；确认后自动建项、开通隔离知识空间并启动 AI 驱动 DMTA 自动化闭环',
+        inputSchema: {
+          projectId: 'string',
+          name: 'string',
+          target: 'string',
+          indication: 'string',
+          modality: 'small_molecule | peptide',
+          mechanism: 'string?',
+          leadScientist: 'string?',
+          tppIc50MaxNm: 'number?',
+          tppHergMinUm: 'number?',
+          tppNotes: 'string?',
+          rationale: 'string',
+          botId: 'string?',
+        },
+      },
     ];
   }
 
@@ -3830,6 +3947,28 @@ export class KnowledgeGateway {
             jobId: { type: 'string', description: '可选作业 ID，例如 AI4S-2026-011' },
           },
           required: [],
+        },
+      },
+      {
+        name: 'propose_project_initiation',
+        description: '供用户端数字人在与用户沟通确认立项要素后，直接在灵犀药枢提交新管线立项草案等待用户确认（确认后自动建项、开通 KnowledgeOS 空间并启动 AI 驱动 DMTA 自动化闭环）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '新管线 ID，例如 PRJ-EGFR-C797S' },
+            name: { type: 'string', description: '管线全称，例如 EGFR C797S 第四代选择性抑制剂' },
+            target: { type: 'string', description: '核心靶点，例如 EGFR C797S' },
+            indication: { type: 'string', description: '目标适应症，例如 非小细胞肺癌（奥希替尼耐药）' },
+            modality: { type: 'string', enum: ['small_molecule', 'peptide'], description: '分子模态' },
+            mechanism: { type: 'string', description: '作用机制说明（可选）' },
+            leadScientist: { type: 'string', description: '首席科学家 / 项目负责人（可选）' },
+            tppIc50MaxNm: { type: 'number', description: 'TPP 活性阈值 IC50 上限 (nM)，如 10' },
+            tppHergMinUm: { type: 'number', description: 'TPP 安全性阈值 hERG 下限 (μM)，如 30' },
+            tppNotes: { type: 'string', description: '其他 TPP 准入要求（可选）' },
+            rationale: { type: 'string', description: '立项科学依据与立项背景摘要' },
+            botId: { type: 'string', description: '发起立项的数字人 ID（默认 daibai-steward）' },
+          },
+          required: ['projectId', 'name', 'target', 'indication', 'rationale'],
         },
       },
     ];
@@ -4099,6 +4238,98 @@ export class KnowledgeGateway {
           void this.emitProposalSubmittedEvent(submittedProposal).catch(() => undefined);
         }
         result = propRes.body;
+        break;
+      }
+      case 'propose_project_initiation': {
+        const botId =
+          typeof args.botId === 'string' && args.botId.trim() ? args.botId.trim() : 'daibai-steward';
+        if (botId === this.croBotId) {
+          return {
+            status: 403,
+            body: {
+              error: 'CRO_BOT_INITIATION_FORBIDDEN',
+              message: 'CRO 外协协调数字人仅负责已批准湿实验跟进，禁止发起新管线立项。',
+            },
+          };
+        }
+        const rawProjectId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+        const name = typeof args.name === 'string' ? args.name.trim() : '';
+        const target = typeof args.target === 'string' ? args.target.trim() : '';
+        const indication = typeof args.indication === 'string' ? args.indication.trim() : '';
+        const rationale = typeof args.rationale === 'string' ? args.rationale.trim() : '';
+        if (!rawProjectId || !name || !target || !indication || !rationale) {
+          return {
+            status: 400,
+            body: {
+              error: 'INVALID_PROJECT_INITIATION_ARGS',
+              message: '立项必需字段缺失：projectId、name、target、indication、rationale 均为必填项。',
+            },
+          };
+        }
+        const projectId = rawProjectId.toUpperCase().startsWith('PRJ-')
+          ? rawProjectId.toUpperCase()
+          : `PRJ-${rawProjectId.toUpperCase().replace(/[^A-Z0-9-]+/g, '-')}`;
+        const modality = args.modality === 'peptide' ? 'peptide' : 'small_molecule';
+        const mechanism =
+          typeof args.mechanism === 'string' && args.mechanism.trim()
+            ? args.mechanism.trim()
+            : modality === 'peptide'
+              ? '大环多肽靶向抑制剂'
+              : '高选择性小分子抑制剂';
+        const leadScientist =
+          typeof args.leadScientist === 'string' && args.leadScientist.trim()
+            ? args.leadScientist.trim()
+            : actor;
+        const tppIc50MaxNm =
+          typeof args.tppIc50MaxNm === 'number' && Number.isFinite(args.tppIc50MaxNm)
+            ? args.tppIc50MaxNm
+            : 15;
+        const tppHergMinUm =
+          typeof args.tppHergMinUm === 'number' && Number.isFinite(args.tppHergMinUm)
+            ? args.tppHergMinUm
+            : 30;
+        const tppNotes = typeof args.tppNotes === 'string' ? args.tppNotes.trim() : '';
+        const propRes = this.submitAgentProposal({
+          projectId,
+          proposalType: 'project_initiation',
+          botId,
+          botName: typeof args.botName === 'string' && args.botName.trim() ? args.botName.trim() : '大白管家 / 立项数字人',
+          moleculeIds: [],
+          title: `新管线立项草案：${projectId} · ${name}`,
+          rationale,
+          confidenceScore: 0.95,
+          citations: [`target:${target}`, `indication:${indication}`],
+          actionPayload: {
+            projectId,
+            name,
+            target,
+            indication,
+            modality,
+            mechanism,
+            leadScientist,
+            tppIc50MaxNm,
+            tppHergMinUm,
+            tppNotes,
+          },
+          riskTier: 'gxp_human_gate',
+          traceId: params.traceId,
+        });
+        if (propRes.status >= 400) {
+          return { status: propRes.status, body: propRes.body };
+        }
+        const submittedProposal = propRes.body.proposal as AgentProposalRecord | undefined;
+        if (submittedProposal && submittedProposal.status === 'pending_review') {
+          void this.emitProposalSubmittedEvent(submittedProposal).catch(() => undefined);
+        }
+        result = {
+          ...propRes.body,
+          requiresHumanConfirmation: true,
+          confirmationEndpoint: submittedProposal
+            ? `/api/integration/openbot/proposals/${submittedProposal.proposalId}/review`
+            : undefined,
+          nextStepHint:
+            '立项草案已提交至灵犀药枢提案收件箱并推送待确认通知。用户确认批准后将自动建项、开通 KnowledgeOS 隔离知识空间、归档 [PH-INI] 立项任务书并交接 DMTA 守护数字人启动自动化研发闭环。',
+        };
         break;
       }
       case 'submit_ai4s_compute_job': {

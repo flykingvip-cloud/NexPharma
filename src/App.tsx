@@ -29,6 +29,7 @@ import type {
   Modality,
   MoleculeCandidate,
   PipelineStageId,
+  ProjectInfo,
   ReviewAnnotation,
   RiskVerificationRecord,
   TppProfile,
@@ -250,10 +251,11 @@ export default function App() {
   const [stepUpConfirmed, setStepUpConfirmed] = useState<boolean>(false);
   const [stepUpMeaning, setStepUpMeaning] = useState<string>('药化/项目负责人合规冻结审批');
   const [pipelineAclBlocked, setPipelineAclBlocked] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectInfo[]>(PROJECTS);
   const [notice, setNotice] = useState<{ text: string; tone: 'default' | 'error' } | null>(null);
 
   const activeProject =
-    PROJECTS.find((p) => p.id === activeProjectId) ?? PROJECTS[0];
+    projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? PROJECTS[0];
 
   const activeSpace = useMemo(
     () => spaces.find((s) => s.projectId === activeProject.id) ?? null,
@@ -591,9 +593,13 @@ export default function App() {
         compoundBatches?: CompoundBatch[];
         electronicSignatures?: ElectronicSignatureRecord[];
         dmtaRounds?: DmtaRoundStat[];
+        projects?: ProjectInfo[];
       }>()
       .then((snap) => {
         if (!mounted) return;
+        if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+          setProjects(snap.projects);
+        }
         if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
           setMolecules(snap.molecules);
         }
@@ -1758,7 +1764,7 @@ export default function App() {
                 onChange={(e) => handleProjectChange(e.target.value)}
                 className="font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-sky-600"
               >
-                {PROJECTS.map((prj) => (
+                {projects.map((prj) => (
                   <option key={prj.id} value={prj.id}>
                     {prj.code} · {prj.name}
                   </option>
