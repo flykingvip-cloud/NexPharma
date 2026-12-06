@@ -873,9 +873,21 @@ async function startServer() {
       typeof req.body?.proposalId === 'string' && req.body.proposalId.trim()
         ? req.body.proposalId.trim()
         : undefined;
+    const delegatedOnly = req.body?.delegatedOnly === true;
     const pending = knowledgeGateway
       .listAgentProposals({ status: 'pending_review', allowedPipelines: getAllowedPipelines(req) })
-      .filter((p) => !targetProposalId || p.proposalId === targetProposalId);
+      .filter((p) => !targetProposalId || p.proposalId === targetProposalId)
+      .filter((p) =>
+        !delegatedOnly
+          ? true
+          : Boolean(
+              delegationPolicyStore.findMatchingPolicy({
+                proposalType: p.proposalType,
+                confidenceScore: p.confidenceScore,
+                projectId: p.projectId,
+              }),
+            ),
+      );
     const synced: Array<{ proposalId: string; eventId: string; deliveryStatus: string }> = [];
     for (const proposal of pending.slice(0, 15)) {
       const evt = await knowledgeGateway.emitProposalSubmittedEvent(proposal);
@@ -885,7 +897,7 @@ async function startServer() {
         deliveryStatus: evt.deliveryStatus,
       });
     }
-    res.json({ ok: true, syncedCount: synced.length, synced });
+    res.json({ ok: true, delegatedOnly, syncedCount: synced.length, synced });
   });
 
   app.post('/api/integration/openbot/proposals/:proposalId/review', async (req, res) => {
@@ -1102,7 +1114,7 @@ async function startServer() {
     res.json({ ok: true, policies: delegationPolicyStore.listPolicies() });
   });
 
-  app.put('/api/integration/openbot/delegation-policies/:policyId', (req, res) => {
+  app.put('/api/integration/openbot/delegation-policies/:policyId', async (req, res) => {
     const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
     if (!auth.ok) {
       res.status(401).json({ error: auth.error, message: auth.message });
@@ -1124,7 +1136,31 @@ async function startServer() {
       actor,
       role,
     });
-    res.status(result.status).json(result.body);
+    // When a delegation policy is newly enabled, retroactively sweep matching pending_review
+    // proposals so already-waiting items are immediately verified and released by the delegated
+    // frontend bot instead of remaining stuck waiting for manual human click.
+    let autoSyncedPendingCount = 0;
+    if (result.status === 200 && req.body?.enabled === true) {
+      const pending = knowledgeGateway
+        .listAgentProposals({ status: 'pending_review', allowedPipelines: getAllowedPipelines(req) })
+        .filter((p) =>
+          Boolean(
+            delegationPolicyStore.findMatchingPolicy({
+              proposalType: p.proposalType,
+              confidenceScore: p.confidenceScore,
+              projectId: p.projectId,
+            }),
+          ),
+        );
+      for (const proposal of pending.slice(0, 15)) {
+        await knowledgeGateway.emitProposalSubmittedEvent(proposal).catch(() => undefined);
+        autoSyncedPendingCount += 1;
+      }
+    }
+    res.status(result.status).json({
+      ...result.body,
+      ...(autoSyncedPendingCount > 0 ? { autoSyncedPendingCount } : {}),
+    });
   });
 
   // ==================== CRO Operational Email Identity & Per-Project Whitelist ====================
