@@ -3855,6 +3855,14 @@ export class KnowledgeGateway {
           botId: 'string?',
         },
       },
+      {
+        name: 'get_project_progress',
+        source: 'NexPharma Live Workbench -> OpenBot PM Steward',
+        description: '供前端项目管理数字人实时拉取指定研发管线（或全管线）的最新进展：包含立项状态、提案审批结果、AI4S 计算作业、候选分子池、CRO 外协工单与领域事件流',
+        inputSchema: {
+          projectId: 'string?',
+        },
+      },
     ];
   }
 
@@ -4050,6 +4058,17 @@ export class KnowledgeGateway {
           required: ['proposalId', 'decision'],
         },
       },
+      {
+        name: 'get_project_progress',
+        description: '实时查询研发管线（如 PRJ-MTRJ-01）或全管线的最新真实进展（立项状态、提案审批记录、AI4S 作业、候选分子、CRO 派单与知识空间），禁止仅凭旧对话历史猜测项目状态',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选管线 ID，例如 PRJ-MTRJ-01；不传则返回全管线实时进展' },
+          },
+          required: [],
+        },
+      },
     ];
   }
 
@@ -4059,6 +4078,7 @@ export class KnowledgeGateway {
     actor: string;
     role: string;
     molecules?: MoleculeCandidate[];
+    projects?: ProjectInfo[];
     traceId?: string;
   }) {
     const { toolName, args, actor, role } = params;
@@ -4482,6 +4502,103 @@ export class KnowledgeGateway {
           nextStage: reviewedProposal
             ? this.resolveNextStageForProposal(reviewedProposal.proposalType)
             : undefined,
+        };
+        break;
+      }
+      case 'get_project_progress': {
+        const reqPid =
+          typeof args.projectId === 'string' && args.projectId.trim()
+            ? args.projectId.trim()
+            : '';
+        const projectPool =
+          Array.isArray(params.projects) && params.projects.length > 0 ? params.projects : PROJECTS;
+        const matchedProject = reqPid
+          ? projectPool.find((p) => p.id === reqPid || p.code === reqPid) ?? null
+          : null;
+        const targetPid = matchedProject?.id || reqPid;
+        const targetSpace = targetPid ? this.getSpaceByProjectOrSpaceId(targetPid) : null;
+        const projMolecules = targetPid
+          ? moleculePool.filter((m) => m.projectId === targetPid)
+          : moleculePool;
+        const projProposals = this.agentProposals.filter(
+          (p) => !targetPid || p.projectId === targetPid,
+        );
+        const projJobs = this.ai4sJobs.filter((j) => !targetPid || j.projectId === targetPid);
+        const projHandoffs = this.croHandoffs.filter(
+          (h) => !targetPid || h.projectId === targetPid,
+        );
+        const projEvents = this.domainEvents.filter(
+          (e) => !targetPid || e.projectId === targetPid,
+        );
+        const pendingProposals = projProposals.filter((p) => p.status === 'pending_review');
+        const approvedProposals = projProposals.filter((p) => p.status === 'approved');
+        const nextRecommendedAction =
+          pendingProposals.length > 0
+            ? `当前有 ${pendingProposals.length} 条待人工/受权核准提案（最新：${pendingProposals[0].proposalId} · ${pendingProposals[0].title}），可在对话区调用 review_agent_proposal 批准或点击 /?openProposal=${pendingProposals[0].proposalId} 核准。`
+            : projMolecules.length > 0
+              ? `管线 ${targetPid || '全管线'} 已正式立项生效，已有 ${projMolecules.length} 个候选分子、${projJobs.length} 个 AI4S 计算作业与 ${approvedProposals.length} 条已批准提案，正处于 AI 驱动闭环推进中。`
+              : `管线 ${targetPid || '全管线'} 已立项，待触发首轮 AI4S 分子生成。`;
+
+        result = {
+          queriedAt: formatNow(),
+          projectScope: targetPid || 'ALL',
+          projectInitiated: Boolean(matchedProject),
+          project: matchedProject,
+          allProjectIds: projectPool.map((p) => p.id),
+          space: targetSpace,
+          moleculesCount: projMolecules.length,
+          molecules: projMolecules.slice(0, 10).map((m) => ({
+            id: m.id,
+            name: m.name,
+            stage: m.stage,
+            status: m.status,
+            compositeScore: m.compositeScore,
+            ic50PredNm: m.ic50PredNm,
+            ic50WetNm: m.ic50WetNm,
+            wetLabStatusLabel: m.wetLabStatusLabel,
+          })),
+          proposalsSummary: {
+            total: projProposals.length,
+            pendingCount: pendingProposals.length,
+            approvedCount: approvedProposals.length,
+            rejectedCount: projProposals.filter((p) => p.status === 'rejected').length,
+          },
+          recentProposals: projProposals.slice(0, 8).map((p) => ({
+            proposalId: p.proposalId,
+            proposalType: p.proposalType,
+            status: p.status,
+            title: p.title,
+            botId: p.botId,
+            reviewedBy: p.reviewedBy,
+            reviewedAt: p.reviewedAt,
+            reviewPath: `/?openProposal=${encodeURIComponent(p.proposalId)}`,
+          })),
+          recentAi4sJobs: projJobs.slice(0, 5).map((j) => ({
+            jobId: j.jobId,
+            taskType: j.taskType,
+            engineName: j.engineName,
+            status: j.status,
+            moleculeIds: j.moleculeIds,
+            outputSummary: j.outputSummary,
+            completedAt: j.completedAt,
+          })),
+          recentCroHandoffs: projHandoffs.slice(0, 5).map((h) => ({
+            handoffId: h.handoffId,
+            taskId: h.taskId,
+            croPartner: h.croPartner,
+            status: h.status,
+            followUpCount: h.followUpCount,
+            dueDate: h.dueDate,
+          })),
+          recentEvents: projEvents.slice(0, 6).map((e) => ({
+            eventId: e.eventId,
+            eventType: e.eventType,
+            targetBotId: e.targetBotId,
+            deliveryStatus: e.deliveryStatus,
+            summary: e.summary,
+            createdAt: e.createdAt,
+          })),
+          nextRecommendedAction,
         };
         break;
       }
