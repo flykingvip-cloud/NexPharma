@@ -194,6 +194,8 @@ export class WorkbenchStore {
       leadScientist?: string;
       modalities?: Modality[];
       modelVersion?: string;
+      pmOwnerBotId?: string;
+      pmOwnerBotName?: string;
     },
     tppInput?: {
       maxIc50Nm?: number;
@@ -229,6 +231,8 @@ export class WorkbenchStore {
         Array.isArray(input.modalities) && input.modalities.length > 0
           ? input.modalities
           : ['small_molecule'],
+      ...(input.pmOwnerBotId ? { pmOwnerBotId: input.pmOwnerBotId } : {}),
+      ...(input.pmOwnerBotName ? { pmOwnerBotName: input.pmOwnerBotName } : {}),
     };
     const tppProfile: TppProfile = {
       projectId: cleanId,

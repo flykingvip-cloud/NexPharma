@@ -34,6 +34,8 @@ export interface ProjectInfo {
   modelVersion: string;
   leadScientist: string;
   modalities: Modality[];
+  pmOwnerBotId?: string;
+  pmOwnerBotName?: string;
 }
 
 export interface StageConfig {
