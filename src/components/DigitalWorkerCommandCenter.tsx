@@ -86,6 +86,23 @@ export interface WorkerTopologyEdge {
   active: boolean;
 }
 
+export interface DelegatedReviewPolicyItem {
+  policyId: string;
+  domainLabel: string;
+  delegatedBotId: string;
+  delegatedBotName: string;
+  proposalTypes: string[];
+  projectScope: string;
+  minConfidenceScore: number;
+  enabled: boolean;
+  grantorActor: string | null;
+  grantorRole: string | null;
+  grantedAt: string | null;
+  autoApprovedCount: number;
+  lastAutoApprovedAt: string | null;
+  description: string;
+}
+
 export interface WorkerTelemetrySnapshot {
   generatedAt: string;
   projectScope: string;
@@ -198,21 +215,25 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<WorkerTelemetrySnapshot | null>(null);
+  const [delegationPolicies, setDelegationPolicies] = useState<DelegatedReviewPolicyItem[]>([]);
+  const [togglingPolicyId, setTogglingPolicyId] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_medchem_designer');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const fetchTelemetry = useCallback(async () => {
     try {
       const scopeParam = scopeMode === 'ALL' ? 'ALL' : activeProjectId;
-      const res = await fetch(
-        `/api/integration/openbot/worker-telemetry?projectId=${encodeURIComponent(scopeParam)}`,
-        {
-          headers: {
-            'X-KB-Actor': encodeURIComponent(identity.actor),
-            'X-OpenBot-Role': encodeURIComponent(identity.role),
-          },
-        },
-      );
+      const headers = {
+        'X-KB-Actor': encodeURIComponent(identity.actor),
+        'X-OpenBot-Role': encodeURIComponent(identity.role),
+      };
+      const [res, polRes] = await Promise.all([
+        fetch(
+          `/api/integration/openbot/worker-telemetry?projectId=${encodeURIComponent(scopeParam)}`,
+          { headers },
+        ),
+        fetch('/api/integration/openbot/delegation-policies', { headers }),
+      ]);
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
         setError(body.message || `HTTP ${res.status}`);
@@ -220,6 +241,12 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       }
       const data = (await res.json()) as WorkerTelemetrySnapshot;
       setSnapshot(data);
+      if (polRes.ok) {
+        const polData = (await polRes.json()) as { policies?: DelegatedReviewPolicyItem[] };
+        if (Array.isArray(polData.policies)) {
+          setDelegationPolicies(polData.policies);
+        }
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '遥测服务连接失败');
@@ -227,6 +254,42 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       setLoading(false);
     }
   }, [scopeMode, activeProjectId, identity.actor, identity.role]);
+
+  const handleToggleDelegation = async (policy: DelegatedReviewPolicyItem) => {
+    setTogglingPolicyId(policy.policyId);
+    try {
+      const res = await fetch(
+        `/api/integration/openbot/delegation-policies/${encodeURIComponent(policy.policyId)}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-KB-Actor': encodeURIComponent(identity.actor),
+            'X-OpenBot-Role': encodeURIComponent(identity.role),
+          },
+          body: JSON.stringify({ enabled: !policy.enabled }),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        policy?: DelegatedReviewPolicyItem;
+        message?: string;
+      };
+      if (!res.ok) {
+        setError(body.message || `HTTP ${res.status}`);
+        return;
+      }
+      if (body.policy) {
+        setDelegationPolicies((prev) =>
+          prev.map((p) => (p.policyId === body.policy!.policyId ? body.policy! : p)),
+        );
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新授权策略失败');
+    } finally {
+      setTogglingPolicyId(null);
+    }
+  };
 
   useEffect(() => {
     void fetchTelemetry();
@@ -695,6 +758,84 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                   );
                 })}
             </svg>
+          </div>
+        </div>
+      )}
+
+      {/* Human-Authorized Delegated Auto-Review Control Panel */}
+      {delegationPolicies.length > 0 && (
+        <div className={`${cardClass} p-5 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className={`text-sm font-semibold flex items-center gap-2 ${titleTextClass}`}>
+                <UserCheck className="w-4 h-4 text-emerald-500" />
+                真人授权委托 · 前端方向数字人自动核准策略（全流程不中断）
+              </h2>
+              <p className={`text-xs ${subTextClass}`}>
+                开启对应方向授权后，研发平台数字人提交的待审提案将推送至前端负责该方向的数字人自动核准并流转下一阶段，全程写入 SHA-256 委托签章审计链，随时可一键撤销。
+              </p>
+            </div>
+            <span className={`font-mono text-[11px] ${subTextClass}`}>
+              已开启 {delegationPolicies.filter((p) => p.enabled).length} / {delegationPolicies.length} 个方向
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+            {delegationPolicies.map((pol) => {
+              const busy = togglingPolicyId === pol.policyId;
+              return (
+                <div
+                  key={pol.policyId}
+                  className={`p-3 rounded-lg border text-xs flex flex-col justify-between gap-2.5 ${
+                    pol.enabled
+                      ? bigScreen
+                        ? 'bg-emerald-950/30 border-emerald-500/40'
+                        : 'bg-emerald-50/50 border-emerald-200'
+                      : bigScreen
+                        ? 'bg-slate-950/60 border-slate-800'
+                        : 'bg-slate-50/60 border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className={`font-semibold ${titleTextClass}`}>{pol.domainLabel}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          pol.enabled
+                            ? 'bg-emerald-500/20 text-emerald-600'
+                            : 'bg-slate-200/70 text-slate-600'
+                        }`}
+                      >
+                        {pol.enabled ? '已授权自动' : '人工逐条'}
+                      </span>
+                    </div>
+                    <div className={`font-mono text-[10px] ${subTextClass}`}>
+                      受托数字人：{pol.delegatedBotName}
+                    </div>
+                    <div className={`font-mono text-[10px] ${subTextClass}`}>
+                      门槛：置信度 ≥ {Math.round(pol.minConfidenceScore * 100)}% · 已自动放行 {pol.autoApprovedCount} 次
+                    </div>
+                    {pol.enabled && pol.grantorActor && (
+                      <div className="text-[10px] text-emerald-600 font-medium">
+                        授权人：{pol.grantorActor}（{pol.grantorRole}）
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy || identity.role === 'QA 合规官' || identity.role === '外部 CRO'}
+                    onClick={() => void handleToggleDelegation(pol)}
+                    className={`w-full py-1.5 px-2.5 rounded-md font-medium text-[11px] transition-colors disabled:opacity-50 ${
+                      pol.enabled
+                        ? 'bg-slate-800 hover:bg-slate-700 text-white'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    }`}
+                  >
+                    {busy ? '更新中...' : pol.enabled ? '撤销自动核准授权' : '真人授权自动核准'}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

@@ -37,6 +37,7 @@ import {
   workerTelemetryRegistry,
   type WorkerTelemetryReportInput,
 } from './src/server/workerTelemetry.ts';
+import { delegationPolicyStore } from './src/server/delegationPolicyStore.ts';
 import {
   runCopilotChat,
   type CopilotWorkflowMode,
@@ -893,6 +894,9 @@ async function startServer() {
       return;
     }
     const reviewNote = typeof req.body?.reviewNote === 'string' ? req.body.reviewNote : undefined;
+    const delegatedBy = typeof req.body?.delegatedBy === 'string' ? req.body.delegatedBy.trim() : undefined;
+    const delegatedPolicyId =
+      typeof req.body?.delegatedPolicyId === 'string' ? req.body.delegatedPolicyId.trim() : undefined;
     const result = knowledgeGateway.reviewAgentProposal({
       proposalId: String(req.params.proposalId || '').trim(),
       decision,
@@ -900,7 +904,12 @@ async function startServer() {
       role,
       reviewNote,
       traceId,
+      delegatedBy,
+      delegatedPolicyId,
     });
+    if (result.status === 200 && decision === 'approve' && delegatedPolicyId) {
+      delegationPolicyStore.recordAutoApproval(delegatedPolicyId);
+    }
     if (result.status === 200 && result.body.proposal) {
       const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
       const audit = result.body.audit as { eventId?: string } | undefined;
@@ -1046,6 +1055,41 @@ async function startServer() {
       limit: Number.isFinite(limit) ? limit : undefined,
     });
     res.json(stats);
+  });
+
+  // ==================== Human-Authorized Delegated Auto-Review Policies ====================
+  app.get('/api/integration/openbot/delegation-policies', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    res.json({ ok: true, policies: delegationPolicyStore.listPolicies() });
+  });
+
+  app.put('/api/integration/openbot/delegation-policies/:policyId', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const actor = getActor(req);
+    const role = getRole(req);
+    const result = delegationPolicyStore.updatePolicy({
+      policyId: String(req.params.policyId || '').trim(),
+      enabled: req.body?.enabled === true,
+      minConfidenceScore:
+        typeof req.body?.minConfidenceScore === 'number' ? req.body.minConfidenceScore : undefined,
+      projectScope:
+        typeof req.body?.projectScope === 'string' ? req.body.projectScope : undefined,
+      delegatedBotId:
+        typeof req.body?.delegatedBotId === 'string' ? req.body.delegatedBotId : undefined,
+      delegatedBotName:
+        typeof req.body?.delegatedBotName === 'string' ? req.body.delegatedBotName : undefined,
+      actor,
+      role,
+    });
+    res.status(result.status).json(result.body);
   });
 
   // ==================== Digital Worker Command Center Telemetry ====================
