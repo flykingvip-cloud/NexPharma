@@ -36,8 +36,8 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
     {
       policyId: 'POL-SAR-DMTA',
       domainLabel: 'SAR 优化与模型重训方向',
-      delegatedBotId: 'bot_medchem_designer',
-      delegatedBotName: 'DMTA 与算力守护数字人',
+      delegatedBotId: 'agt-nexpharma-medchem-lead',
+      delegatedBotName: '药化研发助理（OpenBot 前端）',
       proposalTypes: ['sar_modification', 'retrain_trigger'],
       projectScope: 'ALL',
       minConfidenceScore: 0.85,
@@ -48,13 +48,13 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
       autoApprovedCount: 0,
       lastAutoApprovedAt: null,
       description:
-        '经药化/项目负责人授权后，置信度 ≥ 85% 的 SAR 结构优化与主动学习重训提案可由前端方向数字人自动核准放行至 FTO 专利核查阶段。',
+        '经药化/项目负责人授权后，置信度 ≥ 85% 的 SAR 结构优化与主动学习重训提案可由 OpenBot 前端「药化研发助理」自动核准放行至 FTO 专利核查阶段。',
     },
     {
       policyId: 'POL-CRO-DISPATCH',
       domainLabel: 'CRO 湿实验盲样派单方向',
-      delegatedBotId: 'daibai-steward',
-      delegatedBotName: '创新药项目管理 / 大白管家',
+      delegatedBotId: 'agt-nexpharma-cro-lead',
+      delegatedBotName: 'CRO 运营助理（OpenBot 前端）',
       proposalTypes: ['cro_dispatch_draft'],
       projectScope: 'ALL',
       minConfidenceScore: 0.85,
@@ -65,13 +65,13 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
       autoApprovedCount: 0,
       lastAutoApprovedAt: null,
       description:
-        '经项目负责人授权后，符合 TPP 与 SOP 门槛的 CRO 湿实验派单提案可自动核准并直接移交 CRO 外协协调数字人脱敏发单。',
+        '经项目负责人授权后，符合 TPP 与 SOP 门槛的 CRO 湿实验派单提案可由 OpenBot 前端「CRO 运营助理」核准并移交后台 CRO 外协协调数字人脱敏发单。',
     },
     {
       policyId: 'POL-FTO-IP',
       domainLabel: '专利 FTO 与 SOP 核查方向',
-      delegatedBotId: 'bot_fto_analyst',
-      delegatedBotName: '专利 FTO 与文献核查数字人',
+      delegatedBotId: 'agt-nexpharma-ip-lead',
+      delegatedBotName: 'IP/专利与注册助理（OpenBot 前端）',
       proposalTypes: ['fto_risk_review'],
       projectScope: 'ALL',
       minConfidenceScore: 0.85,
@@ -82,13 +82,13 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
       autoApprovedCount: 0,
       lastAutoApprovedAt: null,
       description:
-        '经 IP/项目负责人授权后，低风险且句级引用核验通过的 FTO 提案可自动核准并推进至 PCC 申报材料编撰阶段。',
+        '经 IP/项目负责人授权后，低风险且句级引用核验通过的 FTO 提案可由 OpenBot 前端「IP/专利与注册助理」自动核准并推进至 PCC 申报材料编撰阶段。',
     },
     {
       policyId: 'POL-PCC-DOSSIER',
       domainLabel: 'PCC 申报证据包方向',
-      delegatedBotId: 'bot_pcc_writer',
-      delegatedBotName: 'PCC 申报材料编撰数字人',
+      delegatedBotId: 'agt-nexpharma-ip-lead',
+      delegatedBotName: 'IP/专利与注册助理（OpenBot 前端）',
       proposalTypes: ['pcc_readiness_draft'],
       projectScope: 'ALL',
       minConfidenceScore: 0.9,
@@ -99,13 +99,13 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
       autoApprovedCount: 0,
       lastAutoApprovedAt: null,
       description:
-        '经项目负责人授权后，置信度 ≥ 90% 的 PCC 证据包草案可自动核准并送交 QA 合规巡检数字人执行冻结前只读核查。',
+        '经项目负责人授权后，置信度 ≥ 90% 的 PCC 证据包草案可由 OpenBot 前端「IP/专利与注册助理」自动核准并送交 QA 合规巡检数字人执行冻结前只读核查。',
     },
     {
       policyId: 'POL-PROJECT-INIT',
       domainLabel: '新管线对话立项方向（高风险）',
-      delegatedBotId: 'daibai-steward',
-      delegatedBotName: '创新药项目管理 / 大白管家',
+      delegatedBotId: 'agt-daniel-hhd-gmail-com-n1q8ve8f',
+      delegatedBotName: '创新药项目管理（OpenBot 前端总控）',
       proposalTypes: ['project_initiation'],
       projectScope: 'ALL',
       minConfidenceScore: 0.92,
@@ -116,7 +116,7 @@ function buildDefaultPolicies(): DelegatedReviewPolicy[] {
       autoApprovedCount: 0,
       lastAutoApprovedAt: null,
       description:
-        '默认保持真人逐条核准；若负责人显式授权，对话确认完备的新管线立项草案可自动建项、建库并点火 Round 1 AI4S。',
+        '默认保持真人逐条核准；若负责人显式授权，对话确认完备的新管线立项草案可由 OpenBot 前端总控「创新药项目管理」自动建项、建库并点火 Round 1 AI4S。',
     },
   ];
 }
@@ -143,7 +143,31 @@ export class DelegationPolicyStore {
         const raw = fs.readFileSync(this.storagePath, 'utf8');
         const parsed = JSON.parse(raw) as unknown;
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed as DelegatedReviewPolicy[];
+          const defaultsById = new Map(buildDefaultPolicies().map((p) => [p.policyId, p]));
+          const legacyBotIds = new Set([
+            'bot_medchem_designer',
+            'daibai-steward',
+            'bot_fto_analyst',
+            'bot_pcc_writer',
+          ]);
+          let migrated = false;
+          const normalized = (parsed as DelegatedReviewPolicy[]).map((item) => {
+            const def = defaultsById.get(item.policyId);
+            if (def && legacyBotIds.has(item.delegatedBotId)) {
+              migrated = true;
+              return {
+                ...item,
+                delegatedBotId: def.delegatedBotId,
+                delegatedBotName: def.delegatedBotName,
+                description: def.description,
+              };
+            }
+            return item;
+          });
+          if (migrated) {
+            this.persist(normalized);
+          }
+          return normalized;
         }
       }
     } catch {
