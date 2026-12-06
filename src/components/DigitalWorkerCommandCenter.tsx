@@ -20,6 +20,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { OpenBotIdentity } from '../services/knowledgeClient';
+import { CroCommGovernancePanel } from './CroCommGovernancePanel';
 
 export type WorkerExecutionState = 'executing' | 'awaiting_human' | 'standby' | 'error';
 
@@ -1172,6 +1173,12 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
           </div>
         </div>
       )}
+
+      <CroCommGovernancePanel
+        activeProjectId={activeProjectId}
+        identity={identity}
+        bigScreen={bigScreen}
+      />
 
       {loading && !snapshot && (
         <div className={`${cardClass} p-8 text-center text-xs ${subTextClass}`}>

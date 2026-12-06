@@ -464,7 +464,7 @@ test('liveAdapters normalize snake_case KnowledgeOS v2 payloads into camelCase w
 test('KnowledgeGateway exposes MCP JSON-RPC tool definitions and safe unconfigured live probe', async () => {
   const gw = new KnowledgeGateway(null);
   const rpcTools = gw.getMcpJsonRpcToolDefinitions();
-  assert.equal(rpcTools.length, 14);
+  assert.equal(rpcTools.length, 15);
   assert.ok(rpcTools.every((t) => t.inputSchema.type === 'object' && Array.isArray(t.inputSchema.required)));
 
   const probe = await gw.probeLiveUpstream('陈明远 博士');
@@ -854,7 +854,7 @@ test('OpenBot 5+5 digital worker catalog and 12-MCP permission matrix match Know
 
   assert.equal(ENTERPRISE_PUBLIC_WORKERS.length, 5);
   assert.equal(PERSONAL_COPILOT_TEMPLATES.length, 5);
-  assert.equal(MCP_PERMISSION_MATRIX.length, 14);
+  assert.equal(MCP_PERMISSION_MATRIX.length, 15);
   assert.deepEqual(matrixTools, registeredTools);
 
   // Every worker/template must only reference real registered MCP tools and enforce PRIVATE_VPC_ONLY
