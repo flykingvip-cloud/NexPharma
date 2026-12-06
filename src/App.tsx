@@ -535,7 +535,7 @@ export default function App() {
         }
       }
     },
-    [activeSpaceId, activeProjectId, identity],
+    [activeSpaceId, activeProjectId, identity, highlightedProposalId],
   );
 
   useEffect(() => {
@@ -2002,7 +2002,7 @@ export default function App() {
       {notice && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-[60] max-w-md px-4 py-3 rounded-lg text-xs font-medium shadow-lg border ${
+          className={`fixed bottom-5 right-5 z-[70] max-w-md px-4 py-3 rounded-lg text-xs font-medium shadow-lg border ${
             notice.tone === 'error'
               ? 'bg-rose-900 text-white border-rose-700'
               : 'bg-slate-900 text-white border-slate-700'
@@ -2140,6 +2140,13 @@ export default function App() {
             onOpenProposal={(pid) => {
               setHighlightedProposalId(pid);
               setAutomationOpen(true);
+              void knowledgeClient
+                .listAgentProposals(identity)
+                .then((res) => {
+                  setAgentProposals(res.proposals);
+                  setAutomationSummary(res.summary);
+                })
+                .catch(() => undefined);
             }}
             onSwitchProject={(pid) => {
               if (projects.some((p) => p.id === pid)) {

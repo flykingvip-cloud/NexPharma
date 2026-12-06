@@ -217,6 +217,8 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const [snapshot, setSnapshot] = useState<WorkerTelemetrySnapshot | null>(null);
   const [delegationPolicies, setDelegationPolicies] = useState<DelegatedReviewPolicyItem[]>([]);
   const [togglingPolicyId, setTogglingPolicyId] = useState<string | null>(null);
+  const [syncingPending, setSyncingPending] = useState<boolean>(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_medchem_designer');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -254,6 +256,40 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       setLoading(false);
     }
   }, [scopeMode, activeProjectId, identity.actor, identity.role]);
+
+  const handleSyncPendingToOpenBot = async (proposalId?: string) => {
+    setSyncingPending(true);
+    setSyncMessage(null);
+    try {
+      const res = await fetch('/api/integration/openbot/proposals/sync-pending', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-KB-Actor': encodeURIComponent(identity.actor),
+          'X-OpenBot-Role': encodeURIComponent(identity.role),
+        },
+        body: JSON.stringify(proposalId ? { proposalId } : {}),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        syncedCount?: number;
+        message?: string;
+      };
+      if (!res.ok) {
+        setError(body.message || `HTTP ${res.status}`);
+        return;
+      }
+      setSyncMessage(
+        `已向 OpenBot 前端数字人同步 ${body.syncedCount ?? 0} 条待审提案（已开启自动核准的方向将自动放行）`,
+      );
+      window.setTimeout(() => {
+        void fetchTelemetry();
+      }, 1200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '同步待审提案失败');
+    } finally {
+      setSyncingPending(false);
+    }
+  };
 
   const handleToggleDelegation = async (policy: DelegatedReviewPolicyItem) => {
     setTogglingPolicyId(policy.policyId);
@@ -427,6 +463,16 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
 
           <button
             type="button"
+            disabled={syncingPending}
+            onClick={() => void handleSyncPendingToOpenBot()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {syncingPending ? '同步中...' : '同步待审给前端数字人'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setBigScreen((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium"
           >
@@ -449,6 +495,11 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       {error && (
         <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
           遥测加载提示：{error}
+        </div>
+      )}
+      {syncMessage && (
+        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+          {syncMessage}
         </div>
       )}
 

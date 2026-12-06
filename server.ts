@@ -860,6 +860,33 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
+  // Re-push all (or a specific) pending_review proposals to OpenBot frontend digital workers
+  // so no pending approval node is ever stuck without reaching the frontend PM bot.
+  app.post('/api/integration/openbot/proposals/sync-pending', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const targetProposalId =
+      typeof req.body?.proposalId === 'string' && req.body.proposalId.trim()
+        ? req.body.proposalId.trim()
+        : undefined;
+    const pending = knowledgeGateway
+      .listAgentProposals({ status: 'pending_review', allowedPipelines: getAllowedPipelines(req) })
+      .filter((p) => !targetProposalId || p.proposalId === targetProposalId);
+    const synced: Array<{ proposalId: string; eventId: string; deliveryStatus: string }> = [];
+    for (const proposal of pending.slice(0, 15)) {
+      const evt = await knowledgeGateway.emitProposalSubmittedEvent(proposal);
+      synced.push({
+        proposalId: proposal.proposalId,
+        eventId: evt.eventId,
+        deliveryStatus: evt.deliveryStatus,
+      });
+    }
+    res.json({ ok: true, syncedCount: synced.length, synced });
+  });
+
   app.post('/api/integration/openbot/proposals/:proposalId/review', async (req, res) => {
     const actor = getActor(req);
     const role = getRole(req);
