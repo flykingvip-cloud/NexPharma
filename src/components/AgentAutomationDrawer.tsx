@@ -35,6 +35,7 @@ interface AgentAutomationDrawerProps {
   ai4sJobs: Ai4sComputeJob[];
   domainEvents: NexPharmaDomainEvent[];
   summary: AutomationSummary | null;
+  highlightedProposalId?: string | null;
   onClose: () => void;
   onInspectMolecule: (moleculeId: string) => void;
   onReviewProposal: (
@@ -48,6 +49,7 @@ interface AgentAutomationDrawerProps {
 }
 
 const PROPOSAL_TYPE_LABELS: Record<AgentProposalType, string> = {
+  project_initiation: '新管线立项草案',
   cro_dispatch_draft: 'CRO 派单草案',
   sar_modification: 'SAR 结构优化建议',
   fto_risk_review: '专利 FTO 风险复核',
@@ -81,6 +83,7 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
   ai4sJobs,
   domainEvents,
   summary,
+  highlightedProposalId,
   onClose,
   onInspectMolecule,
   onReviewProposal,
@@ -115,11 +118,15 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
 
   const sortedProposals = useMemo(() => {
     return [...proposals].sort((a, b) => {
+      if (highlightedProposalId) {
+        if (a.proposalId === highlightedProposalId && b.proposalId !== highlightedProposalId) return -1;
+        if (b.proposalId === highlightedProposalId && a.proposalId !== highlightedProposalId) return 1;
+      }
       if (a.status === 'pending_review' && b.status !== 'pending_review') return -1;
       if (a.status !== 'pending_review' && b.status === 'pending_review') return 1;
       return b.createdAt.localeCompare(a.createdAt);
     });
-  }, [proposals]);
+  }, [proposals, highlightedProposalId]);
 
   const pendingCount = useMemo(
     () => proposals.filter((p) => p.status === 'pending_review').length,
@@ -317,13 +324,20 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
                 sortedProposals.map((proposal) => {
                   const isPending = proposal.status === 'pending_review';
                   const isBusy = reviewingId === proposal.proposalId;
+                  const isHighlighted = highlightedProposalId === proposal.proposalId;
+                  const initPayload =
+                    proposal.proposalType === 'project_initiation'
+                      ? (proposal.actionPayload as Record<string, unknown>)
+                      : null;
                   return (
                     <div
                       key={proposal.proposalId}
                       className={`p-4 rounded-lg border text-xs space-y-3 ${
-                        isPending
-                          ? 'bg-white border-slate-200'
-                          : 'bg-slate-50/70 border-slate-200/80'
+                        isHighlighted
+                          ? 'bg-sky-50/50 border-sky-400 ring-2 ring-sky-500/30'
+                          : isPending
+                            ? 'bg-white border-slate-200'
+                            : 'bg-slate-50/70 border-slate-200/80'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -363,6 +377,34 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
                       </div>
 
                       <p className="text-slate-700 leading-relaxed">{proposal.rationale}</p>
+
+                      {initPayload && (
+                        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 p-3 rounded-md bg-slate-50 border border-slate-200/80 text-[11px]">
+                          <div>
+                            <span className="text-slate-500">管线 ID / 空间：</span>
+                            <span className="font-mono font-semibold text-slate-900">
+                              {proposal.projectId} / {proposal.spaceId}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">核心靶点：</span>
+                            <span className="font-semibold text-slate-900">
+                              {String(initPayload.target || '-')}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">适应症：</span>
+                            <span className="text-slate-800">{String(initPayload.indication || '-')}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">TPP 门槛：</span>
+                            <span className="font-mono text-slate-800">
+                              IC50 ≤ {String(initPayload.tppIc50MaxNm ?? 15)} nM · hERG ≥{' '}
+                              {String(initPayload.tppHergMinUm ?? 30)} μM
+                            </span>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Molecules & Citations */}
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
@@ -432,7 +474,11 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
                                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-slate-900 hover:bg-slate-800 text-white font-medium disabled:opacity-50"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                                {isBusy ? '执行中...' : '一键复核通过并执行'}
+                                {isBusy
+                                  ? '执行中...'
+                                  : proposal.proposalType === 'project_initiation'
+                                    ? '批准立项并启动项目'
+                                    : '一键复核通过并执行'}
                               </button>
                             </div>
                           </div>

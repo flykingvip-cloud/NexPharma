@@ -241,7 +241,15 @@ export default function App() {
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState<boolean>(false);
   const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
-  const [automationOpen, setAutomationOpen] = useState<boolean>(false);
+  const [automationOpen, setAutomationOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return Boolean(params.get('openProposal') || params.get('drawer') === 'automation');
+  });
+  const [highlightedProposalId, setHighlightedProposalId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('openProposal')?.trim() || null;
+  });
   const [assayImportOpen, setAssayImportOpen] = useState<boolean>(false);
   const [pccReportOpen, setPccReportOpen] = useState<boolean>(false);
   const [freezeModalOpen, setFreezeModalOpen] = useState<boolean>(false);
@@ -1628,6 +1636,25 @@ export default function App() {
         tag: proposal.proposalType === 'fto_risk_review' ? '风险提示' : '修饰建议',
         content: String(payload.annotationContent || proposal.rationale),
       });
+    } else if (proposal.proposalType === 'project_initiation') {
+      try {
+        const prjRes = await fetch('/api/workbench/projects');
+        if (prjRes.ok) {
+          const data = (await prjRes.json()) as { projects?: ProjectInfo[] };
+          if (Array.isArray(data.projects) && data.projects.length > 0) {
+            setProjects(data.projects);
+          }
+        }
+      } catch {
+        // Non-blocking refresh
+      }
+      setActiveProjectId(proposal.projectId);
+      setActiveView('overview');
+      setHighlightedProposalId(null);
+      setAutomationOpen(false);
+      showNotice(
+        `已批准立项 ${proposal.projectId}！已自动建项、开通 KnowledgeOS 隔离空间 ${proposal.spaceId} 并交接 DMTA 守护数字人启动研发闭环`,
+      );
     } else if (proposal.proposalType === 'pcc_readiness_draft') {
       setAutomationOpen(false);
       setPccReportOpen(true);
@@ -2279,7 +2306,11 @@ export default function App() {
         ai4sJobs={ai4sJobs}
         domainEvents={domainEvents}
         summary={automationSummary}
-        onClose={() => setAutomationOpen(false)}
+        highlightedProposalId={highlightedProposalId}
+        onClose={() => {
+          setAutomationOpen(false);
+          setHighlightedProposalId(null);
+        }}
         onInspectMolecule={handleInspectMolecule}
         onReviewProposal={handleReviewAgentProposal}
         onSubmitAi4sJob={handleSubmitAi4sJob}

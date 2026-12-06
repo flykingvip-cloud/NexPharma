@@ -2272,7 +2272,9 @@ export class KnowledgeGateway {
     if (filter?.projectId) {
       const space = this.getSpaceByProjectOrSpaceId(filter.projectId);
       const pid = space?.projectId ?? filter.projectId;
-      items = items.filter((p) => p.projectId === pid);
+      // Always surface project_initiation proposals so newly proposed pipelines are visible
+      // for human confirmation before they exist in the active project switcher.
+      items = items.filter((p) => p.projectId === pid || p.proposalType === 'project_initiation');
     }
     if (filter?.status) {
       items = items.filter((p) => p.status === filter.status);
@@ -4344,11 +4346,14 @@ export class KnowledgeGateway {
         result = {
           ...propRes.body,
           requiresHumanConfirmation: true,
+          reviewPath: submittedProposal
+            ? `/?openProposal=${encodeURIComponent(submittedProposal.proposalId)}`
+            : '/?drawer=automation',
           confirmationEndpoint: submittedProposal
             ? `/api/integration/openbot/proposals/${submittedProposal.proposalId}/review`
             : undefined,
           nextStepHint:
-            '立项草案已提交至灵犀药枢提案收件箱并推送待确认通知。用户确认批准后将自动建项、开通 KnowledgeOS 隔离知识空间、归档 [PH-INI] 立项任务书并交接 DMTA 守护数字人启动自动化研发闭环。',
+            '立项草案已提交至灵犀药枢提案收件箱并推送待确认通知。请向用户提供 reviewUrl / 核准链接，用户点击进入并批准后将自动建项、开通 KnowledgeOS 隔离知识空间、归档 [PH-INI] 立项任务书并交接 DMTA 守护数字人启动自动化研发闭环。',
         };
         break;
       }
