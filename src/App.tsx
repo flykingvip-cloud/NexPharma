@@ -1638,11 +1638,25 @@ export default function App() {
       });
     } else if (proposal.proposalType === 'project_initiation') {
       try {
-        const prjRes = await fetch('/api/workbench/projects');
-        if (prjRes.ok) {
-          const data = (await prjRes.json()) as { projects?: ProjectInfo[] };
-          if (Array.isArray(data.projects) && data.projects.length > 0) {
-            setProjects(data.projects);
+        const stateRes = await fetch('/api/nexpharma/state');
+        if (stateRes.ok) {
+          const snap = (await stateRes.json()) as {
+            projects?: ProjectInfo[];
+            molecules?: MoleculeCandidate[];
+            tppProfiles?: Record<string, TppProfile>;
+            dmtaRounds?: DmtaRoundStat[];
+          };
+          if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+            setProjects(snap.projects);
+          }
+          if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
+            setMolecules(snap.molecules);
+          }
+          if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
+            setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
+          }
+          if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
+            setDmtaRounds(snap.dmtaRounds);
           }
         }
       } catch {
@@ -1653,7 +1667,7 @@ export default function App() {
       setHighlightedProposalId(null);
       setAutomationOpen(false);
       showNotice(
-        `已批准立项 ${proposal.projectId}！已自动建项、开通 KnowledgeOS 隔离空间 ${proposal.spaceId} 并交接 DMTA 守护数字人启动研发闭环`,
+        `已批准立项 ${proposal.projectId}！已自动建项、生成 Round 1 首批 AI4S 候选分子、开通 KnowledgeOS 隔离空间 ${proposal.spaceId} 并交接 DMTA 守护数字人启动研发闭环`,
       );
     } else if (proposal.proposalType === 'pcc_readiness_draft') {
       setAutomationOpen(false);

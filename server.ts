@@ -900,12 +900,16 @@ async function startServer() {
     if (result.status === 200 && result.body.proposal) {
       const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
       const audit = result.body.audit as { eventId?: string } | undefined;
+      // Preserve the proposal's original traceId so the 6-stage Pipeline State Machine tracks
+      // initiation -> approval -> AI4S Round 1 kickoff -> DMTA in one continuous lineage.
+      const effectiveTraceId = proposal.traceId || traceId;
 
       // When a conversational project_initiation proposal is approved by the user,
-      // automatically provision the project in WorkbenchStore + KnowledgeOS isolated space
-      // before archiving the [PH-INI-*] charter and waking bot_medchem_designer for DMTA R1!
+      // automatically provision the project in WorkbenchStore + seed Round 1 AI4S candidates +
+      // provision KnowledgeOS space + submit AI4S molecule_generation job + draft Round 1 proposal!
       let createdProject: Record<string, unknown> | undefined;
       let createdSpace: Record<string, unknown> | undefined;
+      let round1Ignition: Record<string, unknown> | undefined;
       if (decision === 'approve' && proposal.proposalType === 'project_initiation') {
         const p = proposal.actionPayload ?? {};
         const modalityRaw = p.modality === 'peptide' ? 'peptide' : 'small_molecule';
@@ -930,9 +934,64 @@ async function startServer() {
           project: projRes.project,
           actor,
           role,
-          traceId: traceId || proposal.traceId,
+          traceId: effectiveTraceId,
         });
         createdSpace = spaceRes as unknown as Record<string, unknown>;
+
+        const seeded = workbenchStore.seedInitialRoundMoleculesForProject(
+          projRes.project,
+          projRes.tppProfile,
+        );
+        const seededIds = seeded.molecules.map((m) => m.id);
+        if (proposal.moleculeIds.length === 0 && seededIds.length > 0) {
+          proposal.moleculeIds = seededIds;
+        }
+        const ai4sRes = await knowledgeGateway.submitAi4sJob({
+          projectId: projRes.project.id,
+          taskType: 'molecule_generation',
+          moleculeIds: seededIds,
+          requestedBy: 'DMTA 与算力守护数字人',
+          role: 'OpenBot 数字人',
+          requestedByBotId: 'bot_medchem_designer',
+          traceId: effectiveTraceId,
+        });
+        const topMol = seeded.molecules[0];
+        const ai4sJob = (ai4sRes.body as { job?: { jobId?: string; engineName?: string; modelVersion?: string } }).job;
+        let round1Proposal: Record<string, unknown> | undefined;
+        if (topMol) {
+          const r1PropRes = knowledgeGateway.submitAgentProposal({
+            projectId: projRes.project.id,
+            proposalType: 'cro_dispatch_draft',
+            botId: 'bot_medchem_designer',
+            botName: 'DMTA 与算力守护数字人',
+            moleculeIds: seededIds,
+            title: `Round 1 冷启动派单建议：${topMol.id} 等 ${seededIds.length} 个 AI4S 首轮分子进入体外生化/ADMET 验证`,
+            rationale: `立项批准后已自动完成 AI4S 首轮定向生成作业 ${ai4sJob?.jobId ?? 'AI4S-R1'}（${ai4sJob?.engineName ?? 'MolGen-PocketDiff'}），筛选出 ${seededIds.join('、')} 共 ${seededIds.length} 个满足 TPP 初筛门槛（${topMol.sarDeltaSummary}）的候选分子。建议科学家复核后一键派发首轮体外活性与微粒体稳定性湿实验。`,
+            confidenceScore: 0.92,
+            citations: [ai4sJob?.jobId ?? 'AI4S-R1', spaceRes.space.spaceId],
+            actionPayload: {
+              moleculeIds: seededIds,
+              taskType: '体外生化/细胞测定',
+              croPartner: '内部肿瘤细胞学与生化平台',
+              sampleAmountMg: 10,
+              priority: '高',
+            },
+            riskTier: 'gxp_human_gate',
+            traceId: effectiveTraceId,
+          });
+          if (r1PropRes.status === 201 && r1PropRes.body.proposal) {
+            round1Proposal = r1PropRes.body.proposal as Record<string, unknown>;
+            await knowledgeGateway.emitProposalSubmittedEvent(
+              r1PropRes.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord,
+            );
+          }
+        }
+        round1Ignition = {
+          moleculesCreated: seeded.created,
+          moleculeIds: seededIds,
+          ai4sJobId: ai4sJob?.jobId,
+          round1ProposalId: round1Proposal?.proposalId,
+        };
       }
 
       const [followUpEvent, learningSync] = await Promise.all([
@@ -942,7 +1001,7 @@ async function startServer() {
           actor,
           role,
           reviewNote,
-          traceId,
+          traceId: effectiveTraceId,
         }),
         knowledgeGateway.recordProposalLearningFeedback({
           proposal,
@@ -951,7 +1010,7 @@ async function startServer() {
           role,
           reviewNote,
           auditEventId: audit?.eventId,
-          traceId,
+          traceId: effectiveTraceId,
           molecules: workbenchStore.getState().molecules,
         }),
       ]);
@@ -959,6 +1018,7 @@ async function startServer() {
         ...result.body,
         ...(createdProject ? { createdProject } : {}),
         ...(createdSpace ? { createdSpace } : {}),
+        ...(round1Ignition ? { round1Ignition } : {}),
         followUpEvent,
         learningSync,
       });
@@ -1411,6 +1471,88 @@ async function startServer() {
   }
   app.get('/api/workbench/projects', (_req, res) => {
     res.json({ projects: workbenchStore.getState().projects });
+  });
+
+  app.post('/api/workbench/projects/:projectId/kickoff-round1', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const projectId = String(req.params.projectId || '').trim();
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    if (!project) {
+      res.status(404).json({ error: 'PROJECT_NOT_FOUND', message: `未找到管线 ${projectId}` });
+      return;
+    }
+    const actor = getActor(req);
+    const role = getRole(req);
+    const existingProp = knowledgeGateway
+      .listAgentProposals({ projectId })
+      .find((p) => p.proposalType === 'project_initiation');
+    const traceId = getTraceId(req) || existingProp?.traceId;
+    const spaceRes = await knowledgeGateway.ensureSpaceForProject({
+      project,
+      actor,
+      role,
+      traceId,
+    });
+    const seeded = workbenchStore.seedInitialRoundMoleculesForProject(
+      project,
+      state.tppProfiles[project.id],
+    );
+    const seededIds = seeded.molecules.map((m) => m.id);
+    const ai4sRes = await knowledgeGateway.submitAi4sJob({
+      projectId: project.id,
+      taskType: 'molecule_generation',
+      moleculeIds: seededIds,
+      requestedBy: 'DMTA 与算力守护数字人',
+      role: 'OpenBot 数字人',
+      requestedByBotId: 'bot_medchem_designer',
+      traceId,
+    });
+    const topMol = seeded.molecules[0];
+    const ai4sJob = (ai4sRes.body as { job?: { jobId?: string; engineName?: string } }).job;
+    let round1Proposal: Record<string, unknown> | undefined;
+    if (topMol) {
+      const r1PropRes = knowledgeGateway.submitAgentProposal({
+        projectId: project.id,
+        proposalType: 'cro_dispatch_draft',
+        botId: 'bot_medchem_designer',
+        botName: 'DMTA 与算力守护数字人',
+        moleculeIds: seededIds,
+        title: `Round 1 冷启动派单建议：${topMol.id} 等 ${seededIds.length} 个 AI4S 首轮分子进入体外生化/ADMET 验证`,
+        rationale: `已自动完成 AI4S 首轮定向生成作业 ${ai4sJob?.jobId ?? 'AI4S-R1'}（${ai4sJob?.engineName ?? 'MolGen-PocketDiff'}），筛选出 ${seededIds.join('、')} 共 ${seededIds.length} 个候选分子（${topMol.sarDeltaSummary}）。建议科学家复核后一键派发首轮体外验证湿实验。`,
+        confidenceScore: 0.92,
+        citations: [ai4sJob?.jobId ?? 'AI4S-R1', spaceRes.space.spaceId],
+        actionPayload: {
+          moleculeIds: seededIds,
+          taskType: '体外生化/细胞测定',
+          croPartner: '内部肿瘤细胞学与生化平台',
+          sampleAmountMg: 10,
+          priority: '高',
+        },
+        riskTier: 'gxp_human_gate',
+        traceId,
+      });
+      if (r1PropRes.status === 201 && r1PropRes.body.proposal) {
+        round1Proposal = r1PropRes.body.proposal as Record<string, unknown>;
+        await knowledgeGateway.emitProposalSubmittedEvent(
+          r1PropRes.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord,
+        );
+      }
+    }
+    res.status(201).json({
+      ok: true,
+      projectId: project.id,
+      spaceId: spaceRes.space.spaceId,
+      traceId,
+      moleculesCreated: seeded.created,
+      moleculeIds: seededIds,
+      ai4sJob,
+      round1Proposal,
+    });
   });
 
   // Health & Gateway status
