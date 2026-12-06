@@ -173,7 +173,7 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/35"
+      className="fixed inset-0 z-[60] flex justify-end bg-slate-900/35"
       role="dialog"
       aria-modal="true"
       aria-label="OpenBot 数字人协作与全自动底座中心"
