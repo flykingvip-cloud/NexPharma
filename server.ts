@@ -2455,6 +2455,7 @@ async function startServer() {
       actor,
       role,
       molecules,
+      projects: workbenchStore.getState().projects,
       traceId,
     });
     res.status(result.status).json(result.body);
@@ -2587,6 +2588,7 @@ async function startServer() {
         actor,
         role,
         molecules,
+        projects: workbenchStore.getState().projects,
         traceId,
       });
       if (invokeRes.status !== 200) {

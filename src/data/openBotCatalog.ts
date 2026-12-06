@@ -417,6 +417,16 @@ export const MCP_PERMISSION_MATRIX: McpPermissionMatrixRow[] = [
     qaReadOnly: 'deny_403',
     externalCro: 'deny_403',
   },
+  {
+    toolName: 'get_project_progress',
+    category: '证据检索',
+    publicCroBot: 'deny_403',
+    publicDmtaFtoBot: 'allow',
+    scientistCopilot: 'allow',
+    pmCopilot: 'allow',
+    qaReadOnly: 'read_only',
+    externalCro: 'deny_403',
+  },
 ];
 
 export function buildOpenBotAgentManifest(
