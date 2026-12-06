@@ -936,6 +936,8 @@ async function startServer() {
             mechanism: typeof p.mechanism === 'string' ? p.mechanism : undefined,
             leadScientist: typeof p.leadScientist === 'string' && p.leadScientist.trim() ? p.leadScientist : actor,
             modalities: [modalityRaw],
+            pmOwnerBotId: proposal.botId,
+            pmOwnerBotName: proposal.botName,
           },
           {
             maxIc50Nm: typeof p.tppIc50MaxNm === 'number' ? p.tppIc50MaxNm : undefined,
@@ -1007,6 +1009,9 @@ async function startServer() {
         };
       }
 
+      const projectRecord = workbenchStore
+        .getState()
+        .projects.find((pr) => pr.id === proposal.projectId);
       const [followUpEvent, learningSync] = await Promise.all([
         knowledgeGateway.emitProposalReviewedEvent({
           proposal,
@@ -1015,6 +1020,8 @@ async function startServer() {
           role,
           reviewNote,
           traceId: effectiveTraceId,
+          reviewedVia: delegatedBy ? 'delegated_auto' : 'nexpharma_web_ui',
+          pmOwnerBotId: projectRecord?.pmOwnerBotId || proposal.botId,
         }),
         knowledgeGateway.recordProposalLearningFeedback({
           proposal,

@@ -1577,7 +1577,8 @@ export class KnowledgeGateway {
       toolName === 'report_cro_bot_followup' ||
       toolName === 'submit_agent_proposal' ||
       toolName === 'submit_ai4s_compute_job' ||
-      toolName === 'propose_project_initiation'
+      toolName === 'propose_project_initiation' ||
+      toolName === 'review_agent_proposal'
     );
   }
 
@@ -2617,6 +2618,8 @@ export class KnowledgeGateway {
     role: string;
     reviewNote?: string;
     traceId?: string;
+    reviewedVia?: 'nexpharma_web_ui' | 'openbot_chat_mcp' | 'delegated_auto';
+    pmOwnerBotId?: string;
   }): Promise<NexPharmaDomainEvent> {
     const { proposal, decision, actor, role } = params;
     const reviewNote = params.reviewNote?.trim() || proposal.reviewNote || '';
@@ -2625,6 +2628,8 @@ export class KnowledgeGateway {
       decision === 'approve'
         ? { botId: nextStage.botId, botName: nextStage.botName }
         : { botId: proposal.botId, botName: proposal.botName };
+    const reviewedVia = params.reviewedVia ?? 'nexpharma_web_ui';
+    const pmOwnerBotId = params.pmOwnerBotId?.trim() || proposal.botId || 'daibai-steward';
     return await this.emitDomainEvent({
       eventType: decision === 'approve' ? 'AGENT_PROPOSAL_APPROVED' : 'AGENT_PROPOSAL_REJECTED',
       projectId: proposal.projectId,
@@ -2639,6 +2644,8 @@ export class KnowledgeGateway {
         decision,
         reviewedBy: actor,
         reviewNote,
+        reviewedVia,
+        pmOwnerBotId,
         originBotId: proposal.botId,
         nextTargetBotId: targetBotOverride.botId,
         nextStage: decision === 'approve' ? nextStage.nextStage : 'proposal_revision',
@@ -3836,6 +3843,18 @@ export class KnowledgeGateway {
           botId: 'string?',
         },
       },
+      {
+        name: 'review_agent_proposal',
+        source: 'OpenBot Frontend PM Steward -> NexPharma',
+        description: '供前端项目管理数字人在获得真人决策确认后，直接向灵犀药枢下发批准或驳回指令，自动沉淀知识库胶囊并驱动研发平台数字人推进下一阶段',
+        inputSchema: {
+          proposalId: 'string',
+          decision: 'approve | reject',
+          reviewNote: 'string?',
+          delegatedBy: 'string?',
+          botId: 'string?',
+        },
+      },
     ];
   }
 
@@ -4014,6 +4033,21 @@ export class KnowledgeGateway {
             botId: { type: 'string', description: '发起立项的数字人 ID（默认 daibai-steward）' },
           },
           required: ['projectId', 'name', 'target', 'indication', 'rationale'],
+        },
+      },
+      {
+        name: 'review_agent_proposal',
+        description: '供 OpenBot 前端数字人在获得真人明确确认或授权委托后，直接对灵犀药枢待审提案执行批准（approve）或驳回（reject）并触发下一步研发任务流转',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            proposalId: { type: 'string', description: '待审提案 ID，例如 PROP-2026-036' },
+            decision: { type: 'string', enum: ['approve', 'reject'], description: '核准结论：approve 或 reject' },
+            reviewNote: { type: 'string', description: '核准/驳回批注与下一步指示' },
+            delegatedBy: { type: 'string', description: '可选：真人授权人姓名' },
+            botId: { type: 'string', description: '发起审核指令的前端数字人 ID' },
+          },
+          required: ['proposalId', 'decision'],
         },
       },
     ];
@@ -4377,6 +4411,77 @@ export class KnowledgeGateway {
             : undefined,
           nextStepHint:
             '立项草案已提交至灵犀药枢提案收件箱并推送待确认通知。请向用户提供 reviewUrl / 核准链接，用户点击进入并批准后将自动建项、开通 KnowledgeOS 隔离知识空间、归档 [PH-INI] 立项任务书并交接 DMTA 守护数字人启动自动化研发闭环。',
+        };
+        break;
+      }
+      case 'review_agent_proposal': {
+        const botId =
+          typeof args.botId === 'string' && args.botId.trim() ? args.botId.trim() : 'daibai-steward';
+        if (botId === this.croBotId) {
+          return {
+            status: 403,
+            body: {
+              error: 'CRO_BOT_REVIEW_FORBIDDEN',
+              message: 'CRO 外协协调数字人禁止执行提案核准审批。',
+            },
+          };
+        }
+        const proposalId = typeof args.proposalId === 'string' ? args.proposalId.trim() : '';
+        const decision = args.decision === 'reject' ? 'reject' : args.decision === 'approve' ? 'approve' : '';
+        if (!proposalId || !decision) {
+          return {
+            status: 400,
+            body: {
+              error: 'INVALID_REVIEW_ARGS',
+              message: 'proposalId 与 decision (approve|reject) 均为必填项。',
+            },
+          };
+        }
+        const reviewNote = typeof args.reviewNote === 'string' ? args.reviewNote.trim() : undefined;
+        const delegatedBy = typeof args.delegatedBy === 'string' ? args.delegatedBy.trim() : undefined;
+        const revRes = this.reviewAgentProposal({
+          proposalId,
+          decision,
+          actor,
+          role,
+          reviewNote,
+          traceId: params.traceId,
+          delegatedBy,
+        });
+        if (revRes.status >= 400) {
+          return { status: revRes.status, body: revRes.body };
+        }
+        const reviewedProposal = revRes.body.proposal as AgentProposalRecord | undefined;
+        const revAudit = revRes.body.audit as { eventId?: string } | undefined;
+        if (reviewedProposal) {
+          const effTrace = reviewedProposal.traceId || params.traceId;
+          void this.emitProposalReviewedEvent({
+            proposal: reviewedProposal,
+            decision,
+            actor,
+            role,
+            reviewNote,
+            traceId: effTrace,
+            reviewedVia: 'openbot_chat_mcp',
+            pmOwnerBotId: botId,
+          }).catch(() => undefined);
+          void this.recordProposalLearningFeedback({
+            proposal: reviewedProposal,
+            decision,
+            actor,
+            role,
+            reviewNote,
+            auditEventId: revAudit?.eventId,
+            traceId: effTrace,
+            molecules: moleculePool,
+          }).catch(() => undefined);
+        }
+        result = {
+          ...revRes.body,
+          reviewedVia: 'openbot_chat_mcp',
+          nextStage: reviewedProposal
+            ? this.resolveNextStageForProposal(reviewedProposal.proposalType)
+            : undefined,
         };
         break;
       }
