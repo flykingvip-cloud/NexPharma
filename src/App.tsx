@@ -81,12 +81,14 @@ import { AgentAutomationDrawer } from './components/AgentAutomationDrawer';
 import { AssayImportModal } from './components/AssayImportModal';
 import { PccReportModal } from './components/PccReportModal';
 import { CroPortalView } from './components/CroPortalView';
+import { DigitalWorkerCommandCenter } from './components/DigitalWorkerCommandCenter';
 
 const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'overview', label: '管线全景' },
   { id: 'candidates', label: '候选分子池' },
   { id: 'evidence', label: '分子证据舱' },
   { id: 'dmta', label: 'DMTA 演化' },
+  { id: 'command', label: '数字人指挥台' },
   { id: 'architecture', label: '系统架构' },
 ];
 
@@ -2127,6 +2129,23 @@ export default function App() {
             initialFocusedMoleculeId={activeMolecule?.id ?? null}
             onInspectMolecule={handleInspectMolecule}
             onTriggerRetrain={handleTriggerRetrain}
+          />
+        )}
+
+        {activeView === 'command' && (
+          <DigitalWorkerCommandCenter
+            activeProjectId={activeProject.id}
+            activeProjectName={activeProject.name}
+            identity={identity}
+            onOpenProposal={(pid) => {
+              setHighlightedProposalId(pid);
+              setAutomationOpen(true);
+            }}
+            onSwitchProject={(pid) => {
+              if (projects.some((p) => p.id === pid)) {
+                handleProjectChange(pid);
+              }
+            }}
           />
         )}
 

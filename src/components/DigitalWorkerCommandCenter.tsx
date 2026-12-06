@@ -1,0 +1,991 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowRight,
+  Bot,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  ExternalLink,
+  FileText,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+  Users,
+} from 'lucide-react';
+import type { OpenBotIdentity } from '../services/knowledgeClient';
+
+export type WorkerExecutionState = 'executing' | 'awaiting_human' | 'standby' | 'error';
+
+export interface WorkerIntermediateArtifact {
+  id: string;
+  kind: 'ai4s_job' | 'proposal' | 'cro_handoff' | 'knowledge_asset' | 'mcp_audit';
+  title: string;
+  summary: string;
+  projectId: string;
+  status: string;
+  timestamp: string;
+  auditEventId?: string;
+  linkUrl?: string;
+}
+
+export interface WorkerHumanInteraction {
+  id: string;
+  direction: 'bot_to_human' | 'human_to_bot' | 'compliance_gate';
+  actor: string;
+  role: string;
+  action: string;
+  detail: string;
+  projectId: string;
+  traceId: string;
+  timestamp: string;
+}
+
+export interface WorkerLiveStatusCard {
+  botId: string;
+  name: string;
+  shortName: string;
+  roleLabel: string;
+  stageTag: string;
+  readOnly: boolean;
+  state: WorkerExecutionState;
+  currentTask: {
+    title: string;
+    projectId: string;
+    moleculeIds: string[];
+    traceId: string;
+    startedAt: string;
+    startedAtMs: number;
+    elapsedSec: number;
+    stageLabel: string;
+    proposalId?: string;
+  } | null;
+  metrics: {
+    totalRuns: number;
+    completedTasks: number;
+    pendingApprovals: number;
+    avgDurationSec: number;
+    auditedCalls: number;
+  };
+  intermediateArtifacts: WorkerIntermediateArtifact[];
+  humanInteractions: WorkerHumanInteraction[];
+  lastHeartbeatAt: string | null;
+}
+
+export interface WorkerTopologyEdge {
+  from: string;
+  to: string;
+  label: string;
+  count: number;
+  active: boolean;
+}
+
+export interface WorkerTelemetrySnapshot {
+  generatedAt: string;
+  projectScope: string;
+  summary: {
+    totalWorkers: number;
+    executingCount: number;
+    awaitingHumanCount: number;
+    standbyCount: number;
+    errorCount: number;
+    activeAi4sJobs: number;
+    activeCroHandoffs: number;
+    totalHumanInteractions: number;
+    auditChainValid: boolean;
+  };
+  workers: WorkerLiveStatusCard[];
+  topologyEdges: WorkerTopologyEdge[];
+}
+
+interface DigitalWorkerCommandCenterProps {
+  activeProjectId: string;
+  activeProjectName: string;
+  identity: OpenBotIdentity;
+  onOpenProposal: (proposalId: string) => void;
+  onSwitchProject: (projectId: string) => void;
+}
+
+const NODE_POSITIONS: Record<string, { x: number; y: number }> = {
+  human_gate: { x: 110, y: 155 },
+  'daibai-steward': { x: 280, y: 80 },
+  bot_medchem_designer: { x: 470, y: 155 },
+  'openbot-cro-coordinator': { x: 675, y: 72 },
+  bot_fto_analyst: { x: 675, y: 235 },
+  bot_pcc_writer: { x: 870, y: 155 },
+  bot_qa_auditor: { x: 1045, y: 155 },
+};
+
+function formatDuration(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  if (safe < 60) return `00:${String(safe).padStart(2, '0')}`;
+  if (safe < 3600) {
+    const m = Math.floor(safe / 60);
+    const s = safe % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+function getStateMeta(state: WorkerExecutionState, dark: boolean) {
+  switch (state) {
+    case 'executing':
+      return {
+        label: '执行中',
+        dot: '#10b981',
+        stroke: '#10b981',
+        badge: dark
+          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+          : 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    case 'awaiting_human':
+      return {
+        label: '待人工核准',
+        dot: '#f59e0b',
+        stroke: '#f59e0b',
+        badge: dark
+          ? 'bg-amber-500/20 text-amber-300 border-amber-400/40'
+          : 'bg-amber-50 text-amber-800 border-amber-200',
+      };
+    case 'error':
+      return {
+        label: '异常告警',
+        dot: '#ef4444',
+        stroke: '#ef4444',
+        badge: dark
+          ? 'bg-rose-500/20 text-rose-300 border-rose-400/40'
+          : 'bg-rose-50 text-rose-800 border-rose-200',
+      };
+    case 'standby':
+    default:
+      return {
+        label: '待命就绪',
+        dot: '#64748b',
+        stroke: dark ? '#475569' : '#94a3b8',
+        badge: dark
+          ? 'bg-slate-700/60 text-slate-300 border-slate-600'
+          : 'bg-slate-100 text-slate-600 border-slate-200',
+      };
+  }
+}
+
+const ARTIFACT_KIND_LABELS: Record<WorkerIntermediateArtifact['kind'], string> = {
+  ai4s_job: 'AI4S 计算',
+  proposal: '业务提案',
+  cro_handoff: 'CRO 盲样',
+  knowledge_asset: '知识资产',
+  mcp_audit: 'MCP 留痕',
+};
+
+export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProps> = ({
+  activeProjectId,
+  activeProjectName,
+  identity,
+  onOpenProposal,
+  onSwitchProject,
+}) => {
+  const [scopeMode, setScopeMode] = useState<'ALL' | 'CURRENT'>('ALL');
+  const [bigScreen, setBigScreen] = useState<boolean>(false);
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<WorkerTelemetrySnapshot | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string>('bot_medchem_designer');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const fetchTelemetry = useCallback(async () => {
+    try {
+      const scopeParam = scopeMode === 'ALL' ? 'ALL' : activeProjectId;
+      const res = await fetch(
+        `/api/integration/openbot/worker-telemetry?projectId=${encodeURIComponent(scopeParam)}`,
+        {
+          headers: {
+            'X-KB-Actor': encodeURIComponent(identity.actor),
+            'X-OpenBot-Role': encodeURIComponent(identity.role),
+          },
+        },
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { message?: string };
+        setError(body.message || `HTTP ${res.status}`);
+        return;
+      }
+      const data = (await res.json()) as WorkerTelemetrySnapshot;
+      setSnapshot(data);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '遥测服务连接失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [scopeMode, activeProjectId, identity.actor, identity.role]);
+
+  useEffect(() => {
+    void fetchTelemetry();
+  }, [fetchTelemetry]);
+
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const id = window.setInterval(() => {
+      void fetchTelemetry();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [autoRefresh, fetchTelemetry]);
+
+  // 1-second live wall clock & task elapsed timer
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const sortedWorkers = useMemo(() => {
+    if (!snapshot) return [];
+    const order: Record<WorkerExecutionState, number> = {
+      executing: 0,
+      awaiting_human: 1,
+      error: 2,
+      standby: 3,
+    };
+    return [...snapshot.workers].sort((a, b) => order[a.state] - order[b.state]);
+  }, [snapshot]);
+
+  const selectedWorker = useMemo(() => {
+    if (!snapshot) return null;
+    return (
+      snapshot.workers.find((w) => w.botId === selectedBotId) ??
+      sortedWorkers[0] ??
+      snapshot.workers[0] ??
+      null
+    );
+  }, [snapshot, selectedBotId, sortedWorkers]);
+
+  const wallClock = useMemo(() => {
+    return new Date(nowMs).toLocaleTimeString('zh-CN', { hour12: false });
+  }, [nowMs]);
+
+  const containerClass = bigScreen
+    ? 'fixed inset-0 z-[55] overflow-y-auto bg-slate-950 text-slate-100 p-6 space-y-5'
+    : 'space-y-5';
+
+  const cardClass = bigScreen
+    ? 'rounded-xl border border-slate-800 bg-slate-900/80 shadow-lg'
+    : 'rounded-xl border border-slate-200 bg-white shadow-2xs';
+
+  const subTextClass = bigScreen ? 'text-slate-400' : 'text-slate-500';
+  const titleTextClass = bigScreen ? 'text-white' : 'text-slate-900';
+
+  return (
+    <div className={containerClass}>
+      {/* Top Command Header */}
+      <div className={`${cardClass} px-5 py-4 flex flex-wrap items-center justify-between gap-4`}>
+        <div className="space-y-1">
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-sky-600 text-white">
+              <Radio className="w-4 h-4" />
+            </span>
+            <div>
+              <h1 className={`text-base font-semibold tracking-tight ${titleTextClass}`}>
+                灵犀药枢 · 数字人动态运行指挥台
+              </h1>
+              <p className={`text-xs ${subTextClass}`}>
+                实时观测全部研发数字人的任务状态、执行耗时、中间成果与真人门控交互记录（支持指挥大屏演示）
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div
+            className={`inline-flex items-center rounded-lg p-0.5 border ${
+              bigScreen ? 'bg-slate-800 border-slate-700' : 'bg-slate-100 border-slate-200'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setScopeMode('ALL')}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                scopeMode === 'ALL'
+                  ? bigScreen
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-white text-slate-900 shadow-2xs'
+                  : subTextClass
+              }`}
+            >
+              全管线指挥全景
+            </button>
+            <button
+              type="button"
+              onClick={() => setScopeMode('CURRENT')}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                scopeMode === 'CURRENT'
+                  ? bigScreen
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-white text-slate-900 shadow-2xs'
+                  : subTextClass
+              }`}
+            >
+              当前管线 ({activeProjectId})
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAutoRefresh((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border font-medium ${
+              bigScreen
+                ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {autoRefresh ? <Pause className="w-3.5 h-3.5 text-emerald-500" /> : <Play className="w-3.5 h-3.5" />}
+            {autoRefresh ? '实时轮询 5s' : '已暂停轮询'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void fetchTelemetry()}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border font-medium ${
+              bigScreen
+                ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            刷新
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBigScreen((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium"
+          >
+            {bigScreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {bigScreen ? '退出指挥大屏' : '进入指挥大屏模式'}
+          </button>
+
+          <span
+            className={`font-mono text-xs px-2.5 py-1.5 rounded-lg border tabular-nums ${
+              bigScreen
+                ? 'border-slate-700 bg-slate-900 text-sky-300'
+                : 'border-slate-200 bg-slate-50 text-slate-700'
+            }`}
+          >
+            {wallClock}
+          </span>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+          遥测加载提示：{error}
+        </div>
+      )}
+
+      {/* KPI Summary Strip */}
+      {snapshot && (
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+          {[
+            {
+              label: '正在执行中',
+              value: snapshot.summary.executingCount,
+              accent: 'text-emerald-500',
+              sub: '实时活跃数字人',
+            },
+            {
+              label: '等待人工核准',
+              value: snapshot.summary.awaitingHumanCount,
+              accent: 'text-amber-500',
+              sub: '处于人工门控节点',
+            },
+            {
+              label: '待命就绪',
+              value: snapshot.summary.standbyCount,
+              accent: bigScreen ? 'text-slate-300' : 'text-slate-700',
+              sub: '事件总线热待命',
+            },
+            {
+              label: 'AI4S 科学作业',
+              value: snapshot.summary.activeAi4sJobs,
+              accent: 'text-sky-500',
+              sub: '已完成/追踪计算',
+            },
+            {
+              label: '人机交互记录',
+              value: snapshot.summary.totalHumanInteractions,
+              accent: 'text-violet-500',
+              sub: '提案/签核/外协闭环',
+            },
+            {
+              label: 'GxP 审计链',
+              value: snapshot.summary.auditChainValid ? 'VALID' : 'CHECK',
+              accent: snapshot.summary.auditChainValid ? 'text-emerald-500' : 'text-rose-500',
+              sub: scopeMode === 'ALL' ? '全管线防篡改校验' : activeProjectName.slice(0, 12),
+            },
+          ].map((kpi) => (
+            <div key={kpi.label} className={`${cardClass} px-4 py-3`}>
+              <div className={`text-[11px] font-medium ${subTextClass}`}>{kpi.label}</div>
+              <div className={`text-2xl font-bold font-mono tabular-nums mt-1 ${kpi.accent}`}>
+                {kpi.value}
+              </div>
+              <div className={`text-[10px] mt-0.5 ${subTextClass}`}>{kpi.sub}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Interactive Live SVG Execution Topology */}
+      {snapshot && (
+        <div className={`${cardClass} p-5`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className={`text-sm font-semibold flex items-center gap-2 ${titleTextClass}`}>
+                <Activity className="w-4 h-4 text-sky-500" />
+                数字人动态运行拓扑图（Live Multi-Agent Orchestration Graph）
+              </h2>
+              <p className={`text-xs ${subTextClass}`}>
+                点击任意数字人节点即可在下方查看该数字人的实时任务耗时、中间成果与真人交互明细
+              </p>
+            </div>
+            <div className="flex items-center gap-4 text-[11px]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                执行中
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
+                待人工核准
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-slate-400" />
+                待命就绪
+              </span>
+            </div>
+          </div>
+
+          <div className="w-full overflow-x-auto">
+            <svg
+              viewBox="0 0 1160 310"
+              className="w-full min-w-[820px] h-[270px]"
+              role="img"
+              aria-label="数字人动态运行拓扑图"
+            >
+              <defs>
+                <marker
+                  id="arrow-active"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0ea5e9" />
+                </marker>
+                <marker
+                  id="arrow-idle"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill={bigScreen ? '#475569' : '#94a3b8'} />
+                </marker>
+              </defs>
+
+              {/* Background grid dots for command feel */}
+              <rect
+                x="0"
+                y="0"
+                width="1160"
+                height="310"
+                rx="12"
+                fill={bigScreen ? '#020617' : '#f8fafc'}
+                stroke={bigScreen ? '#1e293b' : '#e2e8f0'}
+              />
+
+              {/* Topology Edges */}
+              {snapshot.topologyEdges.map((edge) => {
+                const p1 = NODE_POSITIONS[edge.from];
+                const p2 = NODE_POSITIONS[edge.to];
+                if (!p1 || !p2) return null;
+                const mx = (p1.x + p2.x) / 2;
+                const my = (p1.y + p2.y) / 2 - 12;
+                return (
+                  <g key={`${edge.from}->${edge.to}`}>
+                    <line
+                      x1={p1.x}
+                      y1={p1.y}
+                      x2={p2.x}
+                      y2={p2.y}
+                      stroke={edge.active ? '#0ea5e9' : bigScreen ? '#334155' : '#cbd5e1'}
+                      strokeWidth={edge.active ? 2.5 : 1.5}
+                      strokeDasharray={edge.active ? '8 5' : 'none'}
+                      markerEnd={edge.active ? 'url(#arrow-active)' : 'url(#arrow-idle)'}
+                    >
+                      {edge.active && (
+                        <animate
+                          attributeName="stroke-dashoffset"
+                          from="26"
+                          to="0"
+                          dur="1.4s"
+                          repeatCount="indefinite"
+                        />
+                      )}
+                    </line>
+                    <rect
+                      x={mx - 48}
+                      y={my - 10}
+                      width="96"
+                      height="19"
+                      rx="9"
+                      fill={bigScreen ? '#0f172a' : '#ffffff'}
+                      stroke={edge.active ? '#0ea5e9' : bigScreen ? '#334155' : '#e2e8f0'}
+                    />
+                    <text
+                      x={mx}
+                      y={my + 3}
+                      textAnchor="middle"
+                      fontSize="10"
+                      fill={edge.active ? '#38bdf8' : bigScreen ? '#94a3b8' : '#475569'}
+                      fontWeight="600"
+                    >
+                      {edge.label} ({edge.count})
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Human Gate Node */}
+              <g>
+                <rect
+                  x={NODE_POSITIONS.human_gate.x - 68}
+                  y={NODE_POSITIONS.human_gate.y - 34}
+                  width="136"
+                  height="68"
+                  rx="12"
+                  fill={bigScreen ? '#1e293b' : '#ffffff'}
+                  stroke="#0284c7"
+                  strokeWidth="2"
+                />
+                <text
+                  x={NODE_POSITIONS.human_gate.x}
+                  y={NODE_POSITIONS.human_gate.y - 6}
+                  textAnchor="middle"
+                  fontSize="12"
+                  fontWeight="700"
+                  fill={bigScreen ? '#f8fafc' : '#0f172a'}
+                >
+                  科学家 / PM 门控
+                </text>
+                <text
+                  x={NODE_POSITIONS.human_gate.x}
+                  y={NODE_POSITIONS.human_gate.y + 14}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill={bigScreen ? '#7dd3fc' : '#0369a1'}
+                >
+                  Human-in-the-Loop
+                </text>
+              </g>
+
+              {/* Digital Worker Nodes */}
+              {snapshot.workers
+                .filter((w) => NODE_POSITIONS[w.botId])
+                .map((worker) => {
+                  const pos = NODE_POSITIONS[worker.botId];
+                  const meta = getStateMeta(worker.state, bigScreen);
+                  const isSelected = selectedWorker?.botId === worker.botId;
+                  const elapsed =
+                    worker.currentTask && worker.state !== 'standby'
+                      ? formatDuration(
+                          Math.max(
+                            worker.currentTask.elapsedSec,
+                            Math.floor((nowMs - worker.currentTask.startedAtMs) / 1000),
+                          ),
+                        )
+                      : '待命';
+                  return (
+                    <g
+                      key={worker.botId}
+                      onClick={() => setSelectedBotId(worker.botId)}
+                      className="cursor-pointer"
+                    >
+                      {(worker.state === 'executing' || worker.state === 'awaiting_human') && (
+                        <circle
+                          cx={pos.x}
+                          cy={pos.y}
+                          r="46"
+                          fill="none"
+                          stroke={meta.dot}
+                          strokeWidth="2"
+                          opacity="0.45"
+                        >
+                          <animate
+                            attributeName="r"
+                            values="42;58;42"
+                            dur="2.2s"
+                            repeatCount="indefinite"
+                          />
+                          <animate
+                            attributeName="opacity"
+                            values="0.55;0.08;0.55"
+                            dur="2.2s"
+                            repeatCount="indefinite"
+                          />
+                        </circle>
+                      )}
+                      <rect
+                        x={pos.x - 74}
+                        y={pos.y - 36}
+                        width="148"
+                        height="72"
+                        rx="12"
+                        fill={
+                          isSelected
+                            ? bigScreen
+                              ? '#1e3a5f'
+                              : '#eff6ff'
+                            : bigScreen
+                              ? '#0f172a'
+                              : '#ffffff'
+                        }
+                        stroke={isSelected ? '#0ea5e9' : meta.stroke}
+                        strokeWidth={isSelected ? 2.5 : 1.75}
+                      />
+                      <circle cx={pos.x - 56} cy={pos.y - 16} r="5" fill={meta.dot} />
+                      <text
+                        x={pos.x - 45}
+                        y={pos.y - 12}
+                        fontSize="12"
+                        fontWeight="700"
+                        fill={bigScreen ? '#f8fafc' : '#0f172a'}
+                      >
+                        {worker.shortName}
+                      </text>
+                      <text
+                        x={pos.x}
+                        y={pos.y + 6}
+                        textAnchor="middle"
+                        fontSize="10"
+                        fill={bigScreen ? '#94a3b8' : '#475569'}
+                      >
+                        {meta.label} · {elapsed}
+                      </text>
+                      <text
+                        x={pos.x}
+                        y={pos.y + 23}
+                        textAnchor="middle"
+                        fontSize="9.5"
+                        fontFamily="monospace"
+                        fill={bigScreen ? '#64748b' : '#64748b'}
+                      >
+                        {worker.currentTask?.projectId || worker.stageTag}
+                      </text>
+                    </g>
+                  );
+                })}
+            </svg>
+          </div>
+        </div>
+      )}
+
+      {/* Worker Status Cards Grid */}
+      {snapshot && (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {sortedWorkers.map((worker) => {
+            const meta = getStateMeta(worker.state, bigScreen);
+            const isSelected = selectedWorker?.botId === worker.botId;
+            const liveElapsedSec =
+              worker.currentTask && worker.state !== 'standby'
+                ? Math.max(
+                    worker.currentTask.elapsedSec,
+                    Math.floor((nowMs - worker.currentTask.startedAtMs) / 1000),
+                  )
+                : 0;
+            return (
+              <div
+                key={worker.botId}
+                onClick={() => setSelectedBotId(worker.botId)}
+                className={`${cardClass} p-4 cursor-pointer transition-all ${
+                  isSelected
+                    ? bigScreen
+                      ? 'ring-2 ring-sky-400 border-sky-500'
+                      : 'ring-2 ring-sky-500/40 border-sky-400'
+                    : ''
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Bot className="w-4 h-4 text-sky-500 shrink-0" />
+                      <h3 className={`text-sm font-semibold truncate ${titleTextClass}`}>
+                        {worker.name}
+                      </h3>
+                    </div>
+                    <div className={`text-[11px] mt-0.5 font-mono ${subTextClass}`}>
+                      {worker.botId} · {worker.roleLabel}
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border ${meta.badge}`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        worker.state === 'executing' ? 'animate-pulse' : ''
+                      }`}
+                      style={{ backgroundColor: meta.dot }}
+                    />
+                    {meta.label}
+                  </span>
+                </div>
+
+                {/* Current Task or Standby Box */}
+                <div
+                  className={`mt-3 p-2.5 rounded-lg border text-xs ${
+                    bigScreen
+                      ? 'bg-slate-950/70 border-slate-800'
+                      : 'bg-slate-50 border-slate-200/80'
+                  }`}
+                >
+                  {worker.currentTask ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-sky-500 text-[11px]">
+                          {worker.currentTask.stageLabel}
+                        </span>
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-emerald-500">
+                          <Clock className="w-3 h-3" />
+                          {formatDuration(liveElapsedSec)}
+                        </span>
+                      </div>
+                      <div className={`font-medium line-clamp-2 ${titleTextClass}`}>
+                        {worker.currentTask.title}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className={`font-mono text-[10px] ${subTextClass}`}>
+                          {worker.currentTask.projectId}
+                          {worker.currentTask.moleculeIds.length > 0
+                            ? ` · ${worker.currentTask.moleculeIds.slice(0, 3).join(', ')}`
+                            : ''}
+                        </span>
+                        {worker.currentTask.proposalId && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenProposal(worker.currentTask!.proposalId!);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[10px]"
+                          >
+                            去核准 ({worker.currentTask.proposalId})
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={`flex items-center justify-between ${subTextClass}`}>
+                      <span>当前无在途任务，监听事件总线随时待命</span>
+                      <span className="font-mono text-[10px]">
+                        {worker.lastHeartbeatAt ? `最近活跃 ${worker.lastHeartbeatAt.slice(11)}` : '热待命'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Compact Metrics Row */}
+                <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+                  {[
+                    { k: '累计触发', v: worker.metrics.totalRuns },
+                    { k: '已完成', v: worker.metrics.completedTasks },
+                    { k: '待核准', v: worker.metrics.pendingApprovals },
+                    { k: '审计留痕', v: worker.metrics.auditedCalls },
+                  ].map((m) => (
+                    <div
+                      key={m.k}
+                      className={`py-1.5 rounded border ${
+                        bigScreen ? 'border-slate-800 bg-slate-950/50' : 'border-slate-100 bg-slate-50/60'
+                      }`}
+                    >
+                      <div className={`text-xs font-bold font-mono tabular-nums ${titleTextClass}`}>
+                        {m.v}
+                      </div>
+                      <div className={`text-[10px] ${subTextClass}`}>{m.k}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Selected Worker Deep-Dive Dual Panel */}
+      {selectedWorker && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Left: Intermediate Artifacts & Audited MCP Calls */}
+          <div className={`${cardClass} p-5 space-y-3`}>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className={`text-sm font-semibold flex items-center gap-2 ${titleTextClass}`}>
+                <Cpu className="w-4 h-4 text-sky-500" />
+                {selectedWorker.name} · 中间成果与执行产物
+              </h3>
+              <span className={`font-mono text-[11px] ${subTextClass}`}>
+                共 {selectedWorker.intermediateArtifacts.length} 项
+              </span>
+            </div>
+
+            {selectedWorker.intermediateArtifacts.length === 0 ? (
+              <div className={`p-6 text-center text-xs rounded-lg border border-dashed ${subTextClass}`}>
+                该数字人当前暂无中间产物，触发相关管线事件后将自动沉淀 AI4S 作业、提案与知识库文档。
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
+                {selectedWorker.intermediateArtifacts.map((art) => (
+                  <div
+                    key={`${art.kind}-${art.id}`}
+                    className={`p-3 rounded-lg border text-xs space-y-1 ${
+                      bigScreen
+                        ? 'bg-slate-950/70 border-slate-800'
+                        : 'bg-slate-50/70 border-slate-200/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold text-sky-500">
+                        <FileText className="w-3 h-3" />
+                        {ARTIFACT_KIND_LABELS[art.kind]} · {art.projectId}
+                      </span>
+                      <span className={`font-mono text-[10px] ${subTextClass}`}>
+                        {art.status} · {art.timestamp}
+                      </span>
+                    </div>
+                    <div className={`font-semibold ${titleTextClass}`}>{art.title}</div>
+                    <p className={`leading-relaxed ${subTextClass}`}>{art.summary}</p>
+                    <div className="flex items-center justify-between pt-1">
+                      <span className={`font-mono text-[10px] ${subTextClass}`}>
+                        {art.auditEventId ? `auditEventId: ${art.auditEventId}` : `ID: ${art.id}`}
+                      </span>
+                      {art.linkUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (art.linkUrl?.startsWith('/?openProposal=')) {
+                              const pid = decodeURIComponent(art.linkUrl.replace('/?openProposal=', ''));
+                              onOpenProposal(pid);
+                            } else if (art.linkUrl) {
+                              window.open(art.linkUrl, '_blank', 'noopener,noreferrer');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-sky-500 hover:underline font-medium text-[11px]"
+                        >
+                          查看成果
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Right: Human <-> Digital Worker Interaction Timeline */}
+          <div className={`${cardClass} p-5 space-y-3`}>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className={`text-sm font-semibold flex items-center gap-2 ${titleTextClass}`}>
+                <Users className="w-4 h-4 text-violet-500" />
+                {selectedWorker.name} · 数字人与真人交互记录
+              </h3>
+              <span className={`font-mono text-[11px] ${subTextClass}`}>
+                共 {selectedWorker.humanInteractions.length} 条
+              </span>
+            </div>
+
+            {selectedWorker.humanInteractions.length === 0 ? (
+              <div className={`p-6 text-center text-xs rounded-lg border border-dashed ${subTextClass}`}>
+                暂无该数字人与真人的审批/交接记录。
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
+                {selectedWorker.humanInteractions.map((inter) => {
+                  const isHumanToBot = inter.direction === 'human_to_bot';
+                  const isGate = inter.direction === 'compliance_gate';
+                  return (
+                    <div
+                      key={inter.id}
+                      className={`p-3 rounded-lg border text-xs space-y-1 ${
+                        bigScreen
+                          ? 'bg-slate-950/70 border-slate-800'
+                          : 'bg-slate-50/70 border-slate-200/80'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                            isGate
+                              ? 'bg-rose-500/15 text-rose-500'
+                              : isHumanToBot
+                                ? 'bg-emerald-500/15 text-emerald-500'
+                                : 'bg-sky-500/15 text-sky-500'
+                          }`}
+                        >
+                          {isGate ? (
+                            <ShieldCheck className="w-3 h-3" />
+                          ) : isHumanToBot ? (
+                            <UserCheck className="w-3 h-3" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          {isGate
+                            ? '合规门控拦截'
+                            : isHumanToBot
+                              ? '真人 → 数字人'
+                              : '数字人 → 真人'}
+                        </span>
+                        <span className={`font-mono text-[10px] ${subTextClass}`}>
+                          {inter.timestamp}
+                        </span>
+                      </div>
+                      <div className={`font-semibold ${titleTextClass}`}>
+                        {inter.actor}（{inter.role}）· {inter.action}
+                      </div>
+                      <p className={`leading-relaxed ${subTextClass}`}>{inter.detail}</p>
+                      <div className="flex items-center justify-between pt-0.5 font-mono text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => onSwitchProject(inter.projectId)}
+                          className="text-sky-500 hover:underline"
+                        >
+                          管线: {inter.projectId}
+                        </button>
+                        {inter.traceId && (
+                          <span className={subTextClass}>trace: {inter.traceId}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {loading && !snapshot && (
+        <div className={`${cardClass} p-8 text-center text-xs ${subTextClass}`}>
+          正在加载数字人实时运行遥测数据...
+        </div>
+      )}
+    </div>
+  );
+};

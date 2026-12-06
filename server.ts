@@ -34,6 +34,10 @@ import {
 import { buildWetLabOrderFormDocument } from './src/server/knowledgeAssetTemplates.ts';
 import { workbenchStore, type WorkbenchSnapshot } from './src/server/workbenchStore.ts';
 import {
+  workerTelemetryRegistry,
+  type WorkerTelemetryReportInput,
+} from './src/server/workerTelemetry.ts';
+import {
   runCopilotChat,
   type CopilotWorkflowMode,
 } from './src/server/geminiCopilot.ts';
@@ -1042,6 +1046,79 @@ async function startServer() {
       limit: Number.isFinite(limit) ? limit : undefined,
     });
     res.json(stats);
+  });
+
+  // ==================== Digital Worker Command Center Telemetry ====================
+  app.get('/api/integration/openbot/worker-telemetry', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO') {
+      res.status(403).json({
+        error: 'CRO_TELEMETRY_FORBIDDEN',
+        message: '外部 CRO 角色不可查看内部数字人指挥台遥测数据。',
+      });
+      return;
+    }
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : 'ALL';
+    const allowedPipelines = getAllowedPipelines(req);
+    const snapshot = workerTelemetryRegistry.buildSnapshot({
+      projectId,
+      events: knowledgeGateway.listDomainEvents({ allowedPipelines }),
+      proposals: knowledgeGateway.listAgentProposals({ allowedPipelines }),
+      ai4sJobs: knowledgeGateway.listAi4sJobs({ allowedPipelines }),
+      croHandoffs: knowledgeGateway.listCroHandoffs({ allowedPipelines }),
+      auditChain: knowledgeGateway.listAuditEvents().events,
+      assets: knowledgeGateway.listAssets(),
+      chainValid: knowledgeGateway.verifyAuditChain().valid,
+    });
+    res.json(snapshot);
+  });
+
+  app.post('/api/integration/openbot/worker-telemetry', (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Partial<WorkerTelemetryReportInput>) : {};
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    const botId = typeof body.botId === 'string' ? body.botId.trim() : '';
+    const status = body.status;
+    if (!runId || !botId || (status !== 'executing' && status !== 'completed' && status !== 'error')) {
+      res.status(400).json({
+        error: 'INVALID_TELEMETRY_REPORT',
+        message: 'runId、botId 与有效 status (executing|completed|error) 为必填项。',
+      });
+      return;
+    }
+    const run = workerTelemetryRegistry.recordRuntimeReport({
+      runId,
+      botId,
+      botName: typeof body.botName === 'string' ? body.botName : undefined,
+      eventType: typeof body.eventType === 'string' ? body.eventType : undefined,
+      projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+      moleculeId: typeof body.moleculeId === 'string' ? body.moleculeId : undefined,
+      traceId: typeof body.traceId === 'string' ? body.traceId : undefined,
+      status,
+      taskTitle: typeof body.taskTitle === 'string' ? body.taskTitle : undefined,
+      summary: typeof body.summary === 'string' ? body.summary : undefined,
+      startedAtMs: typeof body.startedAtMs === 'number' ? body.startedAtMs : undefined,
+      elapsedMs: typeof body.elapsedMs === 'number' ? body.elapsedMs : undefined,
+      auditEventIds: Array.isArray(body.auditEventIds)
+        ? body.auditEventIds.filter((x): x is string => typeof x === 'string')
+        : undefined,
+      intermediateNotes: Array.isArray(body.intermediateNotes)
+        ? body.intermediateNotes.filter((x): x is string => typeof x === 'string')
+        : undefined,
+    });
+    res.status(202).json({ ok: true, run });
   });
 
   // ==================== Pipeline Stage State Machine Runs ====================

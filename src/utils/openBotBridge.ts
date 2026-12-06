@@ -16,6 +16,7 @@ export const VALID_NEXPHARMA_VIEWS: readonly ViewId[] = [
   'candidates',
   'evidence',
   'dmta',
+  'command',
   'architecture',
 ];
 

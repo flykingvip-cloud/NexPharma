@@ -1,4 +1,4 @@
-export type ViewId = 'overview' | 'candidates' | 'evidence' | 'dmta' | 'architecture';
+export type ViewId = 'overview' | 'candidates' | 'evidence' | 'dmta' | 'command' | 'architecture';
 
 export type Modality = 'small_molecule' | 'peptide';
 
