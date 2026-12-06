@@ -31,6 +31,7 @@ import {
   type PrintableLearningStats,
   type PrintablePipelineSpace,
 } from './src/server/knowledgePublicationRenderer.ts';
+import { buildWetLabOrderFormDocument } from './src/server/knowledgeAssetTemplates.ts';
 import { workbenchStore, type WorkbenchSnapshot } from './src/server/workbenchStore.ts';
 import {
   runCopilotChat,
@@ -492,6 +493,10 @@ async function startServer() {
       }
     }
 
+    const sampleAmountMg = Number(req.body?.sampleAmountMg) || 25;
+    const concentrationGradient =
+      typeof req.body?.concentrationGradient === 'string' ? req.body.concentrationGradient : '';
+    const controlGroup = typeof req.body?.controlGroup === 'string' ? req.body.controlGroup : '';
     const result = await knowledgeGateway.dispatchToOpenBotCroBot({
       taskId,
       projectId,
@@ -499,10 +504,9 @@ async function startServer() {
       taskType,
       moleculeIds,
       lotId: typeof req.body?.lotId === 'string' ? req.body.lotId.trim() : undefined,
-      sampleAmountMg: Number(req.body?.sampleAmountMg) || 25,
-      concentrationGradient:
-        typeof req.body?.concentrationGradient === 'string' ? req.body.concentrationGradient : '',
-      controlGroup: typeof req.body?.controlGroup === 'string' ? req.body.controlGroup : '',
+      sampleAmountMg,
+      concentrationGradient,
+      controlGroup,
       priority: typeof req.body?.priority === 'string' ? req.body.priority : '高',
       dueDate: typeof req.body?.dueDate === 'string' ? req.body.dueDate : '',
       notes: typeof req.body?.notes === 'string' ? req.body.notes : '',
@@ -510,6 +514,41 @@ async function startServer() {
       role,
       traceId,
     });
+    // Also archive a standardized PH-EXP-* Wet-Lab Order Form into KnowledgeOS (non-blocking fail-safe)
+    if (result.status === 201) {
+      const spaceId = projectId.startsWith('PRJ-') ? projectId.replace(/^PRJ-/, 'SPC-') : projectId;
+      const orderForm = buildWetLabOrderFormDocument({
+        orderId: taskId,
+        projectId,
+        spaceId,
+        vendorName: croPartner,
+        assayType: taskType,
+        sampleMg: `${sampleAmountMg} mg`,
+        dilutionSpec: concentrationGradient || '按标准协议执行',
+        controlSpec: controlGroup || 'DMSO 阴性对照 + 阳性参比物',
+        actor,
+        role,
+        molecules: workbenchStore.getState().molecules,
+        moleculeIds,
+        traceId,
+      });
+      void knowledgeGateway
+        .proxyLiveIfEnabled('POST', '/v2/assets', actor, {
+          space_id: spaceId,
+          title: orderForm.cleanTitle,
+          content: orderForm.markdown,
+          metadata: {
+            category: 'CRO 实验报告',
+            molecule_ids: moleculeIds,
+            snapshot_ref: taskId,
+            ip_classification: 'CONFIDENTIAL_IP',
+            llm_channel_policy: 'PRIVATE_VPC_ONLY',
+            trace_id: traceId,
+            tags: orderForm.tags,
+          },
+        })
+        .catch(() => undefined);
+    }
     res.status(result.status).json(result.body);
   });
 
