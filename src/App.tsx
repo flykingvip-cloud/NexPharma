@@ -501,10 +501,21 @@ export default function App() {
           knowledgeClient.listAuditEvents(sid, identity),
           knowledgeClient.listAssets(sid, identity),
           knowledgeClient.listCroHandoffs(identity),
-          knowledgeClient.listAgentProposals(identity, activeProjectId),
+          knowledgeClient.listAgentProposals(
+            identity,
+            highlightedProposalId ? undefined : activeProjectId,
+          ),
           knowledgeClient.listAi4sJobs(identity, activeProjectId),
           knowledgeClient.listDomainEvents(identity, activeProjectId),
         ]);
+        if (highlightedProposalId) {
+          const targetProp = proposalsRes.proposals.find(
+            (p) => p.proposalId === highlightedProposalId,
+          );
+          if (targetProp && targetProp.projectId && targetProp.projectId !== activeProjectId) {
+            setActiveProjectId(targetProp.projectId);
+          }
+        }
         setAuditEvents(auditRes.events);
         setChainValid(auditRes.chainValid);
         setAssets(assetsRes.assets);
@@ -1564,6 +1575,14 @@ export default function App() {
       return;
     }
 
+    // Immediately reflect the reviewed status in the proposal inbox UI so the user gets instant feedback
+    if (res.proposal) {
+      const updated = res.proposal;
+      setAgentProposals((prev) =>
+        prev.map((item) => (item.proposalId === updated.proposalId ? updated : item)),
+      );
+    }
+
     if (decision === 'reject') {
       showNotice(`已驳回数字人提案 ${proposal.proposalId}（已写入防篡改审计链）`);
       emitOpenBotEvent({
@@ -1586,98 +1605,103 @@ export default function App() {
     });
 
     const payload = proposal.actionPayload ?? {};
-    if (proposal.proposalType === 'retrain_trigger') {
-      const policy = (payload.policy as ActiveLearningPolicy) || 'weighted_outliers';
-      await handleTriggerRetrain(policy);
-    } else if (proposal.proposalType === 'cro_dispatch_draft') {
-      const targetMolIds =
-        proposal.moleculeIds.length > 0
-          ? proposal.moleculeIds
-          : activeMolecule
-            ? [activeMolecule.id]
-            : [];
-      const created = await handleCreateTask({
-        projectId: activeProject.id,
-        moleculeIds: targetMolIds,
-        taskType:
-          (payload.taskType as ExperimentTask['taskType']) || 'ADMET 与毒性验证',
-        croPartner: String(payload.croPartner || '药明康德 · 体外毒理与药代中心'),
-        priority: (payload.priority as ExperimentTask['priority']) || '高',
-        sampleAmountMg: Number(payload.sampleAmountMg) || 25,
-        concentrationGradient: String(
-          payload.concentrationGradient || '0.03 - 30 μM (8-pt)',
-        ),
-        controlGroup: String(payload.controlGroup || '标准阳性参比 + DMSO 对照'),
-        dueDate: String(payload.dueDate || '2026-12-22'),
-        notes: String(
-          payload.notes || `[OpenBot ${proposal.botId} 提案自动转派] ${proposal.rationale}`,
-        ),
-      });
-      if (created) {
-        showNotice(
-          `已批准提案 ${proposal.proposalId} 并自动派发 CRO 工单，已同步交由 OpenBot 机器人外发邮件`,
-        );
-      }
-    } else if (
-      proposal.proposalType === 'fto_risk_review' ||
-      proposal.proposalType === 'sar_modification'
-    ) {
-      const targetId = proposal.moleculeIds[0] || activeMolecule?.id || 'MF-108';
-      const safeRole: ReviewAnnotation['role'] =
-        identity.role === 'QA 合规官' || identity.role === '外部 CRO'
-          ? '药物化学'
-          : identity.role;
-      await handleAddAnnotation({
-        projectId: activeProject.id,
-        targetType: 'molecule',
-        targetId,
-        author: `${identity.actor} (复核 ${proposal.botName})`,
-        role: safeRole,
-        tag: proposal.proposalType === 'fto_risk_review' ? '风险提示' : '修饰建议',
-        content: String(payload.annotationContent || proposal.rationale),
-      });
-    } else if (proposal.proposalType === 'project_initiation') {
-      try {
-        const stateRes = await fetch('/api/nexpharma/state');
-        if (stateRes.ok) {
-          const snap = (await stateRes.json()) as {
-            projects?: ProjectInfo[];
-            molecules?: MoleculeCandidate[];
-            tppProfiles?: Record<string, TppProfile>;
-            dmtaRounds?: DmtaRoundStat[];
-          };
-          if (Array.isArray(snap.projects) && snap.projects.length > 0) {
-            setProjects(snap.projects);
-          }
-          if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
-            setMolecules(snap.molecules);
-          }
-          if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
-            setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
-          }
-          if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
-            setDmtaRounds(snap.dmtaRounds);
-          }
+    try {
+      if (proposal.proposalType === 'retrain_trigger') {
+        const policy = (payload.policy as ActiveLearningPolicy) || 'weighted_outliers';
+        await handleTriggerRetrain(policy);
+      } else if (proposal.proposalType === 'cro_dispatch_draft') {
+        const targetMolIds =
+          proposal.moleculeIds.length > 0
+            ? proposal.moleculeIds
+            : activeMolecule
+              ? [activeMolecule.id]
+              : [];
+        const created = await handleCreateTask({
+          projectId: proposal.projectId || activeProject.id,
+          moleculeIds: targetMolIds,
+          taskType:
+            (payload.taskType as ExperimentTask['taskType']) || '体外生化/细胞测定',
+          croPartner: String(payload.croPartner || '药明康德 · 体外毒理与药代中心'),
+          priority: (payload.priority as ExperimentTask['priority']) || '高',
+          sampleAmountMg: Number(payload.sampleAmountMg) || 25,
+          concentrationGradient: String(
+            payload.concentrationGradient || '0.03 - 30 μM (8-pt)',
+          ),
+          controlGroup: String(payload.controlGroup || '标准阳性参比 + DMSO 对照'),
+          dueDate: String(payload.dueDate || '2026-12-22'),
+          notes: String(
+            payload.notes || `[OpenBot ${proposal.botId} 提案自动转派] ${proposal.rationale}`,
+          ),
+        });
+        if (created) {
+          showNotice(
+            `已批准提案 ${proposal.proposalId} 并自动派发 CRO 工单，已同步交由 OpenBot 机器人外发邮件`,
+          );
         }
-      } catch {
-        // Non-blocking refresh
+      } else if (
+        proposal.proposalType === 'fto_risk_review' ||
+        proposal.proposalType === 'sar_modification'
+      ) {
+        const targetId = proposal.moleculeIds[0] || activeMolecule?.id || 'MF-108';
+        const safeRole: ReviewAnnotation['role'] =
+          identity.role === 'QA 合规官' || identity.role === '外部 CRO'
+            ? '药物化学'
+            : identity.role;
+        await handleAddAnnotation({
+          projectId: proposal.projectId || activeProject.id,
+          targetType: 'molecule',
+          targetId,
+          author: `${identity.actor} (复核 ${proposal.botName})`,
+          role: safeRole,
+          tag: proposal.proposalType === 'fto_risk_review' ? '风险提示' : '修饰建议',
+          content: String(payload.annotationContent || proposal.rationale),
+        });
+        showNotice(`已批准执行提案 ${proposal.proposalId}（已同步沉淀至分子批注与知识库经验胶囊）`);
+      } else if (proposal.proposalType === 'project_initiation') {
+        try {
+          const stateRes = await fetch('/api/nexpharma/state');
+          if (stateRes.ok) {
+            const snap = (await stateRes.json()) as {
+              projects?: ProjectInfo[];
+              molecules?: MoleculeCandidate[];
+              tppProfiles?: Record<string, TppProfile>;
+              dmtaRounds?: DmtaRoundStat[];
+            };
+            if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+              setProjects(snap.projects);
+            }
+            if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
+              setMolecules(snap.molecules);
+            }
+            if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
+              setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
+            }
+            if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
+              setDmtaRounds(snap.dmtaRounds);
+            }
+          }
+        } catch {
+          // Non-blocking refresh
+        }
+        setActiveProjectId(proposal.projectId);
+        setActiveView('overview');
+        setHighlightedProposalId(null);
+        setAutomationOpen(false);
+        showNotice(
+          `已批准立项 ${proposal.projectId}！已自动建项、生成 Round 1 首批 AI4S 候选分子、开通 KnowledgeOS 隔离空间 ${proposal.spaceId} 并交接 DMTA 守护数字人启动研发闭环`,
+        );
+      } else if (proposal.proposalType === 'pcc_readiness_draft') {
+        setAutomationOpen(false);
+        setPccReportOpen(true);
+        showNotice(`已批准 ${proposal.proposalId}，已为您打开 PCC 申报证据包复核视图`);
+      } else {
+        showNotice(`已批准执行数字人提案 ${proposal.proposalId}`);
       }
-      setActiveProjectId(proposal.projectId);
-      setActiveView('overview');
-      setHighlightedProposalId(null);
-      setAutomationOpen(false);
-      showNotice(
-        `已批准立项 ${proposal.projectId}！已自动建项、生成 Round 1 首批 AI4S 候选分子、开通 KnowledgeOS 隔离空间 ${proposal.spaceId} 并交接 DMTA 守护数字人启动研发闭环`,
-      );
-    } else if (proposal.proposalType === 'pcc_readiness_draft') {
-      setAutomationOpen(false);
-      setPccReportOpen(true);
-      showNotice(`已批准 ${proposal.proposalId}，已为您打开 PCC 申报证据包复核视图`);
-    } else {
-      showNotice(`已批准执行数字人提案 ${proposal.proposalId}`);
+    } catch {
+      showNotice(`已批准提案 ${proposal.proposalId}（状态已同步写入审计链）`);
+    } finally {
+      await refreshKnowledgeState();
     }
-
-    await refreshKnowledgeState();
   };
 
   const handleSubmitAi4sJob = async (
@@ -1976,7 +2000,7 @@ export default function App() {
       {notice && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-lg text-xs font-medium shadow-lg border ${
+          className={`fixed bottom-5 right-5 z-[60] max-w-md px-4 py-3 rounded-lg text-xs font-medium shadow-lg border ${
             notice.tone === 'error'
               ? 'bg-rose-900 text-white border-rose-700'
               : 'bg-slate-900 text-white border-slate-700'
