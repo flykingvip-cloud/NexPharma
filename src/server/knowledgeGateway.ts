@@ -6,6 +6,7 @@ import type { MoleculeCandidate, ProjectInfo } from '../types/discovery.ts';
 import { normalizeSpacesPayload } from './liveAdapters.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 import { buildProposalReviewFormDocument } from './knowledgeAssetTemplates.ts';
+import { delegationPolicyStore } from './delegationPolicyStore.ts';
 
 export type GatewayMode = 'simulation' | 'live';
 export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
@@ -2495,6 +2496,8 @@ export class KnowledgeGateway {
     role: string;
     reviewNote?: string;
     traceId?: string;
+    delegatedBy?: string;
+    delegatedPolicyId?: string;
   }): { status: number; body: Record<string, unknown> } {
     const proposal = this.agentProposals.find((p) => p.proposalId === params.proposalId);
     if (!proposal) {
@@ -2546,7 +2549,9 @@ export class KnowledgeGateway {
       agent: proposal.botId,
       signatureMeaning:
         params.decision === 'approve'
-          ? `科学家复核批准数字人 (${proposal.botId}) 提案执行`
+          ? params.delegatedBy
+            ? `经真人 (${params.delegatedBy}) 授权委托，由前端方向数字人 (${params.actor}) 自动核准放行提案执行`
+            : `科学家复核批准数字人 (${proposal.botId}) 提案执行`
           : `科学家驳回数字人 (${proposal.botId}) 提案`,
       eventType: params.decision === 'approve' ? 'AGENT_PROPOSAL_APPROVED' : 'AGENT_PROPOSAL_REJECTED',
       httpStatus: 200,
@@ -2564,11 +2569,18 @@ export class KnowledgeGateway {
   public async emitProposalSubmittedEvent(
     proposal: AgentProposalRecord,
   ): Promise<NexPharmaDomainEvent> {
+    const matchedDelegation = delegationPolicyStore.findMatchingPolicy({
+      proposalType: proposal.proposalType,
+      confidenceScore: proposal.confidenceScore,
+      projectId: proposal.projectId,
+    });
     return await this.emitDomainEvent({
       eventType: 'AGENT_PROPOSAL_SUBMITTED',
       projectId: proposal.projectId,
       targetId: proposal.proposalId,
-      summary: `数字人 (${proposal.botName}) 提交了待审提案 ${proposal.proposalId}：${proposal.title}，请负责人前往收件箱复核批准或驳回。`,
+      summary: matchedDelegation
+        ? `数字人 (${proposal.botName}) 提交了提案 ${proposal.proposalId}：${proposal.title}，已匹配真人（${matchedDelegation.grantorActor}）授权委托策略（${matchedDelegation.policyId}），推送至前端负责数字人 ${matchedDelegation.delegatedBotName} 自动核准放行。`
+        : `数字人 (${proposal.botName}) 提交了待审提案 ${proposal.proposalId}：${proposal.title}，请负责人前往收件箱复核批准或驳回。`,
       payload: {
         proposalId: proposal.proposalId,
         proposalType: proposal.proposalType,
@@ -2580,6 +2592,17 @@ export class KnowledgeGateway {
         moleculeId: proposal.moleculeIds[0] || '',
         title: proposal.title,
         confidenceScore: proposal.confidenceScore,
+        delegatedReview: matchedDelegation
+          ? {
+              policyId: matchedDelegation.policyId,
+              domainLabel: matchedDelegation.domainLabel,
+              delegatedBotId: matchedDelegation.delegatedBotId,
+              delegatedBotName: matchedDelegation.delegatedBotName,
+              grantorActor: matchedDelegation.grantorActor,
+              grantorRole: matchedDelegation.grantorRole,
+              minConfidenceScore: matchedDelegation.minConfidenceScore,
+            }
+          : null,
       },
       actor: proposal.botName,
       role: 'OpenBot 数字人',
