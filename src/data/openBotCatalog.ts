@@ -397,6 +397,16 @@ export const MCP_PERMISSION_MATRIX: McpPermissionMatrixRow[] = [
     qaReadOnly: 'deny_403',
     externalCro: 'deny_403',
   },
+  {
+    toolName: 'propose_project_initiation',
+    category: '事件与提案',
+    publicCroBot: 'deny_403',
+    publicDmtaFtoBot: 'proposal_only',
+    scientistCopilot: 'proposal_only',
+    pmCopilot: 'proposal_only',
+    qaReadOnly: 'deny_403',
+    externalCro: 'deny_403',
+  },
 ];
 
 export function buildOpenBotAgentManifest(

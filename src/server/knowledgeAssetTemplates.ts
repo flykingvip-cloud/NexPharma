@@ -14,7 +14,7 @@ import type { MoleculeCandidate } from '../types/discovery.ts';
 import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 import type { AgentProposalRecord } from './knowledgeGateway.ts';
 
-export type KnowledgeAssetClassCode = 'PH-SAR' | 'PH-EXP' | 'PH-MDL' | 'PH-SOP' | 'PH-CAP';
+export type KnowledgeAssetClassCode = 'PH-INI' | 'PH-SAR' | 'PH-EXP' | 'PH-MDL' | 'PH-SOP' | 'PH-CAP';
 
 export interface StructuredKnowledgeDocument {
   docCode: string;
@@ -49,6 +49,9 @@ export function buildProposalReviewFormDocument(params: {
   molecules: MoleculeCandidate[];
   reviewedAt?: string;
 }): StructuredKnowledgeDocument {
+  if (params.proposal.proposalType === 'project_initiation') {
+    return buildProjectInitiationCharterDocument(params);
+  }
   const { proposal, decision, actor, role, molecules } = params;
   const approved = decision === 'approve';
   const statusLabel = approved ? '已批准放行' : '已驳回修订';
@@ -364,6 +367,111 @@ export function buildModelReleaseCardDocument(params: {
   return {
     docCode,
     classCode: 'PH-MDL',
+    cleanTitle,
+    executiveSummary,
+    markdown,
+    tags,
+  };
+}
+
+export function buildProjectInitiationCharterDocument(params: {
+  proposal: AgentProposalRecord;
+  decision: 'approve' | 'reject';
+  actor: string;
+  role: string;
+  reviewNote?: string;
+  auditEventId?: string;
+  traceId?: string;
+  reviewedAt?: string;
+}): StructuredKnowledgeDocument {
+  const { proposal, decision, actor, role } = params;
+  const approved = decision === 'approve';
+  const statusLabel = approved ? '已批准立项' : '立项驳回修订';
+  const payload = proposal.actionPayload ?? {};
+  const projectName = String(payload.name || proposal.title || proposal.projectId);
+  const target = String(payload.target || '待补充靶点');
+  const indication = String(payload.indication || '待补充适应症');
+  const modality = String(payload.modality || 'small_molecule');
+  const mechanism = String(payload.mechanism || '选择性靶向小分子抑制剂');
+  const leadScientist = String(payload.leadScientist || actor);
+  const tppIc50 = payload.tppIc50MaxNm !== undefined ? `≤ ${payload.tppIc50MaxNm} nM` : '≤ 15 nM';
+  const tppHerg = payload.tppHergMinUm !== undefined ? `≥ ${payload.tppHergMinUm} μM` : '≥ 30 μM';
+  const tppNotes = String(payload.tppNotes || '按企业标准小分子/多肽 PCC 准入基线执行');
+  const docCode = formatDocCode('PH-INI', proposal.projectId.replace(/^PRJ-/, '') || proposal.proposalId);
+  const cleanTitle = `[${docCode}] ${projectName} · 研发管线立项任务书（${statusLabel}）`;
+  const reviewNote = params.reviewNote?.trim() || proposal.reviewNote || '确认立项参数无误，启动 AI 驱动项目管理自动化闭环。';
+  const traceId = params.traceId || proposal.traceId;
+  const auditEventId = params.auditEventId || 'N/A';
+  const reviewedAt = params.reviewedAt || proposal.reviewedAt || new Date().toISOString();
+
+  const executiveSummary = approved
+    ? `经用户与数字人（${proposal.botName}）对话确认立项细节后，由 ${actor}（${role}）正式签核批准管线 ${proposal.projectId}（${projectName}，靶点 ${target}，适应症 ${indication}）立项。系统已自动在灵犀药枢建项、在 KnowledgeOS 开通隔离知识空间 ${proposal.spaceId}，并移交 DMTA 守护数字人进入 AI 驱动研发自动化闭环。`
+    : `管线 ${proposal.projectId}（${projectName}）立项草案被 ${actor}（${role}）驳回修订。驳回原因：${reviewNote}`;
+
+  const tags = [
+    'class:PH-INI',
+    `doc:${docCode}`,
+    `pipeline:${proposal.projectId}`,
+    `space:${proposal.spaceId}`,
+    `target:${target}`,
+    `decision:${decision}`,
+    'project_initiation',
+  ];
+
+  const markdown = [
+    `# ${cleanTitle}`,
+    '',
+    '## 一、文档分类编码与立项元信息',
+    '',
+    '| 字段 | 内容 |',
+    '|---|---|',
+    `| 文档分类编码 | \`${docCode}\`（PH-INI · 研发管线立项任务书） |`,
+    `| 管线 ID / 隔离知识空间 | **${proposal.projectId}** / \`${proposal.spaceId}\` |`,
+    `| 立项审批状态 | **${statusLabel}**（关联提案 \`${proposal.proposalId}\`） |`,
+    `| 靶点 / 作用机制 | ${target} · ${mechanism} |`,
+    `| 目标适应症 / 分子模态 | ${indication} · \`${modality}\` |`,
+    `| 项目首席科学家 | ${leadScientist} |`,
+    `| 对话起草数字人 | ${proposal.botName} (\`${proposal.botId}\`) |`,
+    `| 人工确认签核人 | ${actor}（${role}） · ${reviewedAt} |`,
+    `| 审计事件 / 追踪号 | \`${auditEventId}\` · \`${traceId}\` |`,
+    '',
+    '## 二、立项核心摘要（Executive Summary）',
+    '',
+    `> ${executiveSummary}`,
+    '',
+    '## 三、立项依据与目标产品特征（TPP）准入门槛表',
+    '',
+    `> **立项科学依据**：${proposal.rationale}`,
+    '',
+    '| 关键成药性维度 | 立项 TPP 准入门槛 | 管控方式 |',
+    '|---|---|---|',
+    `| 靶点活性 (IC50) | ${tppIc50} | DMTA 自动筛选 + 湿实验双盲校准 |`,
+    `| 心脏安全性 (hERG IC50) | ${tppHerg} | ADMET 预测门控 + SOP-TOX-004 |`,
+    `| 合成可行性与 CMC 备注 | ${tppNotes} | 逆合成路线评估 + CRO 盲样派发 |`,
+    '',
+    '## 四、人工立项确认与电子签核批注',
+    '',
+    `- **签核结论**：${approved ? '同意立项并移交 AI 驱动项目管理闭环' : '退回数字人修订立项参数'}`,
+    `- **签核批注**：${reviewNote}`,
+    `- **签核人 / 角色**：${actor}（${role}）`,
+    '',
+    '## 五、AI 驱动项目管理自动化交接清单',
+    '',
+    approved
+      ? [
+          `- **Step 1（建项落盘）**：灵犀药枢已自动创建管线 \`${proposal.projectId}\` 并写入初始 TPP 配置。`,
+          `- **Step 2（隔离建库）**：KnowledgeOS 已开通专属知识空间 \`${proposal.spaceId}\` 并实时投影至 OpenBot 知识宇宙。`,
+          `- **Step 3（自动启动 DMTA）**：已触发 \`AGENT_PROPOSAL_APPROVED\` 事件路由至 **DMTA 与算力守护数字人 (\`bot_medchem_designer\`)** 启动 Round 1 靶点评估与首轮分子生成，关键里程碑保持人类门控审批。`,
+        ].join('\n')
+      : `- **后续动作**：已退回起草数字人 \`${proposal.botId}\`，待用户与数字人重新确认立项参数后再次提交。`,
+    '',
+    `- **检索标签**：${tags.map((t) => `\`${t}\``).join(' ')}`,
+    '',
+  ].join('\n');
+
+  return {
+    docCode,
+    classCode: 'PH-INI',
     cleanTitle,
     executiveSummary,
     markdown,

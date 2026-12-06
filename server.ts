@@ -250,6 +250,7 @@ function projectStateForExternalCro(
   const assignedBatches = fullState.compoundBatches.filter((b) => assignedMolIds.has(b.moleculeId));
 
   return {
+    projects: [],
     molecules: maskedMolecules,
     tasks: assignedTasks,
     annotations: [],
@@ -282,6 +283,7 @@ function filterStateByAllowedPipelines(
     if (isAllowed(k)) filteredTpp[k] = v;
   }
   return {
+    projects: (fullState.projects || []).filter((p) => isAllowed(p.id)),
     molecules: fullState.molecules.filter((m) => isAllowed(m.projectId)),
     tasks: fullState.tasks.filter((t) => isAllowed(t.projectId)),
     annotations: fullState.annotations.filter((a) => isAllowed(a.projectId)),
@@ -795,6 +797,7 @@ async function startServer() {
     const botId = typeof req.body?.botId === 'string' ? req.body.botId.trim() : 'openbot-agent';
     const proposalTypeRaw = typeof req.body?.proposalType === 'string' ? req.body.proposalType.trim() : '';
     const validTypes = new Set<AgentProposalType>([
+      'project_initiation',
       'cro_dispatch_draft',
       'sar_modification',
       'fto_risk_review',
@@ -897,6 +900,41 @@ async function startServer() {
     if (result.status === 200 && result.body.proposal) {
       const proposal = result.body.proposal as import('./src/server/knowledgeGateway.ts').AgentProposalRecord;
       const audit = result.body.audit as { eventId?: string } | undefined;
+
+      // When a conversational project_initiation proposal is approved by the user,
+      // automatically provision the project in WorkbenchStore + KnowledgeOS isolated space
+      // before archiving the [PH-INI-*] charter and waking bot_medchem_designer for DMTA R1!
+      let createdProject: Record<string, unknown> | undefined;
+      let createdSpace: Record<string, unknown> | undefined;
+      if (decision === 'approve' && proposal.proposalType === 'project_initiation') {
+        const p = proposal.actionPayload ?? {};
+        const modalityRaw = p.modality === 'peptide' ? 'peptide' : 'small_molecule';
+        const projRes = workbenchStore.createProject(
+          {
+            id: typeof p.projectId === 'string' && p.projectId.trim() ? p.projectId : proposal.projectId,
+            code: typeof p.code === 'string' ? p.code : undefined,
+            name: typeof p.name === 'string' && p.name.trim() ? p.name : proposal.title,
+            target: typeof p.target === 'string' && p.target.trim() ? p.target : 'TBD Target',
+            indication: typeof p.indication === 'string' && p.indication.trim() ? p.indication : 'TBD Indication',
+            mechanism: typeof p.mechanism === 'string' ? p.mechanism : undefined,
+            leadScientist: typeof p.leadScientist === 'string' && p.leadScientist.trim() ? p.leadScientist : actor,
+            modalities: [modalityRaw],
+          },
+          {
+            maxIc50Nm: typeof p.tppIc50MaxNm === 'number' ? p.tppIc50MaxNm : undefined,
+            updatedBy: actor,
+          },
+        );
+        createdProject = projRes as unknown as Record<string, unknown>;
+        const spaceRes = await knowledgeGateway.ensureSpaceForProject({
+          project: projRes.project,
+          actor,
+          role,
+          traceId: traceId || proposal.traceId,
+        });
+        createdSpace = spaceRes as unknown as Record<string, unknown>;
+      }
+
       const [followUpEvent, learningSync] = await Promise.all([
         knowledgeGateway.emitProposalReviewedEvent({
           proposal,
@@ -917,7 +955,13 @@ async function startServer() {
           molecules: workbenchStore.getState().molecules,
         }),
       ]);
-      res.status(result.status).json({ ...result.body, followUpEvent, learningSync });
+      res.status(result.status).json({
+        ...result.body,
+        ...(createdProject ? { createdProject } : {}),
+        ...(createdSpace ? { createdSpace } : {}),
+        followUpEvent,
+        learningSync,
+      });
       return;
     }
     res.status(result.status).json(result.body);
@@ -1358,10 +1402,16 @@ async function startServer() {
 
   for (const prefix of ['/api/nexpharma', '/api/bionexus']) {
     app.get(`${prefix}/state`, handleGetWorkbenchState);
+    app.get(`${prefix}/projects`, (_req, res) => {
+      res.json({ projects: workbenchStore.getState().projects });
+    });
     app.put(`${prefix}/state`, handlePutWorkbenchState);
     app.post(`${prefix}/signatures/:sigId/cosign`, handleCoSignSignature);
     app.post(`${prefix}/state/reset`, handleResetWorkbenchState);
   }
+  app.get('/api/workbench/projects', (_req, res) => {
+    res.json({ projects: workbenchStore.getState().projects });
+  });
 
   // Health & Gateway status
   app.get('/api/knowledge/status', (_req, res) => {

@@ -464,7 +464,7 @@ test('liveAdapters normalize snake_case KnowledgeOS v2 payloads into camelCase w
 test('KnowledgeGateway exposes MCP JSON-RPC tool definitions and safe unconfigured live probe', async () => {
   const gw = new KnowledgeGateway(null);
   const rpcTools = gw.getMcpJsonRpcToolDefinitions();
-  assert.equal(rpcTools.length, 11);
+  assert.equal(rpcTools.length, 12);
   assert.ok(rpcTools.every((t) => t.inputSchema.type === 'object' && Array.isArray(t.inputSchema.required)));
 
   const probe = await gw.probeLiveUpstream('陈明远 博士');
@@ -847,14 +847,14 @@ test('OpenBot Autonomous Foundation: Event Bus SMILES redaction, AI4S Compute Ga
   assert.equal(gw.verifyAuditChain().valid, true);
 });
 
-test('OpenBot 5+5 digital worker catalog and 11-MCP permission matrix match KnowledgeGateway MCP registry 1:1', () => {
+test('OpenBot 5+5 digital worker catalog and 12-MCP permission matrix match KnowledgeGateway MCP registry 1:1', () => {
   const gw = new KnowledgeGateway(null);
   const registeredTools = new Set(gw.getMcpJsonRpcToolDefinitions().map((t) => t.name));
   const matrixTools = new Set(MCP_PERMISSION_MATRIX.map((r) => r.toolName));
 
   assert.equal(ENTERPRISE_PUBLIC_WORKERS.length, 5);
   assert.equal(PERSONAL_COPILOT_TEMPLATES.length, 5);
-  assert.equal(MCP_PERMISSION_MATRIX.length, 11);
+  assert.equal(MCP_PERMISSION_MATRIX.length, 12);
   assert.deepEqual(matrixTools, registeredTools);
 
   // Every worker/template must only reference real registered MCP tools and enforce PRIVATE_VPC_ONLY
@@ -1203,6 +1203,126 @@ test('P2: recordProposalLearningFeedback posts HMAC-signed capsule to /v2/learni
     if (prevSecret === undefined) delete process.env.KNOWLEDGE_SDK_HMAC_SECRET;
     else process.env.KNOWLEDGE_SDK_HMAC_SECRET = prevSecret;
   }
+});
+
+test('Conversational agent project initiation: propose_project_initiation -> human confirmation -> WorkbenchStore + KnowledgeOS space + PH-INI charter + DMTA kickoff', async () => {
+  const { WorkbenchStore } = await import('./workbenchStore.ts');
+  const { buildProposalReviewFormDocument } = await import('./knowledgeAssetTemplates.ts');
+  const gw = new KnowledgeGateway(null);
+  const store = new WorkbenchStore(null);
+
+  // 1. QA SoD and CRO bot are strictly blocked from initiating new projects
+  const qaDenied = gw.invokeMcpTool({
+    toolName: 'propose_project_initiation',
+    args: {
+      projectId: 'PRJ-EGFR-C797S',
+      name: 'EGFR C797S 抑制剂',
+      target: 'EGFR C797S',
+      indication: 'NSCLC',
+      rationale: 'QA should be blocked',
+    },
+    actor: '赵谨言 (QA)',
+    role: 'QA 合规官',
+  });
+  assert.equal(qaDenied.status, 403);
+
+  const croDenied = gw.invokeMcpTool({
+    toolName: 'propose_project_initiation',
+    args: {
+      projectId: 'PRJ-EGFR-C797S',
+      name: 'EGFR C797S 抑制剂',
+      target: 'EGFR C797S',
+      indication: 'NSCLC',
+      rationale: 'CRO bot should be blocked',
+      botId: 'openbot-cro-coordinator',
+    },
+    actor: 'CRO Bot',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(croDenied.status, 403);
+
+  // 2. Daibai Steward proposes a brand-new pipeline after conversational intake
+  const proposeRes = gw.invokeMcpTool({
+    toolName: 'propose_project_initiation',
+    args: {
+      projectId: 'PRJ-EGFR-C797S',
+      name: 'EGFR C797S 第四代选择性抑制剂',
+      target: 'EGFR C797S',
+      indication: '非小细胞肺癌（奥希替尼耐药）',
+      modality: 'small_molecule',
+      mechanism: '非共价别构/ATP竞争双机制抑制剂',
+      leadScientist: '林知行 博士',
+      tppIc50MaxNm: 10,
+      tppHergMinUm: 30,
+      tppNotes: '口服生物利用度 F >= 35%，脑穿透 Kp,uu >= 0.3',
+      rationale: '针对三代 EGFR-TKI 奥希替尼耐药后的 C797S 突变患者群体，通过与用户对话明确 TPP 与立项依据。',
+      botId: 'daibai-steward',
+    },
+    actor: '林知行 博士',
+    role: '项目负责人',
+  });
+  assert.equal(proposeRes.status, 200);
+  const resultBody = (proposeRes.body as unknown as {
+    result: {
+      requiresHumanConfirmation: boolean;
+      proposal: { proposalId: string; projectId: string; spaceId: string; status: string; proposalType: string };
+    };
+  }).result;
+  assert.equal(resultBody.requiresHumanConfirmation, true);
+  assert.equal(resultBody.proposal.projectId, 'PRJ-EGFR-C797S');
+  assert.equal(resultBody.proposal.spaceId, 'SPC-EGFR-C797S');
+  assert.equal(resultBody.proposal.status, 'pending_review');
+  assert.equal(resultBody.proposal.proposalType, 'project_initiation');
+
+  // 3. Human confirms initiation -> WorkbenchStore creates project + KnowledgeGateway creates space + PH-INI charter + routes to bot_medchem_designer
+  const reviewRes = gw.reviewAgentProposal({
+    proposalId: resultBody.proposal.proposalId,
+    decision: 'approve',
+    actor: '林知行 博士',
+    role: '项目负责人',
+    reviewNote: '确认立项参数无误，启动 AI 驱动 DMTA 闭环。',
+  });
+  assert.equal(reviewRes.status, 200);
+
+  const created = store.createProject(
+    {
+      id: 'PRJ-EGFR-C797S',
+      name: 'EGFR C797S 第四代选择性抑制剂',
+      target: 'EGFR C797S',
+      indication: '非小细胞肺癌（奥希替尼耐药）',
+      leadScientist: '林知行 博士',
+      modalities: ['small_molecule'],
+    },
+    { maxIc50Nm: 10, updatedBy: '林知行 博士' },
+  );
+  assert.equal(created.created, true);
+  assert.equal(created.project.id, 'PRJ-EGFR-C797S');
+  assert.equal(store.getState().tppProfiles['PRJ-EGFR-C797S'].thresholds.maxIc50Nm, 10);
+
+  const spaceRes = await gw.ensureSpaceForProject({
+    project: created.project,
+    actor: '林知行 博士',
+    role: '项目负责人',
+  });
+  assert.equal(spaceRes.created, true);
+  assert.equal(spaceRes.space.spaceId, 'SPC-EGFR-C797S');
+
+  const nextStage = gw.resolveNextStageForProposal('project_initiation');
+  assert.equal(nextStage.botId, 'bot_medchem_designer');
+  assert.equal(nextStage.nextStage, 'initial_dmta_kickoff');
+
+  const proposalRecord = reviewRes.body.proposal as import('./knowledgeGateway.ts').AgentProposalRecord;
+  const charter = buildProposalReviewFormDocument({
+    proposal: proposalRecord,
+    decision: 'approve',
+    actor: '林知行 博士',
+    role: '项目负责人',
+    molecules: [],
+  });
+  assert.equal(charter.classCode, 'PH-INI');
+  assert.ok(charter.docCode.startsWith('PH-INI-'));
+  assert.ok(charter.markdown.includes('EGFR C797S'));
+  assert.ok(charter.markdown.includes('bot_medchem_designer'));
 });
 
 
