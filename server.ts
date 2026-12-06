@@ -1231,6 +1231,154 @@ async function startServer() {
     res.json({ ok: true, removed, projectId, email });
   });
 
+  const resolveOpenBotGatewayBaseUrl = () => {
+    const raw =
+      process.env.OPENBOT_GATEWAY_BASE_URL?.trim() ||
+      process.env.OPENBOT_CRO_BOT_WEBHOOK_URL?.trim() ||
+      process.env.OPENBOT_EVENTS_WEBHOOK_URL?.trim() ||
+      'http://127.0.0.1:18789';
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.protocol}//${parsed.host}`;
+    } catch {
+      return 'http://127.0.0.1:18789';
+    }
+  };
+
+  app.post('/api/integration/openbot/cro-comm/send-email', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const role = getRole(req);
+    if (role === '外部 CRO' || role === 'QA 合规官') {
+      res.status(403).json({
+        error: 'CRO_EMAIL_SEND_FORBIDDEN',
+        message: `${role} 无权触发外部 CRO 邮件发送。`,
+      });
+      return;
+    }
+    const senderIdentity = croCommGovernanceStore.getSenderIdentity();
+    if (!senderIdentity.enabled) {
+      res.status(400).json({
+        error: 'CRO_SENDER_NOT_AUTHORIZED',
+        message: '请先授权并启用「CRO 外协协调数字人」的对外专用联络邮箱。',
+      });
+      return;
+    }
+    const projectId = String(req.body?.projectId || 'PRJ-MTRJ-01').trim();
+    const requestedEmails = Array.isArray(req.body?.recipients)
+      ? (req.body.recipients as unknown[]).filter((e): e is string => typeof e === 'string')
+      : undefined;
+    const validation = croCommGovernanceStore.validateRecipientsForProject(
+      projectId,
+      requestedEmails,
+    );
+    if (validation.blocked.length > 0) {
+      res.status(403).json({
+        error: 'CRO_RECIPIENT_NOT_WHITELISTED',
+        message: `以下收件邮箱不在项目 ${projectId} 白名单内，已拦截外发：${validation.blocked.join(', ')}`,
+      });
+      return;
+    }
+    if (validation.allowed.length === 0) {
+      res.status(400).json({
+        error: 'CRO_WHITELIST_EMPTY',
+        message: `项目 ${projectId} 尚未登记任何外部 CRO 白名单邮箱。`,
+      });
+      return;
+    }
+
+    const taskId = String(req.body?.taskId || 'EXP-2026-045').trim();
+    const subject =
+      typeof req.body?.subject === 'string' && req.body.subject.trim()
+        ? req.body.subject.trim()
+        : `[灵犀药枢-NexPharma 盲样派单] ${taskId} · ${projectId} 湿实验外协协同`;
+    const bodyText =
+      typeof req.body?.bodyText === 'string' && req.body.bodyText.trim()
+        ? req.body.bodyText.trim()
+        : [
+            `您好（${validation.allowed.map((e) => `${e.contactName}/${e.croPartner}`).join('、')}）：`,
+            ``,
+            `灵犀药枢项目 ${projectId} 已通过内部审批并由 CRO 外协协调数字人（openbot-cro-coordinator）向您派发盲样实验工单 ${taskId}。`,
+            `- 盲样编码：LOT-MASKED-${projectId.replace(/^PRJ-/, '')}-001（未公开 SMILES 已按 CONFIDENTIAL_IP 强制脱敏）`,
+            `- 发件授权邮箱：${senderIdentity.authorizedSenderEmail}（授权人：${senderIdentity.grantorActor || '项目负责人'}）`,
+            `- 请直接回复本邮件确认收样、告知预计交付日期，或在实验完成后直接回复测定结果（请保留主题中的工单号 ${taskId}），我们的数字人将自动收信审查并推送给项目负责人复核。`,
+          ].join('\n');
+
+    const payload = {
+      senderIdentity,
+      recipients: validation.allowed.map((e) => e.email),
+      projectId,
+      taskId,
+      subject,
+      bodyText,
+      traceId: `trc_cromail_send_${Date.now().toString(36)}`,
+    };
+    const bodyStr = JSON.stringify(payload);
+    const hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || '';
+    const fwdHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (hmacSecret) {
+      fwdHeaders['X-NexPharma-Signature'] = crypto
+        .createHmac('sha256', hmacSecret)
+        .update(bodyStr)
+        .digest('hex');
+    }
+
+    try {
+      const gwBase = resolveOpenBotGatewayBaseUrl();
+      const gwRes = await fetch(`${gwBase}/webhooks/cro-mail/send`, {
+        method: 'POST',
+        headers: fwdHeaders,
+        body: bodyStr,
+        signal: AbortSignal.timeout(25_000),
+      });
+      const gwBody = (await gwRes.json().catch(() => ({}))) as Record<string, unknown>;
+      res.status(gwRes.ok ? 200 : gwRes.status).json(gwBody);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: 'OPENBOT_GATEWAY_UNREACHABLE',
+        message: `调用 OpenBot 发信网关失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/integration/openbot/cro-comm/poll-inbox', async (req, res) => {
+    const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });
+    if (!auth.ok) {
+      res.status(401).json({ error: auth.error, message: auth.message });
+      return;
+    }
+    const bodyStr = '{}';
+    const hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || '';
+    const fwdHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (hmacSecret) {
+      fwdHeaders['X-NexPharma-Signature'] = crypto
+        .createHmac('sha256', hmacSecret)
+        .update(bodyStr)
+        .digest('hex');
+    }
+    try {
+      const gwBase = resolveOpenBotGatewayBaseUrl();
+      const gwRes = await fetch(`${gwBase}/webhooks/cro-mail/poll`, {
+        method: 'POST',
+        headers: fwdHeaders,
+        body: bodyStr,
+        signal: AbortSignal.timeout(25_000),
+      });
+      const gwBody = (await gwRes.json().catch(() => ({}))) as Record<string, unknown>;
+      res.status(gwRes.ok ? 200 : gwRes.status).json(gwBody);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: 'OPENBOT_GATEWAY_UNREACHABLE',
+        message: `调用 OpenBot 收信巡检失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
   // ==================== Digital Worker Command Center Telemetry ====================
   app.get('/api/integration/openbot/worker-telemetry', (req, res) => {
     const auth = verifyMcpCallerAuth(req, { allowSameOriginUi: true });

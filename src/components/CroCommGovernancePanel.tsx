@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Mail, Plus, ShieldCheck, Trash2, CheckCircle2, AlertTriangle } from 'lucide-react';
+import {
+  Mail,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  CheckCircle2,
+  AlertTriangle,
+  Send,
+  Inbox,
+} from 'lucide-react';
 import type { OpenBotIdentity } from '../services/knowledgeClient';
 
 interface CroSenderIdentity {
@@ -49,6 +58,8 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
   const [newContact, setNewContact] = useState('');
   const [savingSender, setSavingSender] = useState(false);
   const [savingWhitelist, setSavingWhitelist] = useState(false);
+  const [sendingMail, setSendingMail] = useState(false);
+  const [pollingInbox, setPollingInbox] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -191,6 +202,86 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     }
   };
 
+  const handleSendLiveCroEmail = async () => {
+    setSendingMail(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/integration/openbot/cro-comm/send-email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-KB-Actor': encodeURIComponent(identity.actor),
+          'X-OpenBot-Role': encodeURIComponent(identity.role),
+        },
+        body: JSON.stringify({ projectId: selectedProjectId }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        from?: string;
+        sent?: Array<{ to: string; messageId: string }>;
+        reason?: string;
+        message?: string;
+      };
+      if (!res.ok || body.ok === false) {
+        setError(body.reason || body.message || `发信失败 HTTP ${res.status}`);
+        return;
+      }
+      const sentList = (body.sent || []).map((s) => s.to).join('、');
+      setFeedback(
+        `已由 CRO 外协协调数字人通过授权邮箱 ${body.from || senderIdentity?.authorizedSenderEmail} 实发脱敏盲样邮件至：${sentList}（并已推送气泡至 OpenBot「CRO 运营助理」与「创新药项目管理」）。`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '实发外协邮件失败');
+    } finally {
+      setSendingMail(false);
+    }
+  };
+
+  const handlePollInboxNow = async () => {
+    setPollingInbox(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/integration/openbot/cro-comm/poll-inbox', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-KB-Actor': encodeURIComponent(identity.actor),
+          'X-OpenBot-Role': encodeURIComponent(identity.role),
+        },
+        body: '{}',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        checkedCount?: number;
+        matchedCount?: number;
+        processed?: Array<{ from: string; subject: string; proposalId?: string }>;
+        reason?: string;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok || body.ok === false) {
+        setError(body.error || body.reason || body.message || `收信巡检失败 HTTP ${res.status}`);
+        return;
+      }
+      const processedCount = body.processed?.length ?? 0;
+      if (processedCount > 0) {
+        setFeedback(
+          `查收完成（扫描 ${body.checkedCount ?? 0} 封）：命中 ${processedCount} 封白名单外协回信，数字人已初审并生成待审提案（${body.processed!.map((p) => p.proposalId || p.subject).join('、')}），已推送气泡至 OpenBot 前端等待复核！`,
+        );
+      } else {
+        setFeedback(
+          `查收完成（扫描收件箱最近 ${body.checkedCount ?? 0} 封邮件）：暂无新的白名单外协回信（系统同时每 60 秒自动后台查收）。`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '查收外协回信失败');
+    } finally {
+      setPollingInbox(false);
+    }
+  };
+
   const projectOptions = Array.from(
     new Set([activeProjectId, 'PRJ-MTRJ-01', 'PRJ-KRAS-G12D', 'PRJ-TYK2-AUTO', ...entries.map((e) => e.projectId)].filter(Boolean)),
   );
@@ -214,9 +305,26 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
             CRO 外协数字人运营身份授权 &amp; 项目外部邮箱白名单
           </h3>
         </div>
-        <span className={`text-[11px] ${subClass}`}>
-          发件人须经运营授权 · 收件人须在项目白名单内（支持研发平台配置或由 OpenBot「CRO 运营助理」维护）
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={sendingMail || !senderIdentity?.enabled || projectEntries.length === 0}
+            onClick={() => void handleSendLiveCroEmail()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-45"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {sendingMail ? '数字人发信中...' : `实发 ${selectedProjectId} 盲样邮件`}
+          </button>
+          <button
+            type="button"
+            disabled={pollingInbox || !senderIdentity?.enabled}
+            onClick={() => void handlePollInboxNow()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold disabled:opacity-45"
+          >
+            <Inbox className="w-3.5 h-3.5" />
+            {pollingInbox ? '查收审查中...' : '立即查收并审查外协回信'}
+          </button>
+        </div>
       </div>
 
       {feedback && (
