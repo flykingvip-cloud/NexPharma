@@ -232,6 +232,7 @@ export interface NexPharmaDomainEvent {
 }
 
 export type AgentProposalType =
+  | 'project_initiation'
   | 'cro_dispatch_draft'
   | 'sar_modification'
   | 'fto_risk_review'
