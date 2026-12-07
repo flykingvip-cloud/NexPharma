@@ -4159,12 +4159,27 @@ export class KnowledgeGateway {
         : INITIAL_MOLECULES;
     const moleculeId = typeof args.moleculeId === 'string' ? args.moleculeId : 'MF-108';
     const mol = moleculePool.find((m) => m.id === moleculeId) || moleculePool[0];
+    const resolveRequestedProjectId = (): string => {
+      const candidates = [
+        args.projectId,
+        args.pipelineId,
+        args.pipelineCode,
+        typeof args.spaceId === 'string' && args.spaceId.trim()
+          ? args.spaceId.trim().replace(/^SPC-/i, 'PRJ-')
+          : '',
+      ];
+      for (const raw of candidates) {
+        if (typeof raw === 'string' && raw.trim()) {
+          return raw.trim();
+        }
+      }
+      return '';
+    };
+    const requestedProjectId = resolveRequestedProjectId();
     const space = this.getSpaceByProjectOrSpaceId(
       typeof args.spaceId === 'string'
         ? args.spaceId
-        : typeof args.projectId === 'string'
-          ? args.projectId
-          : mol.projectId,
+        : requestedProjectId || mol.projectId,
     );
     const spaceId = space?.spaceId || 'SPC-KRAS-G12D';
 
@@ -4364,10 +4379,7 @@ export class KnowledgeGateway {
         break;
       }
       case 'submit_agent_proposal': {
-        const projectId =
-          typeof args.projectId === 'string' && args.projectId.trim()
-            ? args.projectId.trim()
-            : mol.projectId;
+        const projectId = requestedProjectId || mol.projectId;
         const proposalTypeRaw = typeof args.proposalType === 'string' ? args.proposalType : 'sar_modification';
         const validTypes: AgentProposalType[] = [
           'cro_dispatch_draft',
@@ -4580,10 +4592,7 @@ export class KnowledgeGateway {
         break;
       }
       case 'get_project_progress': {
-        const reqPid =
-          typeof args.projectId === 'string' && args.projectId.trim()
-            ? args.projectId.trim()
-            : '';
+        const reqPid = requestedProjectId;
         const projectPool =
           Array.isArray(params.projects) && params.projects.length > 0 ? params.projects : PROJECTS;
         const matchedProject = reqPid
@@ -4747,10 +4756,7 @@ export class KnowledgeGateway {
         break;
       }
       case 'submit_ai4s_compute_job': {
-        const projectId =
-          typeof args.projectId === 'string' && args.projectId.trim()
-            ? args.projectId.trim()
-            : mol.projectId;
+        const projectId = requestedProjectId || mol.projectId;
         const taskTypeRaw = typeof args.taskType === 'string' ? args.taskType : 'admet_herg_predict';
         const validTasks: Ai4sModelTaskType[] = [
           'molecular_docking_3d',
@@ -4829,7 +4835,7 @@ export class KnowledgeGateway {
         break;
       }
       case 'replay_failed_events': {
-        const reqPid = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+        const reqPid = requestedProjectId;
         const reqEvtId = typeof args.eventId === 'string' ? args.eventId.trim() : '';
         const failedEvents = this.domainEvents.filter(
           (e) =>
