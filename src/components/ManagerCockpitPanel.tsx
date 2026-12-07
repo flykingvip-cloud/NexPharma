@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Clock,
   FileCheck2,
+  Layers,
   ShieldCheck,
   Sparkles,
   XCircle,
@@ -18,16 +21,22 @@ import type {
 } from '../services/knowledgeClient';
 import {
   buildManagerCockpitSnapshot,
+  buildPortfolioHealthOverview,
   type ManagerNextAction,
+  type PortfolioHealthLevel,
 } from '../utils/managerCockpitLogic';
 
 interface ManagerCockpitPanelProps {
   project: ProjectInfo;
+  projects: ProjectInfo[];
   actorName: string;
   molecules: MoleculeCandidate[];
   proposals: AgentProposalRecord[];
+  portfolioProposals?: AgentProposalRecord[];
   croHandoffs: OpenBotCroHandoff[];
   spaceState?: PipelineSpaceState | null;
+  spaces?: PipelineSpaceState[];
+  onSelectProject: (projectId: string) => void;
   onInspectMolecule: (moleculeId: string) => void;
   onOpenCommandCenter: () => void;
   onOpenCandidates: () => void;
@@ -49,16 +58,35 @@ const PROPOSAL_TYPE_LABELS: Record<string, string> = {
 
 export const ManagerCockpitPanel: React.FC<ManagerCockpitPanelProps> = ({
   project,
+  projects,
   actorName,
   molecules,
   proposals,
+  portfolioProposals,
   croHandoffs,
   spaceState,
+  spaces = [],
+  onSelectProject,
   onInspectMolecule,
   onOpenCommandCenter,
   onOpenCandidates,
   onReviewProposal,
 }) => {
+  const effectivePortfolioProposals =
+    portfolioProposals && portfolioProposals.length > 0 ? portfolioProposals : proposals;
+
+  const portfolio = useMemo(
+    () =>
+      buildPortfolioHealthOverview({
+        projects,
+        molecules,
+        proposals: effectivePortfolioProposals,
+        croHandoffs,
+        spaces,
+      }),
+    [projects, molecules, effectivePortfolioProposals, croHandoffs, spaces],
+  );
+
   const snapshot = useMemo(
     () =>
       buildManagerCockpitSnapshot({
@@ -71,10 +99,17 @@ export const ManagerCockpitPanel: React.FC<ManagerCockpitPanelProps> = ({
     [project, molecules, proposals, croHandoffs, spaceState],
   );
 
+  const [portfolioFilter, setPortfolioFilter] = useState<'all' | PortfolioHealthLevel>('all');
+  const [portfolioExpanded, setPortfolioExpanded] = useState<boolean>(true);
   const [reviewTab, setReviewTab] = useState<'pending' | 'deliverables'>(
     snapshot.pendingProposals.length > 0 ? 'pending' : 'deliverables',
   );
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+
+  const filteredPortfolioItems = useMemo(() => {
+    if (portfolioFilter === 'all') return portfolio.items;
+    return portfolio.items.filter((item) => item.health === portfolioFilter);
+  }, [portfolio.items, portfolioFilter]);
 
   const handleActionClick = (target: ManagerNextAction['targetAction']) => {
     if (target.kind === 'evidence' || target.kind === 'pcc_modal') {
@@ -164,10 +199,252 @@ export const ManagerCockpitPanel: React.FC<ManagerCockpitPanelProps> = ({
         </div>
       </div>
 
+      {/* Portfolio View: Multi-Pipeline RAG Health Overview */}
+      {portfolio.totalPipelines > 0 && (
+        <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <span className="text-xs font-semibold text-slate-800">
+                多管线组合视图 · 跨管线红黄绿健康度总览
+              </span>
+              <span className="text-[11px] text-slate-500">
+                共 {portfolio.totalPipelines} 条在研管线 · 点击任意卡片即可切换聚焦
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setPortfolioFilter('all')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded-full border transition-colors ${
+                  portfolioFilter === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                全部 ({portfolio.totalPipelines})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortfolioFilter('red')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full border transition-colors ${
+                  portfolioFilter === 'red'
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    portfolioFilter === 'red' ? 'bg-white' : 'bg-rose-500'
+                  }`}
+                />
+                红灯 ({portfolio.redCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortfolioFilter('amber')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full border transition-colors ${
+                  portfolioFilter === 'amber'
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    portfolioFilter === 'amber' ? 'bg-white' : 'bg-amber-500'
+                  }`}
+                />
+                黄灯 ({portfolio.amberCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPortfolioFilter('green')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full border transition-colors ${
+                  portfolioFilter === 'green'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    portfolioFilter === 'green' ? 'bg-white' : 'bg-emerald-500'
+                  }`}
+                />
+                绿灯 ({portfolio.greenCount})
+              </button>
+
+              <span className="hidden md:inline-block mx-1 text-slate-300">|</span>
+              <span className="hidden md:inline-block text-[11px] text-slate-600">
+                全组合待拍板 <strong className="text-slate-900">{portfolio.totalPendingApprovals}</strong> · 在途 CRO{' '}
+                <strong className="text-slate-900">{portfolio.totalOpenCro}</strong> · PCC 候选{' '}
+                <strong className="text-emerald-700">{portfolio.totalPccCandidates}</strong>
+              </span>
+
+              <button
+                type="button"
+                onClick={() => setPortfolioExpanded((prev) => !prev)}
+                className="ml-1 inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] text-slate-600 hover:text-slate-900 rounded border border-slate-200 bg-white"
+              >
+                {portfolioExpanded ? (
+                  <>
+                    收起 <ChevronUp className="w-3 h-3" />
+                  </>
+                ) : (
+                  <>
+                    展开 <ChevronDown className="w-3 h-3" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {portfolioExpanded && (
+            <div className="mt-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+              {filteredPortfolioItems.length === 0 ? (
+                <div className="col-span-full text-center py-4 text-xs text-slate-500 bg-white rounded-lg border border-dashed border-slate-200">
+                  当前筛选条件下暂无匹配管线
+                </div>
+              ) : (
+                filteredPortfolioItems.map((item) => {
+                  const isActive = item.projectId === project.id;
+                  const healthPalette =
+                    item.health === 'red'
+                      ? {
+                          badge: 'bg-rose-100 text-rose-800 border-rose-200',
+                          dot: 'bg-rose-500',
+                          bar: 'bg-rose-500',
+                          border: isActive
+                            ? 'border-indigo-500 ring-2 ring-indigo-100'
+                            : 'border-rose-200 hover:border-rose-300',
+                        }
+                      : item.health === 'amber'
+                        ? {
+                            badge: 'bg-amber-100 text-amber-800 border-amber-200',
+                            dot: 'bg-amber-500',
+                            bar: 'bg-amber-500',
+                            border: isActive
+                              ? 'border-indigo-500 ring-2 ring-indigo-100'
+                              : 'border-amber-200 hover:border-amber-300',
+                          }
+                        : {
+                            badge: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+                            dot: 'bg-emerald-500',
+                            bar: 'bg-emerald-500',
+                            border: isActive
+                              ? 'border-indigo-500 ring-2 ring-indigo-100'
+                              : 'border-slate-200 hover:border-emerald-300',
+                          };
+
+                  return (
+                    <button
+                      key={item.projectId}
+                      type="button"
+                      onClick={() => onSelectProject(item.projectId)}
+                      className={`text-left rounded-lg border bg-white p-3 transition-all shadow-2xs hover:shadow-xs ${healthPalette.border}`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono text-[11px] font-semibold text-slate-900">
+                              {item.projectCode}
+                            </span>
+                            {isActive && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-600 text-white">
+                                当前聚焦
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-medium text-slate-800 truncate mt-0.5">
+                            {item.projectName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            靶点：{item.target}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded-full border ${healthPalette.badge}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${healthPalette.dot}`} />
+                          {item.healthLabel}
+                        </span>
+                      </div>
+
+                      {/* Mini Stage Progress */}
+                      <div className="mt-2.5">
+                        <div className="flex items-center justify-between text-[11px] mb-1">
+                          <span className="text-slate-600 font-medium">
+                            阶段 {item.currentStageOrder}/6 · {item.currentStageLabel}
+                          </span>
+                          <span className="font-mono text-slate-500">{item.progressPct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${healthPalette.bar}`}
+                            style={{ width: `${Math.min(100, Math.max(8, item.progressPct))}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Compact KPI Chips */}
+                      <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-[11px]">
+                        <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100 flex items-center justify-between">
+                          <span className="text-slate-500">待拍板</span>
+                          <span
+                            className={`font-semibold ${
+                              item.pendingApprovalCount > 0 ? 'text-rose-700' : 'text-slate-700'
+                            }`}
+                          >
+                            {item.pendingApprovalCount}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100 flex items-center justify-between">
+                          <span className="text-slate-500">在途CRO</span>
+                          <span
+                            className={`font-semibold ${
+                              item.openCroCount > 0 ? 'text-amber-700' : 'text-slate-700'
+                            }`}
+                          >
+                            {item.openCroCount}
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100 flex items-center justify-between">
+                          <span className="text-slate-500">PCC</span>
+                          <span
+                            className={`font-semibold ${
+                              item.pccCandidatesCount > 0 ? 'text-emerald-700' : 'text-slate-700'
+                            }`}
+                          >
+                            {item.pccCandidatesCount}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Health Reason & Next Step Hint */}
+                      <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-600 truncate" title={item.healthReason}>
+                          {item.healthReason}
+                        </span>
+                        <span className="shrink-0 font-medium text-indigo-600">
+                          {isActive ? '已聚焦' : '切换 →'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 6-Stage Milestone Progress Strip */}
       <div className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-200">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-xs font-semibold text-slate-700">当前管线里程碑进度</span>
+          <span className="text-xs font-semibold text-slate-700">
+            当前聚焦管线里程碑进度（{project.code}）
+          </span>
           <span className="text-xs font-medium text-indigo-700">
             综合推进 {snapshot.progressPct}%
           </span>
