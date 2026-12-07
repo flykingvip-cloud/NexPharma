@@ -1559,6 +1559,70 @@ export default function App() {
     return true;
   };
 
+  // Escalate high dry-wet deviation directly back into OpenBot frontend medchem execution loop
+  const handleEscalateDeviationToOpenBot = async (
+    moleculeId: string,
+    summary: string,
+    metricLabels: string[],
+  ): Promise<boolean> => {
+    const ingestRes = await knowledgeClient.ingestAsset(identity, {
+      spaceId: activeSpaceId,
+      category: 'SAR 偏差纠偏交办',
+      title: `干湿高偏差交办前端药化数字人：${moleculeId}`,
+      content: summary,
+      moleculeIds: [moleculeId],
+      snapshotRef: `${activeProject.code} · ${moleculeId}`,
+      eventType: 'DECISION_RECORDED',
+    });
+    if (await handleBlockedIngest(ingestRes)) return false;
+
+    emitOpenBotEvent({
+      eventType: 'WET_LAB_DEVIATION_HIGH',
+      summary,
+      projectId: activeProject.id,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+      payload: {
+        deviationSummary: summary,
+        metricLabels,
+      },
+    });
+    showNotice(`已将 ${moleculeId} 偏差预警交办至 OpenBot 前端「药化研发助理」执行纠偏（已写入审计链）`);
+    await refreshKnowledgeState();
+    return true;
+  };
+
+  // Escalate candidate FTO/patent risk check directly into OpenBot frontend IP/FTO execution loop
+  const handleEscalateFtoToOpenBot = async (
+    moleculeId: string,
+    summary: string,
+  ): Promise<boolean> => {
+    const ingestRes = await knowledgeClient.ingestAsset(identity, {
+      spaceId: activeSpaceId,
+      category: '专利 FTO 深度核查交办',
+      title: `FTO 专利核查交办前端 IP 助理：${moleculeId}`,
+      content: summary,
+      moleculeIds: [moleculeId],
+      snapshotRef: `${activeProject.code} · ${moleculeId}`,
+      eventType: 'DECISION_RECORDED',
+    });
+    if (await handleBlockedIngest(ingestRes)) return false;
+
+    emitOpenBotEvent({
+      eventType: 'CANDIDATE_FTO_SCAN_NEEDED',
+      summary,
+      projectId: activeProject.id,
+      moleculeId,
+      traceId: ingestRes.audit?.v21Trace?.trace_id,
+      payload: {
+        ftoSummary: summary,
+      },
+    });
+    showNotice(`已将 ${moleculeId} 交办至 OpenBot 前端「IP/专利与注册助理」执行深度 FTO 核查（已写入审计链）`);
+    await refreshKnowledgeState();
+    return true;
+  };
+
   // OpenBot Digital Worker Automation Handlers (Proposal Inbox + AI4S Gateway + Autonomous Cycle)
   const handleReviewAgentProposal = async (
     proposal: AgentProposalRecord,
@@ -2117,6 +2181,10 @@ export default function App() {
               setActiveMoleculeId(molId);
               setActiveView('dmta');
             }}
+            onTriggerRetrain={handleTriggerRetrain}
+            onEscalateDeviation={handleEscalateDeviationToOpenBot}
+            onEscalateFto={handleEscalateFtoToOpenBot}
+            onOpenCommandCenter={() => setActiveView('command')}
             onTriggerFreezeModal={() => setFreezeModalOpen(true)}
             onOpenPccReport={() => setPccReportOpen(true)}
             onOpenAssayImport={() => setAssayImportOpen(true)}
