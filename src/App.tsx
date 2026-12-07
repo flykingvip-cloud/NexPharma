@@ -70,8 +70,6 @@ import {
   type PipelineSpaceState,
 } from './services/knowledgeClient';
 import { PipelineOverview } from './components/PipelineOverview';
-import { ManagerCockpitPanel } from './components/ManagerCockpitPanel';
-import { isRdManagerRole } from './utils/managerCockpitLogic';
 import { CandidateWorkbench } from './components/CandidateWorkbench';
 import { MoleculeEvidence } from './components/MoleculeEvidence';
 import { DmtaLineage } from './components/DmtaLineage';
@@ -234,7 +232,6 @@ export default function App() {
   const [assets, setAssets] = useState<KnowledgeAssetHit[]>([]);
   const [croHandoffs, setCroHandoffs] = useState<OpenBotCroHandoff[]>([]);
   const [agentProposals, setAgentProposals] = useState<AgentProposalRecord[]>([]);
-  const [portfolioProposals, setPortfolioProposals] = useState<AgentProposalRecord[]>([]);
   const [ai4sJobs, setAi4sJobs] = useState<Ai4sComputeJob[]>([]);
   const [domainEvents, setDomainEvents] = useState<NexPharmaDomainEvent[]>([]);
   const [automationSummary, setAutomationSummary] = useState<AutomationSummary | null>(null);
@@ -502,21 +499,17 @@ export default function App() {
           return;
         }
 
-        const [auditRes, assetsRes, croRes, proposalsRes, ai4sRes, eventsRes, allProposalsRes] =
-          await Promise.all([
-            knowledgeClient.listAuditEvents(sid, identity),
-            knowledgeClient.listAssets(sid, identity),
-            knowledgeClient.listCroHandoffs(identity),
-            knowledgeClient.listAgentProposals(
-              identity,
-              highlightedProposalId ? undefined : activeProjectId,
-            ),
-            knowledgeClient.listAi4sJobs(identity, activeProjectId),
-            knowledgeClient.listDomainEvents(identity, activeProjectId),
-            isRdManagerRole(identity.role)
-              ? knowledgeClient.listAgentProposals(identity, undefined)
-              : Promise.resolve(null),
-          ]);
+        const [auditRes, assetsRes, croRes, proposalsRes, ai4sRes, eventsRes] = await Promise.all([
+          knowledgeClient.listAuditEvents(sid, identity),
+          knowledgeClient.listAssets(sid, identity),
+          knowledgeClient.listCroHandoffs(identity),
+          knowledgeClient.listAgentProposals(
+            identity,
+            highlightedProposalId ? undefined : activeProjectId,
+          ),
+          knowledgeClient.listAi4sJobs(identity, activeProjectId),
+          knowledgeClient.listDomainEvents(identity, activeProjectId),
+        ]);
         if (highlightedProposalId) {
           const targetProp = proposalsRes.proposals.find(
             (p) => p.proposalId === highlightedProposalId,
@@ -530,11 +523,6 @@ export default function App() {
         setAssets(assetsRes.assets);
         setCroHandoffs(croRes.handoffs);
         setAgentProposals(proposalsRes.proposals);
-        if (allProposalsRes) {
-          setPortfolioProposals(allProposalsRes.proposals);
-        } else {
-          setPortfolioProposals(proposalsRes.proposals);
-        }
         setAi4sJobs(ai4sRes.jobs);
         setDomainEvents(eventsRes.events);
         setAutomationSummary(proposalsRes.summary);
@@ -1595,9 +1583,6 @@ export default function App() {
       setAgentProposals((prev) =>
         prev.map((item) => (item.proposalId === updated.proposalId ? updated : item)),
       );
-      setPortfolioProposals((prev) =>
-        prev.map((item) => (item.proposalId === updated.proposalId ? updated : item)),
-      );
     }
 
     if (decision === 'reject') {
@@ -2069,40 +2054,20 @@ export default function App() {
         ) : (
           <>
         {activeView === 'overview' && (
-          <>
-            {isRdManagerRole(identity.role) && (
-              <ManagerCockpitPanel
-                project={activeProject}
-                projects={projects}
-                actorName={identity.actor}
-                molecules={molecules}
-                proposals={agentProposals}
-                portfolioProposals={portfolioProposals}
-                croHandoffs={croHandoffs}
-                spaceState={activeSpace}
-                spaces={spaces}
-                onSelectProject={handleProjectChange}
-                onInspectMolecule={handleInspectMolecule}
-                onOpenCommandCenter={() => setActiveView('command')}
-                onOpenCandidates={() => setActiveView('candidates')}
-                onReviewProposal={handleReviewAgentProposal}
-              />
-            )}
-            <PipelineOverview
-              project={activeProject}
-              stages={PIPELINE_STAGES}
-              molecules={molecules}
-              tasks={tasks}
-              croHandoffs={croHandoffs}
-              modalityFilter={modalityFilter}
-              onOpenStageInWorkbench={handleOpenStageInWorkbench}
-              onInspectMolecule={handleInspectMolecule}
-              onOpenDispatch={handleOpenDispatch}
-              onOpenTaskQueue={handleOpenTaskQueue}
-              onOpenAssayImport={() => setAssayImportOpen(true)}
-              onOpenDmta={() => setActiveView('dmta')}
-            />
-          </>
+          <PipelineOverview
+            project={activeProject}
+            stages={PIPELINE_STAGES}
+            molecules={molecules}
+            tasks={tasks}
+            croHandoffs={croHandoffs}
+            modalityFilter={modalityFilter}
+            onOpenStageInWorkbench={handleOpenStageInWorkbench}
+            onInspectMolecule={handleInspectMolecule}
+            onOpenDispatch={handleOpenDispatch}
+            onOpenTaskQueue={handleOpenTaskQueue}
+            onOpenAssayImport={() => setAssayImportOpen(true)}
+            onOpenDmta={() => setActiveView('dmta')}
+          />
         )}
 
         {activeView === 'candidates' && (
