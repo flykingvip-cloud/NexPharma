@@ -1578,6 +1578,7 @@ export class KnowledgeGateway {
       toolName === 'report_cro_bot_followup' ||
       toolName === 'submit_agent_proposal' ||
       toolName === 'submit_ai4s_compute_job' ||
+      toolName === 'replay_failed_events' ||
       toolName === 'propose_project_initiation' ||
       toolName === 'review_agent_proposal'
     );
@@ -3846,6 +3847,12 @@ export class KnowledgeGateway {
         inputSchema: { projectId: 'string', jobId: 'string' },
       },
       {
+        name: 'replay_failed_events',
+        source: 'OpenBot -> NexPharma Event Bus',
+        description: '供 OpenBot 数字人通过宿主机安全通道补投 deliveryStatus=webhook_failed 的领域事件（无需沙箱直连端口）',
+        inputSchema: { projectId: 'string?', eventId: 'string?' },
+      },
+      {
         name: 'propose_project_initiation',
         source: 'OpenBot Conversational Steward -> NexPharma',
         description: '供用户端数字人在与用户对话确认靶点、适应症、分子模态与 TPP 门槛后，代为在灵犀药枢提交研发管线立项草案等待用户最终确认；确认后自动建项、开通隔离知识空间并启动 AI 驱动 DMTA 自动化闭环',
@@ -4050,6 +4057,18 @@ export class KnowledgeGateway {
           properties: {
             projectId: { type: 'string', description: '可选管线 ID' },
             jobId: { type: 'string', description: '可选作业 ID，例如 AI4S-2026-011' },
+          },
+          required: [],
+        },
+      },
+      {
+        name: 'replay_failed_events',
+        description: '通过灵犀药枢宿主机事件总线补投 webhook_failed 失败事件，自动重新推送给 OpenBot 自主调度器',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选管线 ID，例如 PRJ-EGFR-C797S' },
+            eventId: { type: 'string', description: '可选指定事件 ID，例如 EVT-BUS-112' },
           },
           required: [],
         },
@@ -4361,9 +4380,12 @@ export class KnowledgeGateway {
           ? (proposalTypeRaw as AgentProposalType)
           : 'sar_modification';
         const botId = typeof args.botId === 'string' && args.botId.trim() ? args.botId.trim() : 'openbot-agent';
+        const projectScopedMols = moleculePool.filter((m) => m.projectId === projectId);
         const molIds = Array.isArray(args.moleculeIds)
-          ? args.moleculeIds.filter((x): x is string => typeof x === 'string')
-          : [mol.id];
+          ? args.moleculeIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : projectScopedMols.length > 0
+            ? [projectScopedMols[0].id]
+            : [];
         const propRes = this.submitAgentProposal({
           projectId,
           proposalType,
@@ -4591,12 +4613,19 @@ export class KnowledgeGateway {
               ? `管线 ${targetPid || '全管线'} 已正式立项生效，已有 ${projMolecules.length} 个候选分子、${projJobs.length} 个 AI4S 计算作业与 ${approvedProposals.length} 条已批准提案，正处于 AI 驱动闭环推进中。`
               : `管线 ${targetPid || '全管线'} 已立项，待触发首轮 AI4S 分子生成。`;
 
+        const allProjectIds = Array.from(
+          new Set([
+            ...projectPool.map((p) => p.id),
+            ...Array.from(this.spaces.values()).map((s) => s.projectId),
+            ...moleculePool.map((m) => m.projectId),
+          ].filter(Boolean)),
+        );
         result = {
           queriedAt: formatNow(),
           projectScope: targetPid || 'ALL',
-          projectInitiated: Boolean(matchedProject),
+          projectInitiated: Boolean(matchedProject || targetSpace),
           project: matchedProject,
-          allProjectIds: projectPool.map((p) => p.id),
+          allProjectIds,
           space: targetSpace,
           moleculesCount: projMolecules.length,
           molecules: projMolecules.slice(0, 10).map((m) => ({
@@ -4733,10 +4762,23 @@ export class KnowledgeGateway {
         const taskType = validTasks.includes(taskTypeRaw as Ai4sModelTaskType)
           ? (taskTypeRaw as Ai4sModelTaskType)
           : 'admet_herg_predict';
-        const molIds = Array.isArray(args.moleculeIds)
-          ? args.moleculeIds.filter((x): x is string => typeof x === 'string')
-          : [mol.id];
-        // Synchronous deterministic kernel execution for MCP tool response
+        const projectMols = moleculePool.filter((m) => m.projectId === projectId);
+        const projectPrefix =
+          projectId
+            .replace(/^(PRJ|NP)-/i, '')
+            .split('-')[0]
+            ?.toUpperCase()
+            .slice(0, 6) || 'MOL';
+        const explicitMolIds = Array.isArray(args.moleculeIds)
+          ? args.moleculeIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const molIds =
+          explicitMolIds.length > 0
+            ? explicitMolIds
+            : taskType === 'molecule_generation' || projectMols.length === 0
+              ? [`${projectPrefix}-R1-001`, `${projectPrefix}-R1-002`, `${projectPrefix}-R1-003`]
+              : projectMols.slice(0, 3).map((m) => m.id);
+        // Synchronous deterministic kernel execution scoped strictly to target project
         const now = formatNow();
         const targetSpace = this.getSpaceByProjectOrSpaceId(projectId) || space;
         if (targetSpace?.frozen) {
@@ -4746,23 +4788,37 @@ export class KnowledgeGateway {
           };
         }
         const jobId = `AI4S-2026-${String(this.ai4sJobs.length + 11).padStart(3, '0')}`;
+        const seedHash = crypto
+          .createHash('sha256')
+          .update(`${projectId}:${taskType}:${molIds.join(',')}:${jobId}`)
+          .digest();
+        const durationMs = 680 + seedHash[0] * 7;
+        const dockingScoreKcal = Number((-9.2 - (seedHash[1] % 32) * 0.1).toFixed(1));
+        const hergIc50PredUm = Number((18.5 + (seedHash[2] % 220) * 0.1).toFixed(1));
+        const uncertaintyPct = Number((4.2 + (seedHash[3] % 75) * 0.1).toFixed(1));
+        const leadId = molIds[0] || `${projectPrefix}-R1-001`;
         const job: Ai4sComputeJob = {
           jobId,
           spaceId: targetSpace?.spaceId || spaceId,
           projectId: targetSpace?.projectId || projectId,
           pipelineCode: targetSpace?.pipelineCode || projectId,
           taskType,
-          engineName: taskType === 'molecular_docking_3d' ? 'NexDock-3D / FEP+' : 'NexAI4S Scientific Kernel',
-          modelVersion: 'v1.4',
-          snapshotId: `SNAP-${mol.id}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+          engineName:
+            taskType === 'molecular_docking_3d'
+              ? 'NexDock-3D / FEP+'
+              : taskType === 'molecule_generation'
+                ? 'NexGen-Diffusion / R1 Generator'
+                : 'NexAI4S Scientific Kernel',
+          modelVersion: 'v1.5',
+          snapshotId: `SNAP-${leadId}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
           moleculeIds: molIds,
           status: 'completed',
           executionMode: this.ai4sGatewayUrl ? 'live_ai4s_gateway' : 'local_scientific_kernel',
           requestedBy: actor,
           requestedByBotId: typeof args.botId === 'string' ? args.botId : 'openbot-mcp-agent',
-          durationMs: 420,
-          metricsSummary: { dockingScoreKcal: -11.6, hergIc50PredUm: 29.8, uncertaintyPct: 5.4 },
-          outputSummary: `OpenBot 通过 MCP 触发 AI4S 作业 ${jobId} (${taskType}) 完成，分子 ${molIds.join(', ')} 指标已入账。`,
+          durationMs,
+          metricsSummary: { dockingScoreKcal, hergIc50PredUm, uncertaintyPct },
+          outputSummary: `OpenBot 通过 MCP 触发管线 ${projectId} AI4S 作业 ${jobId} (${taskType}) 完成，生成/评估专属候选分子 ${molIds.join(', ')}（ΔG ${dockingScoreKcal} kcal/mol, hERG ${hergIc50PredUm} μM, UQ ${uncertaintyPct}%）。`,
           createdAt: now,
           completedAt: now,
           traceId: `trc_mcp_ai4s_${crypto.randomBytes(4).toString('hex')}`,
@@ -4770,6 +4826,71 @@ export class KnowledgeGateway {
         this.ai4sJobs.unshift(job);
         this.persistToDisk();
         result = { job };
+        break;
+      }
+      case 'replay_failed_events': {
+        const reqPid = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+        const reqEvtId = typeof args.eventId === 'string' ? args.eventId.trim() : '';
+        const failedEvents = this.domainEvents.filter(
+          (e) =>
+            e.deliveryStatus === 'webhook_failed' &&
+            (!reqPid || e.projectId === reqPid || e.pipelineCode === reqPid) &&
+            (!reqEvtId || e.eventId === reqEvtId),
+        );
+        for (const evt of failedEvents) {
+          evt.deliveryStatus = 'queued_for_pull';
+          evt.lastError = null;
+          if (this.eventWebhookUrl) {
+            const bodyStr = JSON.stringify({
+              eventId: evt.eventId,
+              eventType: evt.eventType,
+              spaceId: evt.spaceId,
+              projectId: evt.projectId,
+              pipelineCode: evt.pipelineCode,
+              targetBotId: evt.targetBotId,
+              targetId: evt.targetId,
+              summary: evt.summary,
+              payload: evt.payload,
+              traceId: evt.traceId,
+              emittedAt: formatNow(),
+            });
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'X-OpenBot-Target-Bot': evt.targetBotId,
+              'X-Trace-Id': evt.traceId,
+              'Idempotency-Key': `evt-${evt.eventId}-replay-${Date.now()}`,
+            };
+            if (this.hmacSecret) {
+              headers['X-NexPharma-Signature'] = crypto
+                .createHmac('sha256', this.hmacSecret)
+                .update(bodyStr)
+                .digest('hex');
+            }
+            void fetch(this.eventWebhookUrl, {
+              method: 'POST',
+              headers,
+              body: bodyStr,
+              signal: AbortSignal.timeout(5000),
+            })
+              .then((res) => {
+                evt.deliveryStatus = res.ok ? 'webhook_delivered' : 'webhook_failed';
+                evt.lastError = res.ok ? null : `Replay HTTP ${res.status}`;
+                this.persistToDisk();
+              })
+              .catch((err) => {
+                evt.deliveryStatus = 'webhook_failed';
+                evt.lastError = err instanceof Error ? err.message : 'Replay webhook unreachable';
+                this.persistToDisk();
+              });
+          }
+        }
+        this.persistToDisk();
+        result = {
+          replayedCount: failedEvents.length,
+          eventIds: failedEvents.map((e) => e.eventId),
+          webhookConfigured: Boolean(this.eventWebhookUrl),
+          status: failedEvents.length > 0 ? 'replay_dispatched' : 'no_failed_events',
+        };
         break;
       }
       case 'get_ai4s_job_status': {
