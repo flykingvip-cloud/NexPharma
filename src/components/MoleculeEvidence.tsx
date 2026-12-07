@@ -909,7 +909,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                               ? highDeviationMetrics
                                   .map((m) => {
                                     const d = computeDryWetDeviation(m);
-                                    return `${m.label}（${d.deltaLabel}）`;
+                                    return `${m.label}（${d.summaryLabel}）`;
                                   })
                                   .join(' · ')
                               : molecule.anomalyFlags.join(' · ')}
@@ -960,7 +960,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                               const summary = `${molecule.id} 触发高偏差预警（${
                                 labels.length > 0
                                   ? highDeviationMetrics
-                                      .map((m) => `${m.label} ${computeDryWetDeviation(m).deltaLabel}`)
+                                      .map((m) => `${m.label} ${computeDryWetDeviation(m).summaryLabel}`)
                                       .join('；')
                                   : molecule.anomalyFlags.join('；')
                               }），已交办 OpenBot 前端药化研发助理开展 SAR 纠偏优化与重训评估。`;
@@ -991,7 +991,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                             priority: '高',
                             notes: `[偏差预警复测] ${molecule.id} 干湿对照出现 ${
                               highDeviationMetrics
-                                .map((m) => `${m.label}(${computeDryWetDeviation(m).deltaLabel})`)
+                                .map((m) => `${m.label}(${computeDryWetDeviation(m).summaryLabel})`)
                                 .join('、') || molecule.anomalyFlags.join('、')
                             }，申请复测核验批次误差。`,
                           })

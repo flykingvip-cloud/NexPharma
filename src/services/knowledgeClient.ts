@@ -635,6 +635,34 @@ export const knowledgeClient = {
     return res.json();
   },
 
+  async emitDomainEvent(
+    identity: OpenBotIdentity,
+    params: {
+      eventType:
+        | 'CRO_TASK_DISPATCHED'
+        | 'WET_LAB_DEVIATION_HIGH'
+        | 'CANDIDATE_FTO_SCAN_NEEDED'
+        | 'CRO_ASSAY_RETURNED'
+        | 'AI4S_JOB_COMPLETED'
+        | 'COMPLIANCE_SECURITY_ALERT';
+      projectId: string;
+      targetId: string;
+      summary: string;
+      payload?: Record<string, unknown>;
+    },
+  ): Promise<{ ok: boolean; status: number; event?: NexPharmaDomainEvent; message?: string }> {
+    const res = await fetch('/api/integration/openbot/events/emit', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity),
+      body: JSON.stringify(params),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, status: res.status, message: body.message || '发射研发领域事件失败' };
+    }
+    return { ok: true, status: res.status, event: body.event };
+  },
+
   async runAutonomousBotCycle(
     identity: OpenBotIdentity,
     projectId: string,

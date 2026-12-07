@@ -1576,12 +1576,28 @@ export default function App() {
     });
     if (await handleBlockedIngest(ingestRes)) return false;
 
+    const emitRes = await knowledgeClient.emitDomainEvent(identity, {
+      eventType: 'WET_LAB_DEVIATION_HIGH',
+      projectId: activeProject.id,
+      targetId: moleculeId,
+      summary,
+      payload: {
+        moleculeId,
+        deviationSummary: summary,
+        metricLabels,
+      },
+    });
+    if (!emitRes.ok) {
+      showNotice(`HTTP ${emitRes.status}：${emitRes.message || '推送偏差事件至 OpenBot 失败'}`, 'error');
+      return false;
+    }
+
     emitOpenBotEvent({
       eventType: 'WET_LAB_DEVIATION_HIGH',
       summary,
       projectId: activeProject.id,
       moleculeId,
-      traceId: ingestRes.audit?.v21Trace?.trace_id,
+      traceId: emitRes.event?.traceId ?? ingestRes.audit?.v21Trace?.trace_id,
       payload: {
         deviationSummary: summary,
         metricLabels,
@@ -1608,12 +1624,27 @@ export default function App() {
     });
     if (await handleBlockedIngest(ingestRes)) return false;
 
+    const emitRes = await knowledgeClient.emitDomainEvent(identity, {
+      eventType: 'CANDIDATE_FTO_SCAN_NEEDED',
+      projectId: activeProject.id,
+      targetId: moleculeId,
+      summary,
+      payload: {
+        moleculeId,
+        ftoSummary: summary,
+      },
+    });
+    if (!emitRes.ok) {
+      showNotice(`HTTP ${emitRes.status}：${emitRes.message || '推送 FTO 核查事件至 OpenBot 失败'}`, 'error');
+      return false;
+    }
+
     emitOpenBotEvent({
       eventType: 'CANDIDATE_FTO_SCAN_NEEDED',
       summary,
       projectId: activeProject.id,
       moleculeId,
-      traceId: ingestRes.audit?.v21Trace?.trace_id,
+      traceId: emitRes.event?.traceId ?? ingestRes.audit?.v21Trace?.trace_id,
       payload: {
         ftoSummary: summary,
       },
