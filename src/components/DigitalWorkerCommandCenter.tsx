@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -221,7 +221,93 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const [syncingPending, setSyncingPending] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_medchem_designer');
+  const [retryingBotId, setRetryingBotId] = useState<string | null>(null);
+  const [resettingBotId, setResettingBotId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const detailSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const handleRetryErrorWorker = async (worker: DigitalWorkerNode) => {
+    const targetProject = worker.currentTask?.projectId || activeProjectId;
+    setRetryingBotId(worker.botId);
+    setSyncMessage(null);
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-KB-Actor': encodeURIComponent(identity.actor),
+        'X-OpenBot-Role': encodeURIComponent(identity.role),
+      };
+      // First clear stale error telemetry so the UI reflects active recovery, then trigger autonomous cycle
+      await fetch('/api/integration/openbot/worker-telemetry', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          botId: worker.botId,
+          botName: worker.name,
+          status: 'completed',
+          projectId: targetProject,
+          taskTitle: worker.currentTask?.title || '异常恢复重试',
+          summary: `由 ${identity.actor} 在数字人指挥台发起异常重试推进`,
+        }),
+      });
+      const res = await fetch('/api/integration/openbot/autonomous-cycle', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ projectId: targetProject }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      setSyncMessage(
+        res.ok
+          ? `已重置 ${worker.name} 并重新触发 ${targetProject} 自主推进闭环`
+          : body.message || `重试 ${worker.name} 失败 (HTTP ${res.status})`,
+      );
+      await fetchTelemetry();
+    } catch {
+      setSyncMessage(`重试 ${worker.name} 失败：网络不可达`);
+    } finally {
+      setRetryingBotId(null);
+    }
+  };
+
+  const handleResetErrorWorker = async (worker: DigitalWorkerNode) => {
+    setResettingBotId(worker.botId);
+    setSyncMessage(null);
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-KB-Actor': encodeURIComponent(identity.actor),
+        'X-OpenBot-Role': encodeURIComponent(identity.role),
+      };
+      const res = await fetch('/api/integration/openbot/worker-telemetry', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          botId: worker.botId,
+          botName: worker.name,
+          status: 'completed',
+          projectId: worker.currentTask?.projectId || activeProjectId,
+          taskTitle: worker.currentTask?.title || '异常告警已确认',
+          summary: `由 ${identity.actor} 确认异常并恢复为待命就绪`,
+        }),
+      });
+      setSyncMessage(
+        res.ok ? `已将 ${worker.name} 恢复为待命就绪状态` : `恢复待命失败 (HTTP ${res.status})`,
+      );
+      await fetchTelemetry();
+    } catch {
+      setSyncMessage(`恢复待命失败：网络不可达`);
+    } finally {
+      setResettingBotId(null);
+    }
+  };
+
+  const handleSelectWorker = (botId: string, scrollToDetail = false) => {
+    setSelectedBotId(botId);
+    if (scrollToDetail) {
+      window.setTimeout(() => {
+        detailSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 40);
+    }
+  };
 
   const fetchTelemetry = useCallback(async () => {
     try {
@@ -908,7 +994,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
             return (
               <div
                 key={worker.botId}
-                onClick={() => setSelectedBotId(worker.botId)}
+                onClick={() => handleSelectWorker(worker.botId, true)}
                 className={`${cardClass} p-4 cursor-pointer transition-all ${
                   isSelected
                     ? bigScreen
@@ -945,15 +1031,23 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                 {/* Current Task or Standby Box */}
                 <div
                   className={`mt-3 p-2.5 rounded-lg border text-xs ${
-                    bigScreen
-                      ? 'bg-slate-950/70 border-slate-800'
-                      : 'bg-slate-50 border-slate-200/80'
+                    worker.state === 'error'
+                      ? bigScreen
+                        ? 'bg-rose-950/40 border-rose-500/40'
+                        : 'bg-rose-50/70 border-rose-200'
+                      : bigScreen
+                        ? 'bg-slate-950/70 border-slate-800'
+                        : 'bg-slate-50 border-slate-200/80'
                   }`}
                 >
                   {worker.currentTask ? (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-sky-500 text-[11px]">
+                        <span
+                          className={`font-medium text-[11px] ${
+                            worker.state === 'error' ? 'text-rose-600' : 'text-sky-500'
+                          }`}
+                        >
                           {worker.currentTask.stageLabel}
                         </span>
                         <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-emerald-500">
@@ -964,6 +1058,11 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                       <div className={`font-medium line-clamp-2 ${titleTextClass}`}>
                         {worker.currentTask.title}
                       </div>
+                      {worker.state === 'error' && worker.intermediateArtifacts[0]?.detail && (
+                        <div className="text-[11px] text-rose-700 line-clamp-2 leading-snug">
+                          原因：{worker.intermediateArtifacts[0].detail}
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         <span className={`font-mono text-[10px] ${subTextClass}`}>
                           {worker.currentTask.projectId}
@@ -971,19 +1070,52 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                             ? ` · ${worker.currentTask.moleculeIds.slice(0, 3).join(', ')}`
                             : ''}
                         </span>
-                        {worker.currentTask.proposalId && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenProposal(worker.currentTask!.proposalId!);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[10px]"
-                          >
-                            去核准 ({worker.currentTask.proposalId})
-                            <ArrowRight className="w-3 h-3" />
-                          </button>
-                        )}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {worker.currentTask.proposalId && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenProposal(worker.currentTask!.proposalId!);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[10px]"
+                            >
+                              去核准 ({worker.currentTask.proposalId})
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
+                          {worker.state === 'error' &&
+                            identity.role !== 'QA 合规官' &&
+                            identity.role !== '外部 CRO' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={retryingBotId === worker.botId}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleRetryErrorWorker(worker);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px] disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`w-2.5 h-2.5 ${retryingBotId === worker.botId ? 'animate-spin' : ''}`}
+                                  />
+                                  {retryingBotId === worker.botId ? '重试中...' : '一键重试推进'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={resettingBotId === worker.botId}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleResetErrorWorker(worker);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-medium text-[10px] disabled:opacity-50"
+                                >
+                                  {resettingBotId === worker.botId ? '恢复中...' : '恢复待命'}
+                                </button>
+                              </>
+                            )}
+                        </div>
                       </div>
                     </div>
                   ) : (
@@ -1025,7 +1157,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
 
       {/* Selected Worker Deep-Dive Dual Panel */}
       {selectedWorker && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div ref={detailSectionRef} className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Left: Intermediate Artifacts & Audited MCP Calls */}
           <div className={`${cardClass} p-5 space-y-3`}>
             <div className="flex items-center justify-between gap-2">
