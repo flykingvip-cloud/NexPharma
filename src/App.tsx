@@ -70,6 +70,8 @@ import {
   type PipelineSpaceState,
 } from './services/knowledgeClient';
 import { PipelineOverview } from './components/PipelineOverview';
+import { ManagerCockpitPanel } from './components/ManagerCockpitPanel';
+import { isRdManagerRole } from './utils/managerCockpitLogic';
 import { CandidateWorkbench } from './components/CandidateWorkbench';
 import { MoleculeEvidence } from './components/MoleculeEvidence';
 import { DmtaLineage } from './components/DmtaLineage';
@@ -2054,20 +2056,36 @@ export default function App() {
         ) : (
           <>
         {activeView === 'overview' && (
-          <PipelineOverview
-            project={activeProject}
-            stages={PIPELINE_STAGES}
-            molecules={molecules}
-            tasks={tasks}
-            croHandoffs={croHandoffs}
-            modalityFilter={modalityFilter}
-            onOpenStageInWorkbench={handleOpenStageInWorkbench}
-            onInspectMolecule={handleInspectMolecule}
-            onOpenDispatch={handleOpenDispatch}
-            onOpenTaskQueue={handleOpenTaskQueue}
-            onOpenAssayImport={() => setAssayImportOpen(true)}
-            onOpenDmta={() => setActiveView('dmta')}
-          />
+          <>
+            {isRdManagerRole(identity.role) && (
+              <ManagerCockpitPanel
+                project={activeProject}
+                actorName={identity.actor}
+                molecules={molecules}
+                proposals={agentProposals}
+                croHandoffs={croHandoffs}
+                spaceState={activeSpace}
+                onInspectMolecule={handleInspectMolecule}
+                onOpenCommandCenter={() => setActiveView('command')}
+                onOpenCandidates={() => setActiveView('candidates')}
+                onReviewProposal={handleReviewAgentProposal}
+              />
+            )}
+            <PipelineOverview
+              project={activeProject}
+              stages={PIPELINE_STAGES}
+              molecules={molecules}
+              tasks={tasks}
+              croHandoffs={croHandoffs}
+              modalityFilter={modalityFilter}
+              onOpenStageInWorkbench={handleOpenStageInWorkbench}
+              onInspectMolecule={handleInspectMolecule}
+              onOpenDispatch={handleOpenDispatch}
+              onOpenTaskQueue={handleOpenTaskQueue}
+              onOpenAssayImport={() => setAssayImportOpen(true)}
+              onOpenDmta={() => setActiveView('dmta')}
+            />
+          </>
         )}
 
         {activeView === 'candidates' && (
