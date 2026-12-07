@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActiveLearningPolicy,
   CandidateStatus,
   CompoundBatch,
   ElectronicSignatureRecord,
@@ -83,6 +84,14 @@ interface MoleculeEvidenceProps {
   onOpenDispatch: (moleculeIds: string[], draft?: DispatchDraftPayload) => void;
   onOpenAuditDrawer: () => void;
   onOpenDmta: (moleculeId: string) => void;
+  onTriggerRetrain?: (policy: ActiveLearningPolicy) => Promise<boolean>;
+  onEscalateDeviation?: (
+    moleculeId: string,
+    summary: string,
+    metricLabels: string[],
+  ) => Promise<boolean>;
+  onEscalateFto?: (moleculeId: string, summary: string) => Promise<boolean>;
+  onOpenCommandCenter?: () => void;
   onTriggerFreezeModal: () => void;
   onOpenPccReport?: () => void;
   onOpenAssayImport?: () => void;
@@ -126,6 +135,10 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
   onOpenDispatch,
   onOpenAuditDrawer,
   onOpenDmta,
+  onTriggerRetrain,
+  onEscalateDeviation,
+  onEscalateFto,
+  onOpenCommandCenter,
   onTriggerFreezeModal,
   onOpenPccReport,
   onOpenAssayImport,
@@ -138,6 +151,16 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
   const [activeSiteId, setActiveSiteId] = useState<string | null>(
     molecule.modificationSites[0]?.id ?? null,
   );
+  const [retrainBusy, setRetrainBusy] = useState<boolean>(false);
+  const [deviationEscalating, setDeviationEscalating] = useState<boolean>(false);
+  const [deviationEscalated, setDeviationEscalated] = useState<boolean>(false);
+  const [ftoEscalating, setFtoEscalating] = useState<boolean>(false);
+  const [ftoEscalated, setFtoEscalated] = useState<boolean>(false);
+
+  useEffect(() => {
+    setDeviationEscalated(false);
+    setFtoEscalated(false);
+  }, [molecule.id]);
   const [selectedInteractionId, setSelectedInteractionId] = useState<string | null>(
     molecule.pocketInteractions[0]?.id ?? null,
   );
@@ -792,8 +815,29 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                 </span>
               </div>
             </div>
-            <div className="px-4 py-3">
-              <div className="text-[11px] text-slate-500">干湿偏差与异常监控</div>
+            <button
+              type="button"
+              onClick={() => {
+                setCenterTab('dry_wet');
+                if (highDeviationMetrics.length > 0) {
+                  setExpandedMetricKeys(highDeviationMetrics.map((m) => m.key));
+                }
+              }}
+              className={`px-4 py-3 text-left transition-colors ${
+                highDeviationMetrics.length > 0 || molecule.anomalyFlags.length > 0
+                  ? 'hover:bg-rose-50/70 cursor-pointer'
+                  : 'hover:bg-slate-50 cursor-pointer'
+              }`}
+              title="点击定位干湿对照并展开全部超阈值偏差项"
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500">
+                <span>干湿偏差与异常监控</span>
+                {(highDeviationMetrics.length > 0 || molecule.anomalyFlags.length > 0) && (
+                  <span className="text-[10px] font-medium text-rose-700 underline underline-offset-2">
+                    去处置
+                  </span>
+                )}
+              </div>
               <div className="mt-1 text-xs font-semibold">
                 {highDeviationMetrics.length > 0 || molecule.anomalyFlags.length > 0 ? (
                   <span className="text-rose-700">
@@ -806,7 +850,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
               <div className="text-[11px] text-slate-500 truncate mt-0.5">
                 {molecule.wetLabStatusLabel}
               </div>
-            </div>
+            </button>
           </div>
 
           {/* Center Tab Bar */}
@@ -851,6 +895,126 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
             {/* TAB 1: Dry vs Wet Comparison with Expandable LIMS Batch Drawers */}
             {centerTab === 'dry_wet' && (
               <div className="space-y-3">
+                {(highDeviationMetrics.length > 0 || molecule.anomalyFlags.length > 0) && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="text-xs text-rose-950 min-w-0">
+                          <div className="font-semibold">
+                            检测到 {Math.max(highDeviationMetrics.length, molecule.anomalyFlags.length)} 项干湿偏差/异常预警，请选择执行闭环动作：
+                          </div>
+                          <div className="text-[11px] text-rose-800 mt-0.5">
+                            {highDeviationMetrics.length > 0
+                              ? highDeviationMetrics
+                                  .map((m) => {
+                                    const d = computeDryWetDeviation(m);
+                                    return `${m.label}（${d.deltaLabel}）`;
+                                  })
+                                  .join(' · ')
+                              : molecule.anomalyFlags.join(' · ')}
+                          </div>
+                        </div>
+                      </div>
+                      {deviationEscalated && onOpenCommandCenter && (
+                        <button
+                          type="button"
+                          onClick={onOpenCommandCenter}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium whitespace-nowrap"
+                        >
+                          前往指挥台追踪
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {onTriggerRetrain && (
+                        <button
+                          type="button"
+                          disabled={retrainBusy || isQaReadOnly || isFrozen}
+                          onClick={async () => {
+                            setRetrainBusy(true);
+                            try {
+                              const ok = await onTriggerRetrain('weighted_outliers');
+                              if (ok) onOpenDmta(molecule.id);
+                            } finally {
+                              setRetrainBusy(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${retrainBusy ? 'animate-spin' : ''}`} />
+                          {retrainBusy ? '重训中...' : '加权重训 → DMTA'}
+                        </button>
+                      )}
+
+                      {onEscalateDeviation && (
+                        <button
+                          type="button"
+                          disabled={deviationEscalating || isQaReadOnly || isFrozen}
+                          onClick={async () => {
+                            setDeviationEscalating(true);
+                            try {
+                              const labels = highDeviationMetrics.map((m) => m.label);
+                              const summary = `${molecule.id} 触发高偏差预警（${
+                                labels.length > 0
+                                  ? highDeviationMetrics
+                                      .map((m) => `${m.label} ${computeDryWetDeviation(m).deltaLabel}`)
+                                      .join('；')
+                                  : molecule.anomalyFlags.join('；')
+                              }），已交办 OpenBot 前端药化研发助理开展 SAR 纠偏优化与重训评估。`;
+                              const ok = await onEscalateDeviation(molecule.id, summary, labels);
+                              if (ok) setDeviationEscalated(true);
+                            } finally {
+                              setDeviationEscalating(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          {deviationEscalating
+                            ? '派发中...'
+                            : deviationEscalated
+                              ? '已交办前端药化数字人 ✓'
+                              : '交办前端药化数字人纠偏'}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isQaReadOnly || isFrozen}
+                        onClick={() =>
+                          onOpenDispatch([molecule.id], {
+                            moleculeIds: [molecule.id],
+                            taskType: '体外生化/细胞测定',
+                            priority: '高',
+                            notes: `[偏差预警复测] ${molecule.id} 干湿对照出现 ${
+                              highDeviationMetrics
+                                .map((m) => `${m.label}(${computeDryWetDeviation(m).deltaLabel})`)
+                                .join('、') || molecule.anomalyFlags.join('、')
+                            }，申请复测核验批次误差。`,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-medium disabled:opacity-50"
+                      >
+                        <FlaskConical className="w-3.5 h-3.5 text-sky-700" />
+                        派发偏差复测工单
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isQaReadOnly || isFrozen}
+                        onClick={() => setShowEliminateModal(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 text-xs font-medium disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        淘汰留因
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                   <span>点击任意指标行可展开 LIMS 批次、测定来源与偏差阈值说明</span>
                   <span className="font-mono">
@@ -1250,13 +1414,38 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
 
               {/* 2. FTO & Safety Risk Checklist (Persisted & Audited) */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-slate-900">
                     专利 FTO 与安全风险核查项 ({riskChecklist.length})
                   </span>
-                  <span className="font-mono text-[11px] text-slate-500">
-                    已复核 {riskChecklist.filter((it) => Boolean(verifiedRisks[`${molecule.id}:${it.id}`]?.checked)).length}/{riskChecklist.length}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-slate-500">
+                      已复核 {riskChecklist.filter((it) => Boolean(verifiedRisks[`${molecule.id}:${it.id}`]?.checked)).length}/{riskChecklist.length}
+                    </span>
+                    {onEscalateFto && !isQaReadOnly && !isFrozen && (
+                      <button
+                        type="button"
+                        disabled={ftoEscalating}
+                        onClick={async () => {
+                          setFtoEscalating(true);
+                          try {
+                            const ftoSummary = `${molecule.id} 发起深度 FTO 专利与安全风险核查（含 ${riskChecklist.filter((r) => r.level !== 'pass').length} 项关注/高风险项），请前端 IP/专利与注册助理输出权利要求规避与风险评估提案。`;
+                            const ok = await onEscalateFto(molecule.id, ftoSummary);
+                            if (ok) setFtoEscalated(true);
+                          } finally {
+                            setFtoEscalating(false);
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-[11px] font-medium whitespace-nowrap disabled:opacity-50"
+                      >
+                        {ftoEscalating
+                          ? '交办中...'
+                          : ftoEscalated
+                            ? '已交办 IP 助理 ✓'
+                            : '交办前端 IP/FTO 核查'}
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg overflow-hidden">
                   {riskChecklist.map((item) => {
