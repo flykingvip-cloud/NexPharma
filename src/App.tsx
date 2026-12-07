@@ -234,6 +234,7 @@ export default function App() {
   const [assets, setAssets] = useState<KnowledgeAssetHit[]>([]);
   const [croHandoffs, setCroHandoffs] = useState<OpenBotCroHandoff[]>([]);
   const [agentProposals, setAgentProposals] = useState<AgentProposalRecord[]>([]);
+  const [portfolioProposals, setPortfolioProposals] = useState<AgentProposalRecord[]>([]);
   const [ai4sJobs, setAi4sJobs] = useState<Ai4sComputeJob[]>([]);
   const [domainEvents, setDomainEvents] = useState<NexPharmaDomainEvent[]>([]);
   const [automationSummary, setAutomationSummary] = useState<AutomationSummary | null>(null);
@@ -501,17 +502,21 @@ export default function App() {
           return;
         }
 
-        const [auditRes, assetsRes, croRes, proposalsRes, ai4sRes, eventsRes] = await Promise.all([
-          knowledgeClient.listAuditEvents(sid, identity),
-          knowledgeClient.listAssets(sid, identity),
-          knowledgeClient.listCroHandoffs(identity),
-          knowledgeClient.listAgentProposals(
-            identity,
-            highlightedProposalId ? undefined : activeProjectId,
-          ),
-          knowledgeClient.listAi4sJobs(identity, activeProjectId),
-          knowledgeClient.listDomainEvents(identity, activeProjectId),
-        ]);
+        const [auditRes, assetsRes, croRes, proposalsRes, ai4sRes, eventsRes, allProposalsRes] =
+          await Promise.all([
+            knowledgeClient.listAuditEvents(sid, identity),
+            knowledgeClient.listAssets(sid, identity),
+            knowledgeClient.listCroHandoffs(identity),
+            knowledgeClient.listAgentProposals(
+              identity,
+              highlightedProposalId ? undefined : activeProjectId,
+            ),
+            knowledgeClient.listAi4sJobs(identity, activeProjectId),
+            knowledgeClient.listDomainEvents(identity, activeProjectId),
+            isRdManagerRole(identity.role)
+              ? knowledgeClient.listAgentProposals(identity, undefined)
+              : Promise.resolve(null),
+          ]);
         if (highlightedProposalId) {
           const targetProp = proposalsRes.proposals.find(
             (p) => p.proposalId === highlightedProposalId,
@@ -525,6 +530,11 @@ export default function App() {
         setAssets(assetsRes.assets);
         setCroHandoffs(croRes.handoffs);
         setAgentProposals(proposalsRes.proposals);
+        if (allProposalsRes) {
+          setPortfolioProposals(allProposalsRes.proposals);
+        } else {
+          setPortfolioProposals(proposalsRes.proposals);
+        }
         setAi4sJobs(ai4sRes.jobs);
         setDomainEvents(eventsRes.events);
         setAutomationSummary(proposalsRes.summary);
@@ -1585,6 +1595,9 @@ export default function App() {
       setAgentProposals((prev) =>
         prev.map((item) => (item.proposalId === updated.proposalId ? updated : item)),
       );
+      setPortfolioProposals((prev) =>
+        prev.map((item) => (item.proposalId === updated.proposalId ? updated : item)),
+      );
     }
 
     if (decision === 'reject') {
@@ -2060,11 +2073,15 @@ export default function App() {
             {isRdManagerRole(identity.role) && (
               <ManagerCockpitPanel
                 project={activeProject}
+                projects={projects}
                 actorName={identity.actor}
                 molecules={molecules}
                 proposals={agentProposals}
+                portfolioProposals={portfolioProposals}
                 croHandoffs={croHandoffs}
                 spaceState={activeSpace}
+                spaces={spaces}
+                onSelectProject={handleProjectChange}
                 onInspectMolecule={handleInspectMolecule}
                 onOpenCommandCenter={() => setActiveView('command')}
                 onOpenCandidates={() => setActiveView('candidates')}

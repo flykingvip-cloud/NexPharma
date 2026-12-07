@@ -321,3 +321,155 @@ export function buildManagerCockpitSnapshot(params: {
     },
   };
 }
+
+export type PortfolioHealthLevel = 'red' | 'amber' | 'green';
+
+export interface PortfolioPipelineHealthItem {
+  projectId: string;
+  projectCode: string;
+  projectName: string;
+  target: string;
+  indication: string;
+  health: PortfolioHealthLevel;
+  healthLabel: string;
+  healthReason: string;
+  currentStageOrder: number;
+  currentStageLabel: string;
+  progressPct: number;
+  pendingApprovalCount: number;
+  openCroCount: number;
+  pccCandidatesCount: number;
+  totalMolecules: number;
+  highBlockerCount: number;
+  isFrozen: boolean;
+  topActionTitle: string;
+  snapshot: ManagerCockpitSnapshot;
+}
+
+export interface PortfolioHealthOverview {
+  totalPipelines: number;
+  redCount: number;
+  amberCount: number;
+  greenCount: number;
+  totalPendingApprovals: number;
+  totalOpenCro: number;
+  totalPccCandidates: number;
+  items: PortfolioPipelineHealthItem[];
+}
+
+const HEALTH_SORT_ORDER: Record<PortfolioHealthLevel, number> = {
+  red: 0,
+  amber: 1,
+  green: 2,
+};
+
+/**
+ * Aggregates cross-pipeline RAG (Red / Amber / Green) health across all active R&D projects
+ * for the R&D Manager Portfolio View.
+ */
+export function buildPortfolioHealthOverview(params: {
+  projects: ProjectInfo[];
+  molecules: MoleculeCandidate[];
+  proposals: AgentProposalRecord[];
+  croHandoffs: OpenBotCroHandoff[];
+  spaces: PipelineSpaceState[];
+}): PortfolioHealthOverview {
+  const { projects, molecules, proposals, croHandoffs, spaces } = params;
+
+  const items: PortfolioPipelineHealthItem[] = projects.map((project) => {
+    const spaceState = spaces.find((s) => s.projectId === project.id) ?? null;
+    const snapshot = buildManagerCockpitSnapshot({
+      project,
+      molecules,
+      proposals,
+      croHandoffs,
+      spaceState,
+    });
+
+    const isFrozen = spaceState?.complianceStatus === 'frozen';
+    const highBlockerCount = snapshot.blockers.filter((b) => b.severity === 'high').length;
+    const hasDeviationBlocker = snapshot.blockers.some((b) => b.category === 'wet_deviation');
+
+    let health: PortfolioHealthLevel = 'green';
+    let healthLabel = '绿灯 · 健康推进';
+    let healthReason =
+      snapshot.stats.pccCandidatesCount > 0
+        ? `无阻塞卡点 · 已锁定 ${snapshot.stats.pccCandidatesCount} 个 PCC 候选`
+        : `推进顺畅 · 当前处于${snapshot.currentStageLabel}`;
+
+    if (snapshot.stats.pendingApprovalCount > 0 || highBlockerCount >= 2) {
+      health = 'red';
+      healthLabel = '红灯 · 需立即介入';
+      if (snapshot.stats.pendingApprovalCount > 0 && snapshot.stats.openCroCount > 0) {
+        healthReason = `${snapshot.stats.pendingApprovalCount} 条提案待拍板，且 ${snapshot.stats.openCroCount} 笔 CRO 外协在途`;
+      } else if (snapshot.stats.pendingApprovalCount > 0) {
+        healthReason = `${snapshot.stats.pendingApprovalCount} 条研发提案等待管理者拍板放行`;
+      } else {
+        healthReason = `${snapshot.stats.openCroCount} 笔 CRO 盲样工单滞留在途，需尽快催办闭环`;
+      }
+    } else if (
+      snapshot.stats.openCroCount > 0 ||
+      hasDeviationBlocker ||
+      isFrozen ||
+      snapshot.stats.totalMolecules === 0
+    ) {
+      health = 'amber';
+      healthLabel = '黄灯 · 在途跟进';
+      if (snapshot.stats.openCroCount > 0) {
+        healthReason = `${snapshot.stats.openCroCount} 笔 CRO 盲样测定在途，等待数据回传`;
+      } else if (hasDeviationBlocker) {
+        healthReason = '存在干湿实验高偏差分子，需拍板补测或降级口径';
+      } else if (isFrozen) {
+        healthReason = '管线空间已处于 GxP 合规冻结状态（只读保护）';
+      } else {
+        healthReason = '已立项，待生成首批 AI4S 候选分子';
+      }
+    }
+
+    return {
+      projectId: project.id,
+      projectCode: project.code,
+      projectName: project.name,
+      target: project.target,
+      indication: project.indication,
+      health,
+      healthLabel,
+      healthReason,
+      currentStageOrder: snapshot.currentStageOrder,
+      currentStageLabel: snapshot.currentStageLabel,
+      progressPct: snapshot.progressPct,
+      pendingApprovalCount: snapshot.stats.pendingApprovalCount,
+      openCroCount: snapshot.stats.openCroCount,
+      pccCandidatesCount: snapshot.stats.pccCandidatesCount,
+      totalMolecules: snapshot.stats.totalMolecules,
+      highBlockerCount,
+      isFrozen,
+      topActionTitle: snapshot.nextActions[0]?.title ?? '当前无阻塞项，可定期抽检成果',
+      snapshot,
+    };
+  });
+
+  // Sort: red -> amber -> green, then higher pending approvals / open CRO first
+  items.sort((a, b) => {
+    const hDiff = HEALTH_SORT_ORDER[a.health] - HEALTH_SORT_ORDER[b.health];
+    if (hDiff !== 0) return hDiff;
+    if (b.pendingApprovalCount !== a.pendingApprovalCount) {
+      return b.pendingApprovalCount - a.pendingApprovalCount;
+    }
+    if (b.openCroCount !== a.openCroCount) {
+      return b.openCroCount - a.openCroCount;
+    }
+    return a.projectCode.localeCompare(b.projectCode);
+  });
+
+  return {
+    totalPipelines: items.length,
+    redCount: items.filter((i) => i.health === 'red').length,
+    amberCount: items.filter((i) => i.health === 'amber').length,
+    greenCount: items.filter((i) => i.health === 'green').length,
+    totalPendingApprovals: items.reduce((sum, i) => sum + i.pendingApprovalCount, 0),
+    totalOpenCro: items.reduce((sum, i) => sum + i.openCroCount, 0),
+    totalPccCandidates: items.reduce((sum, i) => sum + i.pccCandidatesCount, 0),
+    items,
+  };
+}
