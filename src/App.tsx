@@ -2060,6 +2060,10 @@ export default function App() {
             molecules={molecules}
             tasks={tasks}
             croHandoffs={croHandoffs}
+            proposals={agentProposals}
+            spaceState={activeSpace}
+            canApproveProposals={!identity.readOnlyQa && identity.role !== 'QA 合规官'}
+            actorName={identity.actor}
             modalityFilter={modalityFilter}
             onOpenStageInWorkbench={handleOpenStageInWorkbench}
             onInspectMolecule={handleInspectMolecule}
@@ -2067,6 +2071,8 @@ export default function App() {
             onOpenTaskQueue={handleOpenTaskQueue}
             onOpenAssayImport={() => setAssayImportOpen(true)}
             onOpenDmta={() => setActiveView('dmta')}
+            onOpenCommandCenter={() => setActiveView('command')}
+            onReviewProposal={handleReviewAgentProposal}
           />
         )}
 
