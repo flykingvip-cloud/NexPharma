@@ -388,6 +388,16 @@ export const MCP_PERMISSION_MATRIX: McpPermissionMatrixRow[] = [
     externalCro: 'deny_403',
   },
   {
+    toolName: 'replay_failed_events',
+    category: '事件与提案',
+    publicCroBot: 'allow',
+    publicDmtaFtoBot: 'allow',
+    scientistCopilot: 'allow',
+    pmCopilot: 'allow',
+    qaReadOnly: 'deny_403',
+    externalCro: 'deny_403',
+  },
+  {
     toolName: 'submit_agent_proposal',
     category: '事件与提案',
     publicCroBot: 'deny_403',
