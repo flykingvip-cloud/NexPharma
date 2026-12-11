@@ -1,0 +1,275 @@
+{
+  "snapshots": [
+    {
+      "datasetId": "DS-NLRP3-CNS-V2",
+      "projectId": "PRJ-NLRP3-CNS",
+      "version": "v1.1",
+      "label": "NLRP3-CNS Round 1 三层融合训练集 (Gold+FEP+ChEMBL/PatSnap)",
+      "modelVersion": "BioMol-Gen v3.5",
+      "createdAt": "2026-12-11 11:58:04",
+      "createdBy": "周明远 博士",
+      "status": "frozen_release",
+      "totalSamples": 100,
+      "sourceBreakdown": {
+        "wetGoldCount": 40,
+        "physicsSyntheticCount": 37,
+        "externalCuratedCount": 23,
+        "rejectedNegativeCount": 6
+      },
+      "notes": "首轮立项 + FEP+ 物理补盲 + ChEMBL/PatSnap 去重清洗冻结基线",
+      "sha256": "8eb94461e402a05c917144efd2767f8b48f12192f72c6fab98fa21d3f96a193f",
+      "benchmark": {
+        "splitStrategy": "scaffold_split_80_20",
+        "trainSize": 70,
+        "valSize": 15,
+        "benchmarkSize": 15,
+        "potencyRmse": 0.49,
+        "prevPotencyRmse": 1.18,
+        "admetMae": 0.32,
+        "prevAdmetMae": 0.64,
+        "rSquared": 0.75,
+        "passedGate": true,
+        "gateNote": "Scaffold-Split 评测达标（RMSE 1.18 → 0.49 log，R²=0.75），可安全放行模型发版"
+      },
+      "biasDiagnostic": {
+        "projectId": "PRJ-NLRP3-CNS",
+        "datasetId": "DS-NLRP3-CNS-V2",
+        "evaluatedAt": "2026-12-11 11:58:04",
+        "overallHealth": "biased",
+        "scaffoldDiversityPct": 18,
+        "positiveNegativeRatio": "5.7 : 1",
+        "wetCoveragePct": 100,
+        "highUncertaintyCount": 0,
+        "blindSpotRanges": [
+          "25–100 nM 边界过渡区",
+          "> 100 nM 弱活性负样本区"
+        ],
+        "issues": [
+          {
+            "id": "bias_scaffold_PRJ-NLRP3-CNS",
+            "severity": "warn",
+            "category": "scaffold_concentration",
+            "title": "母核骨架集中度偏高（100%）",
+            "detail": "当前数据集在「pyridopyrimidine」系列占比过高，Scaffold-Split 跨骨架泛化存在过拟合风险。",
+            "recommendedAction": "在候选筛选中纳入 15%–20% 高信息增益新母核分子进入本轮 CRO 探索派单。"
+          },
+          {
+            "id": "bias_imbalance_PRJ-NLRP3-CNS",
+            "severity": "warn",
+            "category": "class_imbalance",
+            "title": "正负样本分布失衡（5.7 : 1）",
+            "detail": "高活性样本占比显著高于弱活性/毒理淘汰负样本，易导致模型对 hERG/脱靶风险过于乐观。",
+            "recommendedAction": "开启失败负样本归档并合并外部专利弱活性对照集，平衡分类边界。"
+          },
+          {
+            "id": "bias_blindspot_PRJ-NLRP3-CNS",
+            "severity": "high",
+            "category": "activity_blind_spot",
+            "title": "存在 2 个活性区间样本盲区",
+            "detail": "区间「25–100 nM 边界过渡区、> 100 nM 弱活性负样本区」实测锚点稀缺（≤1 条），回归曲线斜率估计置信度不足。",
+            "recommendedAction": "优先补采边界过渡区湿实验样本或触发定向物理计算（FEP/MD）补齐锚点。"
+          }
+        ]
+      }
+    },
+    {
+      "datasetId": "DS-NLRP3-CNS-V1",
+      "projectId": "PRJ-NLRP3-CNS",
+      "version": "v1.0",
+      "label": "R1 立项冷启动 (AI4S 生成) 基线科学数据集",
+      "modelVersion": "BioMol-Gen v3.5",
+      "createdAt": "2026-12-08 16:30:00",
+      "createdBy": "DMTA 与算力守护数字人",
+      "status": "active_baseline",
+      "totalSamples": 328,
+      "sourceBreakdown": {
+        "wetGoldCount": 24,
+        "physicsSyntheticCount": 125,
+        "externalCuratedCount": 179,
+        "rejectedNegativeCount": 5
+      },
+      "notes": "融合历史湿实验金标准（Plate QC 通过）、物理模拟置信 A/B 级样本及公开专利清洗对照集。",
+      "sha256": "f5f5390f1e1b83dae8860b611ec5c03b9613ae6b61fec691f673f5c68b7622aa",
+      "benchmark": {
+        "splitStrategy": "scaffold_split_80_20",
+        "trainSize": 230,
+        "valSize": 49,
+        "benchmarkSize": 49,
+        "potencyRmse": 1.15,
+        "prevPotencyRmse": 1.18,
+        "admetMae": 0.62,
+        "prevAdmetMae": 0.64,
+        "rSquared": 0.62,
+        "passedGate": true,
+        "gateNote": "Scaffold-Split 评测达标（RMSE 1.18 → 1.15 log，R²=0.62），可安全放行模型发版"
+      },
+      "biasDiagnostic": {
+        "projectId": "PRJ-NLRP3-CNS",
+        "datasetId": "DS-NLRP3-CNS-V1",
+        "evaluatedAt": "2026-12-11 11:58:04",
+        "overallHealth": "biased",
+        "scaffoldDiversityPct": 23,
+        "positiveNegativeRatio": "3.8 : 1",
+        "wetCoveragePct": 0,
+        "highUncertaintyCount": 0,
+        "blindSpotRanges": [
+          "< 5 nM 强效区",
+          "25–100 nM 边界过渡区",
+          "> 100 nM 弱活性负样本区"
+        ],
+        "issues": [
+          {
+            "id": "bias_scaffold_PRJ-NLRP3-CNS",
+            "severity": "warn",
+            "category": "scaffold_concentration",
+            "title": "母核骨架集中度偏高（100%）",
+            "detail": "当前数据集在「pyridopyrimidine」系列占比过高，Scaffold-Split 跨骨架泛化存在过拟合风险。",
+            "recommendedAction": "在候选筛选中纳入 15%–20% 高信息增益新母核分子进入本轮 CRO 探索派单。"
+          },
+          {
+            "id": "bias_imbalance_PRJ-NLRP3-CNS",
+            "severity": "warn",
+            "category": "class_imbalance",
+            "title": "正负样本分布失衡（3.8 : 1）",
+            "detail": "高活性样本占比显著高于弱活性/毒理淘汰负样本，易导致模型对 hERG/脱靶风险过于乐观。",
+            "recommendedAction": "开启失败负样本归档并合并外部专利弱活性对照集，平衡分类边界。"
+          },
+          {
+            "id": "bias_blindspot_PRJ-NLRP3-CNS",
+            "severity": "high",
+            "category": "activity_blind_spot",
+            "title": "存在 3 个活性区间样本盲区",
+            "detail": "区间「< 5 nM 强效区、25–100 nM 边界过渡区、> 100 nM 弱活性负样本区」实测锚点稀缺（≤1 条），回归曲线斜率估计置信度不足。",
+            "recommendedAction": "优先补采边界过渡区湿实验样本或触发定向物理计算（FEP/MD）补齐锚点。"
+          }
+        ]
+      }
+    },
+    {
+      "datasetId": "DS-KRAS-G12D-V1",
+      "projectId": "PRJ-KRAS-G12D",
+      "version": "v1.0",
+      "label": "R4 · PCC 冲刺与多肽穿膜优化 基线科学数据集",
+      "modelVersion": "v1.3",
+      "createdAt": "2026-12-08 16:30:00",
+      "createdBy": "DMTA 与算力守护数字人",
+      "status": "active_baseline",
+      "totalSamples": 328,
+      "sourceBreakdown": {
+        "wetGoldCount": 98,
+        "physicsSyntheticCount": 142,
+        "externalCuratedCount": 88,
+        "rejectedNegativeCount": 8
+      },
+      "notes": "融合历史湿实验金标准（Plate QC 通过）、物理模拟置信 A/B 级样本及公开专利清洗对照集。",
+      "sha256": "c3bae7dcff511fc8359783e1675c29965087e65dfbeb465d21c2e7f691a58bca",
+      "benchmark": {
+        "splitStrategy": "scaffold_split_80_20",
+        "trainSize": 230,
+        "valSize": 49,
+        "benchmarkSize": 49,
+        "potencyRmse": 0.31,
+        "prevPotencyRmse": 0.56,
+        "admetMae": 0.22,
+        "prevAdmetMae": 0.35,
+        "rSquared": 0.83,
+        "passedGate": true,
+        "gateNote": "Scaffold-Split 评测达标（RMSE 0.56 → 0.31 log，R²=0.83），可安全放行模型发版"
+      },
+      "biasDiagnostic": {
+        "projectId": "PRJ-KRAS-G12D",
+        "datasetId": "DS-KRAS-G12D-V1",
+        "evaluatedAt": "2026-12-11 11:58:04",
+        "overallHealth": "biased",
+        "scaffoldDiversityPct": 92,
+        "positiveNegativeRatio": "11.3 : 1",
+        "wetCoveragePct": 73,
+        "highUncertaintyCount": 2,
+        "blindSpotRanges": [],
+        "issues": [
+          {
+            "id": "bias_imbalance_PRJ-KRAS-G12D",
+            "severity": "warn",
+            "category": "class_imbalance",
+            "title": "正负样本分布失衡（11.3 : 1）",
+            "detail": "高活性样本占比显著高于弱活性/毒理淘汰负样本，易导致模型对 hERG/脱靶风险过于乐观。",
+            "recommendedAction": "开启失败负样本归档并合并外部专利弱活性对照集，平衡分类边界。"
+          },
+          {
+            "id": "bias_uncertainty_PRJ-KRAS-G12D",
+            "severity": "high",
+            "category": "uncertainty_gap",
+            "title": "2 个候选分子处于模型高不确定度区",
+            "detail": "MF-119、MF-121 预测不确定度 ≥ ±6.5 分，单靠静态评分排序易错失潜在黑马或误推高风险分子。",
+            "recommendedAction": "在候选分子池启用「信息增益排序」，优先安排高不确定度前沿分子复测。"
+          }
+        ]
+      }
+    },
+    {
+      "datasetId": "DS-TYK2-JH2-V1",
+      "projectId": "PRJ-TYK2-JH2",
+      "version": "v1.0",
+      "label": "R3 · 氘代甲基稳定性与 FTO 备选骨架 基线科学数据集",
+      "modelVersion": "v1.2",
+      "createdAt": "2026-12-08 16:30:00",
+      "createdBy": "DMTA 与算力守护数字人",
+      "status": "active_baseline",
+      "totalSamples": 151,
+      "sourceBreakdown": {
+        "wetGoldCount": 45,
+        "physicsSyntheticCount": 65,
+        "externalCuratedCount": 41,
+        "rejectedNegativeCount": 5
+      },
+      "notes": "融合历史湿实验金标准（Plate QC 通过）、物理模拟置信 A/B 级样本及公开专利清洗对照集。",
+      "sha256": "627dd154cf626dde95128619be23941ab2e2eb7ace4845d061eacce4228af4e5",
+      "benchmark": {
+        "splitStrategy": "scaffold_split_80_20",
+        "trainSize": 106,
+        "valSize": 23,
+        "benchmarkSize": 22,
+        "potencyRmse": 0.4,
+        "prevPotencyRmse": 0.69,
+        "admetMae": 0.27,
+        "prevAdmetMae": 0.41,
+        "rSquared": 0.79,
+        "passedGate": true,
+        "gateNote": "Scaffold-Split 评测达标（RMSE 0.69 → 0.40 log，R²=0.79），可安全放行模型发版"
+      },
+      "biasDiagnostic": {
+        "projectId": "PRJ-TYK2-JH2",
+        "datasetId": "DS-TYK2-JH2-V1",
+        "evaluatedAt": "2026-12-11 11:58:04",
+        "overallHealth": "biased",
+        "scaffoldDiversityPct": 90,
+        "positiveNegativeRatio": "8.0 : 1",
+        "wetCoveragePct": 67,
+        "highUncertaintyCount": 0,
+        "blindSpotRanges": [
+          "5–25 nM 亚纳摩尔优化区",
+          "25–100 nM 边界过渡区",
+          "> 100 nM 弱活性负样本区"
+        ],
+        "issues": [
+          {
+            "id": "bias_imbalance_PRJ-TYK2-JH2",
+            "severity": "warn",
+            "category": "class_imbalance",
+            "title": "正负样本分布失衡（8.0 : 1）",
+            "detail": "高活性样本占比显著高于弱活性/毒理淘汰负样本，易导致模型对 hERG/脱靶风险过于乐观。",
+            "recommendedAction": "开启失败负样本归档并合并外部专利弱活性对照集，平衡分类边界。"
+          },
+          {
+            "id": "bias_blindspot_PRJ-TYK2-JH2",
+            "severity": "high",
+            "category": "activity_blind_spot",
+            "title": "存在 3 个活性区间样本盲区",
+            "detail": "区间「5–25 nM 亚纳摩尔优化区、25–100 nM 边界过渡区、> 100 nM 弱活性负样本区」实测锚点稀缺（≤1 条），回归曲线斜率估计置信度不足。",
+            "recommendedAction": "优先补采边界过渡区湿实验样本或触发定向物理计算（FEP/MD）补齐锚点。"
+          }
+        ]
+      }
+    }
+  ]
+}

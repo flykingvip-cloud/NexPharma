@@ -14,16 +14,29 @@ import {
   STATUS_LABELS,
 } from '../utils/discoveryLogic';
 
+import type {
+  OpenBotIdentity,
+  WorkbenchStatePayload,
+} from '../services/knowledgeClient';
+import { DatasetBiasCenter } from './DatasetBiasCenter';
+import { AutoLabOrchestratorPanel } from './AutoLabOrchestratorPanel';
+import { ModelRegistryPanel } from './ModelRegistryPanel';
+
 interface DmtaLineageProps {
   project: ProjectInfo;
   molecules: MoleculeCandidate[];
   rounds: DmtaRoundStat[];
   assayBatches?: AssayImportBatch[];
+  identity?: OpenBotIdentity;
   isQaReadOnly?: boolean;
   isFrozen?: boolean;
   initialFocusedMoleculeId: string | null;
   onInspectMolecule: (moleculeId: string) => void;
   onTriggerRetrain?: (policy: ActiveLearningPolicy) => Promise<boolean> | boolean;
+  onJumpToActiveExploration?: () => void;
+  onAutoLabIngested?: (payload: { state?: WorkbenchStatePayload }) => void;
+  onAuditChanged?: () => void;
+  onNotify?: (msg: string, tone?: 'default' | 'error') => void;
 }
 
 const OUTCOME_STYLE: Record<
@@ -61,12 +74,18 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
   molecules,
   rounds,
   assayBatches = [],
+  identity,
   isQaReadOnly = false,
   isFrozen = false,
   initialFocusedMoleculeId,
   onInspectMolecule,
   onTriggerRetrain,
+  onJumpToActiveExploration,
+  onAutoLabIngested,
+  onAuditChanged,
+  onNotify,
 }) => {
+  const [dmtaSubView, setDmtaSubView] = useState<'lineage' | 'autolab' | 'models'>('lineage');
   const projectMols = useMemo(
     () => molecules.filter((m) => m.projectId === project.id),
     [molecules, project.id],
@@ -190,6 +209,90 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Segmented Switcher: DMTA Lineage & Data Governance vs Self-Driving Lab (SDL) */}
+      {identity && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-lg"
+            role="tablist"
+            aria-label="DMTA 与自主实验室视图切换"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={dmtaSubView === 'lineage'}
+              onClick={() => setDmtaSubView('lineage')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                dmtaSubView === 'lineage'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              DMTA 演化谱系与科学数据治理
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={dmtaSubView === 'autolab'}
+              onClick={() => setDmtaSubView('autolab')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                dmtaSubView === 'autolab'
+                  ? 'bg-white text-sky-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              自主实验室自动化高通量闭环 (SDL)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={dmtaSubView === 'models'}
+              onClick={() => setDmtaSubView('models')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                dmtaSubView === 'models'
+                  ? 'bg-white text-sky-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              AI4S 模型注册与灰度晋升
+            </button>
+          </div>
+          <span className="text-xs text-slate-500 font-mono">
+            {project.code} ·{' '}
+            {dmtaSubView === 'autolab'
+              ? '自动化合成/筛选工作站直连 Tier-1 金标准'
+              : dmtaSubView === 'models'
+                ? 'Scaffold/Temporal 盲评 · Champion-Challenger 门控晋升'
+                : '干湿闭环 · 三源数据偏差治理'}
+          </span>
+        </div>
+      )}
+
+      {dmtaSubView === 'autolab' && identity ? (
+        <AutoLabOrchestratorPanel
+          project={project}
+          molecules={molecules}
+          identity={identity}
+          isQaReadOnly={isQaReadOnly}
+          isFrozen={isFrozen}
+          onInspectMolecule={onInspectMolecule}
+          onAutoLabIngested={(payload) => {
+            onAutoLabIngested?.(payload);
+            onAuditChanged?.();
+          }}
+          onNotify={onNotify}
+        />
+      ) : dmtaSubView === 'models' && identity ? (
+        <ModelRegistryPanel
+          project={project}
+          identity={identity}
+          isQaReadOnly={isQaReadOnly}
+          isFrozen={isFrozen}
+          onModelPromoted={() => onAuditChanged?.()}
+          onNotify={onNotify}
+        />
+      ) : (
+      <>
       {/* Top DMTA Closed-Loop Progress Strip */}
       <section className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
@@ -887,6 +990,21 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
           </section>
         </aside>
       </div>
+
+      {/* Phase 1: Data-Centric Scientific Dataset Registry & Data Bias Profiler */}
+      {identity && (
+        <DatasetBiasCenter
+          project={project}
+          identity={identity}
+          isQaReadOnly={isQaReadOnly}
+          isFrozen={isFrozen}
+          onJumpToActiveExploration={onJumpToActiveExploration}
+          onDatasetFrozen={() => onAuditChanged?.()}
+          onNotify={onNotify}
+        />
+      )}
+      </>
+      )}
     </div>
   );
 };

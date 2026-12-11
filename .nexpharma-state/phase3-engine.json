@@ -1,0 +1,257 @@
+{
+  "autoLabRuns": [
+    {
+      "runId": "SDL-NLRP3--02",
+      "projectId": "PRJ-NLRP3-CNS",
+      "workcell": "microplate_cell_assay",
+      "workcellLabel": "384 孔全自动液体处理细胞药效岛",
+      "protocolCode": "SOP-NLRP3-PBMC-CONFIRM-R2",
+      "plateBarcode": "PLT-96-NLRP3--02817",
+      "moleculeIds": [
+        "NLRP-004"
+      ],
+      "wellCount": 8,
+      "status": "ingested",
+      "qcPassRatePct": 100,
+      "meanYieldPct": 87.2,
+      "meanPurityPct": 97.1,
+      "plateZPrime": 0.77,
+      "wellResults": [
+        {
+          "wellPosition": "A01-A08",
+          "moleculeId": "NLRP-004",
+          "synthesisYieldPct": 87.2,
+          "purityPct": 97.1,
+          "measuredIc50Nm": 2.55,
+          "zPrime": 0.77,
+          "qcPassed": true,
+          "note": "HPLC 纯度 97.1% ≥ 95%，Z'=0.77，满足自动回流金标准门槛"
+        }
+      ],
+      "ingestedToDatasetId": "DS-NLRP3-CNS-V2",
+      "ingestedAt": "2026-12-11 11:58:04",
+      "createdAt": "2026-12-11 11:58:04",
+      "createdBy": "周明远 博士",
+      "summary": "384 孔全自动液体处理细胞药效岛已完成 1 个候选分子（8 孔梯度复孔）执行，板间 Z'=0.77，质控通过 1/1；已将 1 条高置信湿实验记录回流至 Tier-1 金标准数据集（DS-NLRP3-CNS-V2）。"
+    },
+    {
+      "runId": "SDL-NLRP3--01",
+      "projectId": "PRJ-NLRP3-CNS",
+      "workcell": "flow_chem_synth",
+      "workcellLabel": "微流控连续合成与在线质谱工作站",
+      "protocolCode": "SOP-NLRP3-FLOW-PBMC-R1",
+      "plateBarcode": "PLT-96-NLRP3--01730",
+      "moleculeIds": [
+        "NLRP-001",
+        "NLRP-002",
+        "NLRP-003"
+      ],
+      "wellCount": 24,
+      "status": "ingested",
+      "qcPassRatePct": 100,
+      "meanYieldPct": 84.5,
+      "meanPurityPct": 96.1,
+      "plateZPrime": 0.83,
+      "wellResults": [
+        {
+          "wellPosition": "A01-A08",
+          "moleculeId": "NLRP-001",
+          "synthesisYieldPct": 84.6,
+          "purityPct": 95.2,
+          "measuredIc50Nm": 4.65,
+          "zPrime": 0.77,
+          "qcPassed": true,
+          "note": "HPLC 纯度 95.2% ≥ 95%，Z'=0.77，满足自动回流金标准门槛"
+        },
+        {
+          "wellPosition": "B01-B08",
+          "moleculeId": "NLRP-002",
+          "synthesisYieldPct": 82.9,
+          "purityPct": 97.5,
+          "measuredIc50Nm": 6.89,
+          "zPrime": 0.86,
+          "qcPassed": true,
+          "note": "HPLC 纯度 97.5% ≥ 95%，Z'=0.86，满足自动回流金标准门槛"
+        },
+        {
+          "wellPosition": "C01-C08",
+          "moleculeId": "NLRP-003",
+          "synthesisYieldPct": 86,
+          "purityPct": 95.6,
+          "measuredIc50Nm": 11.02,
+          "zPrime": 0.87,
+          "qcPassed": true,
+          "note": "HPLC 纯度 95.6% ≥ 95%，Z'=0.87，满足自动回流金标准门槛"
+        }
+      ],
+      "ingestedToDatasetId": "DS-NLRP3-CNS-V2",
+      "ingestedAt": "2026-12-11 11:58:04",
+      "createdAt": "2026-12-11 11:58:04",
+      "createdBy": "周明远 博士",
+      "summary": "微流控连续合成与在线质谱工作站已完成 3 个候选分子（24 孔梯度复孔）执行，板间 Z'=0.83，质控通过 3/3；已将 3 条高置信湿实验记录回流至 Tier-1 金标准数据集（DS-NLRP3-CNS-V2）。"
+    },
+    {
+      "runId": "SDL-KRAS-01",
+      "projectId": "PRJ-KRAS-G12D",
+      "workcell": "microplate_cell_assay",
+      "workcellLabel": "384 孔全自动液体处理细胞药效岛",
+      "protocolCode": "SDL-CELL-384-v4.1",
+      "plateBarcode": "PLT-384-KRAS-2612A",
+      "moleculeIds": [
+        "MF-108",
+        "MF-112",
+        "MF-115"
+      ],
+      "wellCount": 24,
+      "status": "ingested",
+      "qcPassRatePct": 100,
+      "meanYieldPct": 86.4,
+      "meanPurityPct": 98.1,
+      "plateZPrime": 0.84,
+      "wellResults": [
+        {
+          "wellPosition": "A01-A08",
+          "moleculeId": "MF-108",
+          "synthesisYieldPct": 88.2,
+          "purityPct": 98.6,
+          "measuredIc50Nm": 1.9,
+          "zPrime": 0.85,
+          "qcPassed": true,
+          "note": "8 浓度梯度曲线 Hill 斜率 1.04，双复孔 RSD < 4.2%"
+        },
+        {
+          "wellPosition": "B01-B08",
+          "moleculeId": "MF-112",
+          "synthesisYieldPct": 85.1,
+          "purityPct": 97.9,
+          "measuredIc50Nm": 4.1,
+          "zPrime": 0.84,
+          "qcPassed": true,
+          "note": "pERK 抑制 EC50 曲线收敛稳定，质控通过"
+        },
+        {
+          "wellPosition": "C01-C08",
+          "moleculeId": "MF-115",
+          "synthesisYieldPct": 85.9,
+          "purityPct": 97.8,
+          "measuredIc50Nm": 6.4,
+          "zPrime": 0.83,
+          "qcPassed": true,
+          "note": "高信息增益探索分子实测达标，已自动写入 Tier-1 金标准"
+        }
+      ],
+      "ingestedToDatasetId": "DS-KRAS-G12D-V1",
+      "ingestedAt": "2026-12-09 09:20:00",
+      "createdAt": "2026-12-09 08:10:00",
+      "createdBy": "自动化湿实验编排引擎",
+      "summary": "384 孔全自动药效岛完成 3 个 KRAS G12D 候选分子（24 孔梯度复孔）测试，板间 Z'=0.84，全部通过 QC 并已自动回流 Tier-1 金标准数据集。"
+    },
+    {
+      "runId": "SDL-TYK2-01",
+      "projectId": "PRJ-TYK2-JH2",
+      "workcell": "ht_spr_binding",
+      "workcellLabel": "高通量 SPR / BLI 亲和力动力学工作站",
+      "protocolCode": "SDL-SPR-KD-v2.8",
+      "plateBarcode": "PLT-96-TYK2-2612B",
+      "moleculeIds": [
+        "TY-201",
+        "TY-204"
+      ],
+      "wellCount": 16,
+      "status": "qc_passed",
+      "qcPassRatePct": 100,
+      "meanYieldPct": 90.2,
+      "meanPurityPct": 98.4,
+      "plateZPrime": 0.87,
+      "wellResults": [
+        {
+          "wellPosition": "A01-A08",
+          "moleculeId": "TY-201",
+          "synthesisYieldPct": 91.5,
+          "purityPct": 98.7,
+          "measuredIc50Nm": 2.3,
+          "zPrime": 0.88,
+          "qcPassed": true,
+          "note": "SPR 亲和力 koff 较慢（驻留时间 46 min），JAK1 选择性 > 450x"
+        },
+        {
+          "wellPosition": "B01-B08",
+          "moleculeId": "TY-204",
+          "synthesisYieldPct": 88.9,
+          "purityPct": 98.1,
+          "measuredIc50Nm": 5.2,
+          "zPrime": 0.86,
+          "qcPassed": true,
+          "note": "待回流至 Tier-1 金标准数据集并更新 JH2 主动学习模型"
+        }
+      ],
+      "ingestedToDatasetId": null,
+      "ingestedAt": null,
+      "createdAt": "2026-12-09 15:40:00",
+      "createdBy": "周明哲 (TYK2 专项)",
+      "summary": "高通量 SPR 工作站完成 2 个 TYK2 JH2 候选分子动力学测定，板间 Z'=0.87，待一键回流至 Tier-1 金标准。"
+    }
+  ],
+  "indSignoffs": [
+    {
+      "signoffId": "IND-SIG-NLRP3--05",
+      "projectId": "PRJ-NLRP3-CNS",
+      "moleculeId": "NLRP-004",
+      "moduleCode": "M4.2_GLP_Study_Reports",
+      "decision": "approved",
+      "comment": "28 天重复给药毒理、中枢安全药理（Irwin）及大鼠脑穿透 PK 桥接报告已规划归档，准予通过。",
+      "signedBy": "孙立明 博士",
+      "signedRole": "研发评审负责人",
+      "signedAt": "2026-12-11 11:58:04",
+      "sha256": "41393e6ad4d0636c130fd0deb8f25161cdde89a946f89714099f46255de0a504"
+    },
+    {
+      "signoffId": "IND-SIG-NLRP3--04",
+      "projectId": "PRJ-NLRP3-CNS",
+      "moleculeId": "NLRP-004",
+      "moduleCode": "M3.2.S_CMC_Drug_Substance",
+      "decision": "approved",
+      "comment": "4 步汇聚路线总收率 54.8%，GMP 前批次 LOT-NLRP004-GMP01 纯度 99.4% 且晶型 A 稳定，CMC 就绪通过。",
+      "signedBy": "孙立明 博士",
+      "signedRole": "研发评审负责人",
+      "signedAt": "2026-12-11 11:58:04",
+      "sha256": "3f0d11a35d9447d0514dd97fd029cec3bf299373c7697ca941c10b39b1c013ea"
+    },
+    {
+      "signoffId": "IND-SIG-NLRP3--03",
+      "projectId": "PRJ-NLRP3-CNS",
+      "moleculeId": "NLRP-004",
+      "moduleCode": "M2.6_Pharmacology_PK_Tox",
+      "decision": "approved",
+      "comment": "体外 hERG > 45 μM、Mini-Ames 阴性及 GLP 毒理桥接计划完备，FIH 起始剂量安全边界清晰，准予通过。",
+      "signedBy": "孙立明 博士",
+      "signedRole": "研发评审负责人",
+      "signedAt": "2026-12-11 11:58:04",
+      "sha256": "6e22ac8975a7b5ba7ab6dce6d23f1d262e1303787a75edb3e8fb081e7c39326b"
+    },
+    {
+      "signoffId": "IND-SIG-NLRP3--02",
+      "projectId": "PRJ-NLRP3-CNS",
+      "moleculeId": "NLRP-004",
+      "moduleCode": "M2.4_Nonclinical_Overview",
+      "decision": "approved",
+      "comment": "非临床药理与脑脊液 IL-1β/TSPO-PET 药效学综述完整，大鼠脑穿透 Kp,uu=0.78 与安全窗论证充分，准予通过。",
+      "signedBy": "孙立明 博士",
+      "signedRole": "研发评审负责人",
+      "signedAt": "2026-12-11 11:58:04",
+      "sha256": "845c84392213e9927f24e43e597cc61c5de20307d7fb9575844521a011a870c5"
+    },
+    {
+      "signoffId": "IND-SIG-KRAS-01",
+      "projectId": "PRJ-KRAS-G12D",
+      "moleculeId": "MF-108",
+      "moduleCode": "M2.4_Nonclinical_Overview",
+      "decision": "approved",
+      "comment": "非临床药效与 PK/PD 构效逻辑完整，Dry/Wet 偏差 < 1.3x，符合 Pre-IND 沟通交流要求。",
+      "signedBy": "林致远 (项目负责人)",
+      "signedRole": "项目负责人",
+      "signedAt": "2026-12-09 16:25:00",
+      "sha256": "d685edb36182d72c14178757d9299cab5ee4b81c4a19d8c083af2934b735600c"
+    }
+  ]
+}

@@ -16,8 +16,13 @@ import {
 import type {
   AgentProposalRecord,
   OpenBotCroHandoff,
+  OpenBotIdentity,
   PipelineSpaceState,
+  WorkbenchStatePayload,
 } from '../services/knowledgeClient';
+import { ExecutiveRoiPanel } from './ExecutiveRoiPanel';
+import { TargetScoutingPanel } from './TargetScoutingPanel';
+import { IpCompetitivePanel } from './IpCompetitivePanel';
 import type {
   ExperimentTask,
   Modality,
@@ -55,6 +60,14 @@ interface PipelineOverviewProps {
   onOpenAssayImport?: () => void;
   onOpenDmta: () => void;
   onOpenCommandCenter?: () => void;
+  identity?: OpenBotIdentity;
+  allProjects?: ProjectInfo[];
+  onSwitchProject?: (projectId: string) => void;
+  onPipelineInitiated?: (payload: {
+    project: ProjectInfo;
+    state?: WorkbenchStatePayload;
+  }) => void;
+  onNotify?: (msg: string, tone?: 'default' | 'error') => void;
   onReviewProposal?: (
     proposal: AgentProposalRecord,
     decision: 'approve' | 'reject',
@@ -96,8 +109,14 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
   onOpenAssayImport,
   onOpenDmta,
   onOpenCommandCenter,
+  identity,
+  allProjects = [],
+  onSwitchProject,
+  onPipelineInitiated,
+  onNotify,
   onReviewProposal,
 }) => {
+  const [overviewTab, setOverviewTab] = useState<'pipeline' | 'target_scouting' | 'ip_competitive'>('pipeline');
   const projectMolecules = useMemo(
     () =>
       molecules.filter(
@@ -195,7 +214,88 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
   const returnedCount = projectMolecules.filter((m) => m.ic50WetNm !== null).length;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Phase 2 Mode Switcher: Active Pipeline Operations vs AI Target Discovery */}
+      {identity && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg"
+            role="tablist"
+            aria-label="管线全景工作模式"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={overviewTab === 'pipeline'}
+              onClick={() => setOverviewTab('pipeline')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                overviewTab === 'pipeline'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              当前管线运营与 ROI 看板
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={overviewTab === 'target_scouting'}
+              onClick={() => setOverviewTab('target_scouting')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                overviewTab === 'target_scouting'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              AI 靶点发现与多模态立项
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={overviewTab === 'ip_competitive'}
+              onClick={() => setOverviewTab('ip_competitive')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                overviewTab === 'ip_competitive'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              全球竞争格局与专利 FTO 防御
+            </button>
+          </div>
+          <span className="text-xs text-slate-500">
+            覆盖小分子、大环多肽、ADC、单抗/双抗与 mRNA/LNP 全模态立项、专利 FTO 与 ROI 运营
+          </span>
+        </div>
+      )}
+
+      {overviewTab === 'target_scouting' && identity ? (
+        <TargetScoutingPanel
+          identity={identity}
+          canInitiate={canApproveProposals}
+          existingProjects={allProjects.length > 0 ? allProjects : [project]}
+          onPipelineInitiated={(payload) => {
+            onPipelineInitiated?.(payload);
+            setOverviewTab('pipeline');
+          }}
+          onSwitchProject={(pid) => {
+            onSwitchProject?.(pid);
+            setOverviewTab('pipeline');
+          }}
+          onNotify={onNotify}
+        />
+      ) : overviewTab === 'ip_competitive' && identity ? (
+        <IpCompetitivePanel
+          project={project}
+          molecules={projectMolecules}
+          identity={identity}
+          isQaReadOnly={!canApproveProposals}
+          isFrozen={Boolean(spaceState?.frozen)}
+          onInspectMolecule={onInspectMolecule}
+          onNotify={onNotify}
+        />
+      ) : (
+        <div className="space-y-8">
       {/* Executive summary strip — unboxed clean typography with hairline divider */}
       <section aria-label="项目管线核心概况" className="bg-white border border-slate-200 rounded-lg p-6">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-slate-200">
@@ -809,6 +909,18 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
           </section>
         </aside>
       </div>
+
+      {/* Phase 1: Executive R&D Efficiency & Portfolio ROI Panel */}
+      {identity && (
+        <ExecutiveRoiPanel
+          identity={identity}
+          activeProjectId={project.id}
+          onSwitchProject={onSwitchProject}
+          defaultExpanded={identity.role === '项目负责人'}
+        />
+      )}
+        </div>
+      )}
     </div>
   );
 };

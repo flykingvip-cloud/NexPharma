@@ -21,7 +21,9 @@ import type {
   TppProfile,
 } from '../types/discovery';
 import {
+  buildHybridDispatchSelection,
   type CandidateSortKey,
+  computeInformationGain,
   evaluateParetoFront,
   evaluateTppCompliance,
   filterMolecules,
@@ -50,6 +52,7 @@ interface CandidateWorkbenchProps {
     status: CandidateStatus,
     reason?: string,
   ) => void;
+  initialSortKey?: CandidateSortKey;
   onSaveTppProfile: (next: TppProfile) => Promise<boolean> | void;
   onResetTppProfile: () => Promise<boolean> | void;
 }
@@ -73,11 +76,12 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
   onInspectMolecule,
   onOpenDispatch,
   onBatchUpdateStatus,
+  initialSortKey,
   onSaveTppProfile,
   onResetTppProfile,
 }) => {
   const [viewMode, setViewMode] = useState<WorkbenchMode>('list');
-  const [sortKey, setSortKey] = useState<CandidateSortKey>('score_desc');
+  const [sortKey, setSortKey] = useState<CandidateSortKey>(initialSortKey ?? 'score_desc');
   const [hypothesisFilter, setHypothesisFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<CandidateStatus | 'all'>('all');
   const [minScore, setMinScore] = useState<number>(0);
@@ -95,6 +99,12 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
   useEffect(() => {
     setTppDraft(tppProfile);
   }, [tppProfile]);
+
+  useEffect(() => {
+    if (initialSortKey) {
+      setSortKey(initialSortKey);
+    }
+  }, [initialSortKey]);
 
   const projectMolecules = useMemo(
     () => molecules.filter((m) => m.projectId === projectId),
@@ -463,6 +473,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                 className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-sky-600"
               >
                 <option value="score_desc">按综合评分降序</option>
+                <option value="info_gain_desc">按信息增益排序（消除模型盲区）</option>
                 <option value="ic50_asc">按活性 IC50 升序</option>
                 <option value="uncertainty_asc">按不确定性从低到高</option>
                 <option value="feasibility_desc">按合成可行性降序</option>
@@ -693,6 +704,29 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  const hybrid = buildHybridDispatchSelection(projectMolecules, 4);
+                  if (hybrid.moleculeIds.length === 0) return;
+                  setSelectedIds(hybrid.moleculeIds);
+                  onOpenDispatch(hybrid.moleculeIds, {
+                    moleculeIds: hybrid.moleculeIds,
+                    taskType: '体外生化/细胞测定',
+                    croPartner: '药明康德 · 体外药理部',
+                    sampleAmountMg: 5,
+                    concentrationGradient: '10 浓度 3 倍稀释 (0.1 nM ~ 3 μM)',
+                    controlGroup: '母核阳性对照 + DMSO 空白对照',
+                    priority: '高',
+                    rationale: hybrid.summaryNote,
+                    sourceLabel: '80/20 寻优+探索自动配比',
+                  });
+                }}
+                title="自动组合 80% 高分寻优 + 20% 高信息增益探索分子，兼顾 PCC 推进与模型盲区收敛"
+                className="inline-flex items-center gap-1 px-3 py-1.5 font-medium rounded border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 whitespace-nowrap"
+              >
+                80/20 寻优+探索派单
+              </button>
+              <button
+                type="button"
                 disabled={validSelectedIds.length === 0}
                 onClick={() =>
                   onBatchUpdateStatus(validSelectedIds, 'locked', '候选池批量锁定母核')
@@ -782,6 +816,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                     const isChecked = validSelectedIds.includes(mol.id);
                     const isPareto = paretoIds.includes(mol.id);
                     const tppEval = evaluateTppCompliance(mol, tppDraft);
+                    const infoGain = computeInformationGain(mol, projectMolecules);
                     return (
                       <tr
                         key={mol.id}
@@ -815,9 +850,34 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                                 <span className="text-sky-700 font-medium">帕累托前沿</span>
                               </>
                             )}
+                            {infoGain.isRecommendedExploration && (
+                              <>
+                                <span className="text-slate-400">·</span>
+                                <span className="text-amber-700 font-medium">
+                                  高信息增益 ({infoGain.score})
+                                </span>
+                              </>
+                            )}
                           </div>
                           <div className="text-slate-700 font-medium mt-0.5">{mol.name}</div>
                           <div className="text-slate-500 mt-0.5">{mol.scaffoldSummary}</div>
+                          {mol.biologicsProfile && (
+                            <div className="text-[11px] font-mono tabular-nums text-sky-900 bg-sky-50/70 border border-sky-200/80 rounded px-2 py-0.5 mt-1 inline-block">
+                              {mol.biologicsProfile.dar !== undefined
+                                ? `DAR ${mol.biologicsProfile.dar} · ${mol.biologicsProfile.payloadClass ?? 'Payload'} · 内化 ${mol.biologicsProfile.internalizationPct ?? '--'}% · 聚体 ${mol.biologicsProfile.secAggregationPct}%`
+                                : `聚体 ${mol.biologicsProfile.secAggregationPct}% · 血浆稳定 ${mol.biologicsProfile.plasmaStabilityDays ?? '--'}d · 免疫原性 ${mol.biologicsProfile.immunogenicityRisk === 'pass' ? '低' : mol.biologicsProfile.immunogenicityRisk === 'warn' ? '中' : '高'}`}
+                            </div>
+                          )}
+                          {mol.nucleicAcidLnpProfile && (
+                            <div className="text-[11px] font-mono tabular-nums text-sky-900 bg-sky-50/70 border border-sky-200/80 rounded px-2 py-0.5 mt-1 inline-block">
+                              {`${mol.nucleicAcidLnpProfile.constructType} · 粒径 ${mol.nucleicAcidLnpProfile.particleSizeNm}nm · PDI ${mol.nucleicAcidLnpProfile.pdi.toFixed(2)} · 包封 ${mol.nucleicAcidLnpProfile.encapsulationPct}%`}
+                            </div>
+                          )}
+                          {(sortKey === 'info_gain_desc' || infoGain.isRecommendedExploration) && (
+                            <div className="text-[11px] text-amber-800 mt-1">
+                              探索价值：{infoGain.rationale}
+                            </div>
+                          )}
                           {mol.anomalyFlags.length > 0 && (
                             <div className="text-rose-700 font-medium mt-1">
                               ▲ {mol.anomalyFlags.join(' · ')}

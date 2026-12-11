@@ -1,6 +1,6 @@
 export type ViewId = 'overview' | 'candidates' | 'evidence' | 'dmta' | 'command' | 'architecture';
 
-export type Modality = 'small_molecule' | 'peptide';
+export type Modality = 'small_molecule' | 'peptide' | 'adc' | 'antibody' | 'mrna_lnp';
 
 export type PipelineStageId =
   | 'target_pocket'
@@ -196,6 +196,20 @@ export interface MoleculeCandidate {
   retrosynthesisRoutes: RetrosynthesisRoute[];
   patentReferences: PatentReference[];
   rGroupDecomp?: RGroupDecomposition;
+  biologicsProfile?: BiologicsProfile;
+  nucleicAcidLnpProfile?: NucleicAcidLnpProfile;
+}
+
+export interface BiologicsProfile {
+  dar?: number; // Drug-to-Antibody Ratio for ADC
+  linkerType?: string; // e.g. 可裂解 Val-Cit / GGFG / 非裂解 SMCC
+  payloadClass?: string; // e.g. Topo1 抑制剂 DXd / MMAE / PBD
+  conjugationSite?: string; // e.g. 糖基化定点偶联 / 工程化半胱氨酸
+  internalizationPct: number; // 肿瘤细胞内化率 %
+  plasmaStabilityDays: number; // 血浆半衰期 / 稳定性（天）
+  secAggregationPct: number; // SEC 聚体率 %
+  immunogenicityRisk: RiskLevel;
+  epitopeSummary: string;
 }
 
 export interface RGroupDecomposition {
@@ -358,3 +372,402 @@ export interface ArchitectureModule {
   connectedIds: string[];
   linkedView?: ViewId;
 }
+
+export type DataSourceTier = 'wet_gold' | 'physics_synthetic' | 'external_curated';
+
+export interface DatasetSourceBreakdown {
+  wetGoldCount: number;
+  physicsSyntheticCount: number;
+  externalCuratedCount: number;
+  rejectedNegativeCount: number;
+}
+
+export interface DataBiasIssue {
+  id: string;
+  severity: 'high' | 'warn' | 'info';
+  category: 'scaffold_concentration' | 'class_imbalance' | 'activity_blind_spot' | 'uncertainty_gap';
+  title: string;
+  detail: string;
+  recommendedAction: string;
+}
+
+export interface DataBiasDiagnostic {
+  projectId: string;
+  datasetId: string;
+  evaluatedAt: string;
+  overallHealth: 'balanced' | 'watch' | 'biased';
+  scaffoldDiversityPct: number;
+  positiveNegativeRatio: string;
+  wetCoveragePct: number;
+  highUncertaintyCount: number;
+  blindSpotRanges: string[];
+  issues: DataBiasIssue[];
+}
+
+export interface ModelBenchmarkReport {
+  splitStrategy: 'scaffold_split_80_20' | 'temporal_round_split';
+  trainSize: number;
+  valSize: number;
+  benchmarkSize: number;
+  potencyRmse: number;
+  prevPotencyRmse: number;
+  admetMae: number;
+  prevAdmetMae: number;
+  rSquared: number;
+  passedGate: boolean;
+  gateNote: string;
+}
+
+export interface ScientificDatasetSnapshot {
+  datasetId: string;
+  projectId: string;
+  version: string;
+  label: string;
+  modelVersion: string;
+  createdAt: string;
+  createdBy: string;
+  status: 'active_baseline' | 'frozen_release' | 'draft';
+  totalSamples: number;
+  sourceBreakdown: DatasetSourceBreakdown;
+  sha256: string;
+  notes: string;
+  benchmark: ModelBenchmarkReport;
+  biasDiagnostic: DataBiasDiagnostic;
+}
+
+export interface PipelineRoiSummary {
+  projectId: string;
+  pipelineCode: string;
+  projectName: string;
+  currentRound: number;
+  modelVersion: string;
+  moleculeCount: number;
+  wetAssayedCount: number;
+  earlyRejectedCount: number;
+  estimatedSavingsUsd: number;
+  rmseReductionPct: number;
+  cycleDaysSaved: number;
+  pendingProposals: number;
+}
+
+export interface ExecutiveRoiSnapshot {
+  generatedAt: string;
+  projectScope: string;
+  kpis: {
+    cycleDaysCompressed: number;
+    cycleCompressionPct: number;
+    preSynthesisSavingsUsd: number;
+    earlyRejectedCount: number;
+    rmseConvergencePct: number;
+    latestPotencyRmse: number;
+    baselinePotencyRmse: number;
+    digitalWorkerHoursSaved: number;
+    automatedActionsCount: number;
+    compliancePrepHoursSaved: number;
+    auditVerifiedEvents: number;
+  };
+  assumptionsNote: string;
+  pipelineBreakdown: PipelineRoiSummary[];
+}
+
+export interface InformationGainAssessment {
+  moleculeId: string;
+  score: number; // 0-100
+  tier: 'high' | 'medium' | 'low';
+  isRecommendedExploration: boolean;
+  primaryGapLabel: string;
+  rationale: string;
+  expectedErrorDropPct: number;
+}
+
+export interface TargetScoutCandidate {
+  targetId: string;
+  geneSymbol: string;
+  proteinName: string;
+  recommendedModality: Modality;
+  indications: string[];
+  primaryIndication: string;
+  mechanismSummary: string;
+  unmetNeedScore: number; // 0-100
+  geneticEvidenceScore: number; // 0-100
+  druggabilityScore: number; // 0-100
+  noveltyTier: 'First-in-Class' | 'Best-in-Class' | 'Fast-Follow';
+  clinicalLandscapeSummary: string;
+  pocketOrEpitopeNote: string;
+  biomarkerStrategy: string;
+  recommendedMaxIc50Nm: number;
+  initiatedProjectId: string | null;
+  updatedAt: string;
+}
+
+export type PhysicsSimulationMethod =
+  | 'fep_ddg'
+  | 'md_ensemble'
+  | 'docking_pose'
+  | 'conformational_sampling';
+
+export interface PhysicsSyntheticBatch {
+  batchId: string;
+  projectId: string;
+  method: PhysicsSimulationMethod;
+  methodLabel: string;
+  targetBiasGap: string;
+  requestedCount: number;
+  generatedCount: number;
+  passedQcCount: number;
+  passRatePct: number;
+  confidenceThreshold: number; // 0-1
+  meanRmsdAngstrom: number;
+  meanDeltaG: number; // kcal/mol
+  status: 'ingested' | 'completed';
+  linkedDatasetId: string | null;
+  createdAt: string;
+  createdBy: string;
+  notes: string;
+}
+
+export type ExternalDataSource = 'chembl' | 'pubmed' | 'patsnap' | 'bindingdb';
+
+export interface ExternalDataIngestionJob {
+  jobId: string;
+  projectId: string;
+  source: ExternalDataSource;
+  sourceLabel: string;
+  queryTopic: string;
+  rawFetchedCount: number;
+  deduplicatedCount: number;
+  unitStandardizedCount: number;
+  qualityPassedCount: number;
+  avgQualityScore: number; // 0-100
+  status: 'ingested';
+  linkedDatasetId: string | null;
+  createdAt: string;
+  createdBy: string;
+  highlights: string[];
+}
+
+export type AutoLabWorkcell =
+  | 'flow_chem_synth'
+  | 'ht_spr_binding'
+  | 'microplate_cell_assay'
+  | 'lcms_purification';
+
+export type AutoLabRunStatus = 'qc_passed' | 'ingested';
+
+export interface AutoLabWellResult {
+  wellPosition: string;
+  moleculeId: string;
+  synthesisYieldPct: number;
+  purityPct: number;
+  measuredIc50Nm: number;
+  zPrime: number;
+  qcPassed: boolean;
+  note: string;
+}
+
+export interface AutoLabRun {
+  runId: string;
+  projectId: string;
+  workcell: AutoLabWorkcell;
+  workcellLabel: string;
+  protocolCode: string;
+  plateBarcode: string;
+  moleculeIds: string[];
+  wellCount: number;
+  status: AutoLabRunStatus;
+  qcPassRatePct: number;
+  meanYieldPct: number;
+  meanPurityPct: number;
+  plateZPrime: number;
+  wellResults: AutoLabWellResult[];
+  ingestedToDatasetId: string | null;
+  ingestedAt: string | null;
+  createdAt: string;
+  createdBy: string;
+  summary: string;
+}
+
+export type IndCtdModuleCode =
+  | 'M2.4_Nonclinical_Overview'
+  | 'M2.6_Pharmacology_PK_Tox'
+  | 'M3.2.S_CMC_Drug_Substance'
+  | 'M4.2_GLP_Study_Reports';
+
+export type IndModuleReadinessStatus = 'ready' | 'in_review' | 'gap_detected';
+
+export interface IndCtdModuleItem {
+  moduleCode: IndCtdModuleCode;
+  title: string;
+  regulatoryRef: string;
+  readinessPct: number;
+  status: IndModuleReadinessStatus;
+  evidenceCount: number;
+  ownerRole: string;
+  keyFindings: string[];
+  openGaps: string[];
+  latestSignoff: IndDossierSignoff | null;
+}
+
+export interface IndDossierSignoff {
+  signoffId: string;
+  projectId: string;
+  moleculeId: string;
+  moduleCode: IndCtdModuleCode;
+  decision: 'approved' | 'revision_requested';
+  comment: string;
+  signedBy: string;
+  signedRole: string;
+  signedAt: string;
+  sha256: string;
+}
+
+export interface TranslationalIndDossier {
+  projectId: string;
+  moleculeId: string;
+  moleculeName: string;
+  modality: Modality;
+  predictedHumanHalfLifeHr: number;
+  predictedOralBioavailabilityPct: number | null;
+  projectedFihStartDoseMg: number;
+  projectedEfficaciousDoseMg: number;
+  therapeuticIndexFold: number;
+  dosingRegimenSummary: string;
+  biomarkerEnrichmentNote: string;
+  cmcScalabilityGrade: 'A (可放大)' | 'B (需工艺微调)' | 'C (存在放大瓶颈)';
+  indReadinessScore: number; // 0-100
+  modules: IndCtdModuleItem[];
+  signoffs: IndDossierSignoff[];
+  updatedAt: string;
+}
+
+export interface NucleicAcidLnpProfile {
+  constructType: '线性修饰 mRNA (N1-mΨ)' | '环状 RNA (circRNA)' | '自扩增 saRNA';
+  utrOptimizationScore: number; // 0-100
+  caiIndex: number; // 0-1 codon adaptation index
+  mfeKcalMol: number; // negative secondary structure stability kcal/mol
+  lnpLipidId: string;
+  particleSizeNm: number;
+  pdi: number; // polydispersity index < 0.15 preferred
+  encapsulationPct: number; // % EE
+  organTropism: string;
+  innateImmuneRisk: RiskLevel;
+}
+
+export type ModelTaskDomain =
+  | 'potency_selectivity'
+  | 'admet_uq_calibration'
+  | 'biologics_developability'
+  | 'mrna_lnp_expression';
+
+export type ModelStage = 'champion_prod' | 'challenger_shadow' | 'archived';
+
+export interface ModelEvalMetrics {
+  scaffoldSplitR2: number;
+  temporalSplitRmse: number;
+  eceCalibrationError: number;
+  top10EnrichmentFold: number;
+  inferenceLatencyMs: number;
+}
+
+export interface ModelRegistryRecord {
+  modelId: string;
+  projectId: string;
+  name: string;
+  version: string;
+  taskDomain: ModelTaskDomain;
+  taskDomainLabel: string;
+  modalityScope: Modality | 'multi_modal';
+  stage: ModelStage;
+  trainingDatasetId: string;
+  trainingDatasetSha256: string;
+  sampleCount: number;
+  evalMetrics: ModelEvalMetrics;
+  driftStatus: 'nominal' | 'drifting' | 'retrain_required';
+  gatePassed: boolean;
+  gateSummary: string;
+  promotedBy: string | null;
+  promotedAt: string | null;
+  createdAt: string;
+  createdBy: string;
+  sha256: string;
+}
+
+export type FtoRiskLevel = 'clear' | 'design_around_needed' | 'blocking_risk';
+
+export interface PatentFtoRecord {
+  patentId: string;
+  projectId: string;
+  patentNumber: string;
+  title: string;
+  assignee: string;
+  jurisdiction: 'WO / PCT' | 'US / EP / CN' | 'CN / WO' | 'US / EP';
+  expiryYear: number;
+  modalityScope: Modality;
+  claimFocus: string;
+  overlapScorePct: number;
+  riskLevel: FtoRiskLevel;
+  designAroundStrategy: string;
+  mitigated: boolean;
+  mitigatedNote: string | null;
+  mitigatedBy: string | null;
+  mitigatedAt: string | null;
+  screenedMoleculeId: string | null;
+  updatedAt: string;
+  sha256: string;
+}
+
+export interface CompetitorPipelineEntry {
+  entryId: string;
+  projectId: string;
+  sponsor: string;
+  drugCode: string;
+  target: string;
+  modality: Modality;
+  clinicalPhase: 'Preclinical' | 'Phase I' | 'Phase I/II' | 'Phase II' | 'Phase III';
+  primaryBenchmark: string;
+  differentiationAdvantage: string;
+}
+
+export type EscalationDesign = 'boin' | 'mtpi2' | 'three_plus_three';
+
+export type BiomarkerStrategy =
+  | 'all_comers'
+  | 'biomarker_enriched'
+  | 'companion_dx_strict';
+
+export interface ClinicalCohortPoint {
+  cohortLevel: string;
+  doseLabel: string;
+  doseValue: number;
+  expectedDltRatePct: number;
+  projectedResponsePct: number;
+  plannedPatients: number;
+}
+
+export interface ClinicalProtocolSimulation {
+  protocolId: string;
+  projectId: string;
+  moleculeId: string;
+  moleculeName: string;
+  modality: Modality;
+  doseUnit: 'mg' | 'mg/kg';
+  escalationDesign: EscalationDesign;
+  biomarkerStrategy: BiomarkerStrategy;
+  biomarkerLabel: string;
+  targetSampleSize: number;
+  projectedPowerPct: number;
+  projectedOrrPct: number;
+  socBaselineOrrPct: number;
+  enrollmentMonths: number;
+  estimatedCostSavingsWan: number;
+  recommendedRp2dLabel: string;
+  cohorts: ClinicalCohortPoint[];
+  keyInclusionCriteria: string[];
+  frozen: boolean;
+  frozenBy: string | null;
+  frozenAt: string | null;
+  sha256: string;
+}
+
+
+

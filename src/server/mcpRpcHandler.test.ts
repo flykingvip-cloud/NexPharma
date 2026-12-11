@@ -83,12 +83,13 @@ test('MCP JSON-RPC lifecycle methods return 200 with non-empty JSON-RPC result (
 
   const listRes = handleMcpJsonRpcRequest({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} }, ctx);
   assert.equal(listRes.status, 200);
+  const expectedToolCount = ctx.knowledgeGateway.getMcpJsonRpcToolDefinitions().length;
   const tools = (listRes.body.result as { tools: unknown[] }).tools;
-  assert.ok(Array.isArray(tools) && tools.length === 11);
+  assert.ok(Array.isArray(tools) && tools.length === expectedToolCount && tools.length >= 11);
 
   const descriptor = buildMcpRpcGetDescriptor(ctx.knowledgeGateway);
   assert.equal(descriptor.jsonrpc, '2.0');
-  assert.equal((descriptor.result as { toolCount: number }).toolCount, 11);
+  assert.equal((descriptor.result as { toolCount: number }).toolCount, expectedToolCount);
 });
 
 test('MCP tools/call returns non-empty structuredContent and content across all 11 tools and parameter aliases', (t) => {

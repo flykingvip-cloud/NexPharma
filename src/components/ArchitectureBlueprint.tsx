@@ -139,6 +139,20 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
   const [mcpRunning, setMcpRunning] = useState<boolean>(false);
   const [outboxStatus, setOutboxStatus] = useState<OutboxStatusResponse | null>(null);
   const [replayingOutbox, setReplayingOutbox] = useState<boolean>(false);
+  const [connectors, setConnectors] = useState<
+    Array<{
+      id: string;
+      name: string;
+      domain: string;
+      mode: 'live_connected' | 'builtin_closed_loop';
+      endpointConfigured: boolean;
+      credentialConfigured: boolean;
+      sanitizedHost: string | null;
+      urlValid: boolean;
+      envVars: string[];
+      notes: string;
+    }>
+  >([]);
 
   useEffect(() => {
     knowledgeClient
@@ -149,7 +163,11 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
       .getOutboxStatus()
       .then((res) => setOutboxStatus(res))
       .catch(() => setOutboxStatus(null));
-  }, []);
+    knowledgeClient
+      .getProductionConnectors(identity)
+      .then((res) => setConnectors(res.connectors))
+      .catch(() => setConnectors([]));
+  }, [identity]);
 
   const handleReplayOutbox = async () => {
     setReplayingOutbox(true);
@@ -592,6 +610,65 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
           </aside>
         </div>
       </section>
+
+      {/* Enterprise Private-Cloud Production Connectors Readiness Table */}
+      {connectors.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                企业私有云生产级外部连接器就绪清单
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                所有外部算力、商业数据库与实验室网关密钥均仅托管于服务端环境变量，未配置时自动运行本地闭环内核
+              </p>
+            </div>
+            <span className="font-mono text-xs text-slate-600 tabular-nums">
+              已直连生产 {connectors.filter((c) => c.mode === 'live_connected').length} / {connectors.length}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/40 text-slate-500">
+                  <th className="py-2.5 px-4 font-medium">连接器与业务域</th>
+                  <th className="py-2.5 px-4 font-medium">当前运行模式</th>
+                  <th className="py-2.5 px-4 font-medium">目标主机 / 凭证状态</th>
+                  <th className="py-2.5 px-4 font-medium">服务端环境变量键</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {connectors.map((conn) => (
+                  <tr key={conn.id} className="hover:bg-slate-50/60">
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-slate-900">{conn.name}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">{conn.domain} · {conn.notes}</div>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap font-mono text-[11px]">
+                      {conn.mode === 'live_connected' ? (
+                        <span className="text-emerald-700 font-semibold">● 已直连生产</span>
+                      ) : !conn.urlValid ? (
+                        <span className="text-rose-700 font-semibold">× URL 格式无效</span>
+                      ) : (
+                        <span className="text-slate-600">○ 内置闭环模式</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-600">
+                      <div>{conn.sanitizedHost ?? '未绑定外部地址'}</div>
+                      <div className="text-slate-400">
+                        凭证：{conn.credentialConfigured ? '已就绪' : '未配置（可选）'}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
+                      {conn.envVars.join(' · ')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 };

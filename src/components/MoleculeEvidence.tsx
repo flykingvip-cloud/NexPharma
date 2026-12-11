@@ -284,13 +284,13 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
         return;
       }
-      if (e.key === '[') {
+      if (e.key === '[' || (e.altKey && e.key === 'ArrowUp')) {
         e.preventDefault();
         if (allProjectMolecules.length > 1) {
           const prev = (currentIdx - 1 + allProjectMolecules.length) % allProjectMolecules.length;
           onSelectMolecule(allProjectMolecules[prev].id);
         }
-      } else if (e.key === ']') {
+      } else if (e.key === ']' || (e.altKey && e.key === 'ArrowDown')) {
         e.preventDefault();
         if (allProjectMolecules.length > 1) {
           const next = (currentIdx + 1) % allProjectMolecules.length;
@@ -457,13 +457,21 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
             <button
               type="button"
               onClick={handleNext}
-              aria-label="下一个候选分子 (快捷键 ])"
-              title="下一个候选分子 (快捷键 ])"
+              aria-label="下一个候选分子 (快捷键 ] 或 Alt+↓)"
+              title="下一个候选分子 (快捷键 ] 或 Alt+↓)"
               className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-50 border-l border-slate-200"
             >
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
+          {allProjectMolecules.length > 0 && currentIdx >= 0 && (
+            <span
+              className="text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap"
+              title="使用快捷键 [ / ] 或 Alt+↑ / Alt+↓ 快速连续审阅同批次候选分子"
+            >
+              {currentIdx + 1} / {allProjectMolecules.length}
+            </span>
+          )}
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
             <span>{MODALITY_LABELS[molecule.modality]}</span>
@@ -525,6 +533,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
           <button
             type="button"
             onClick={onTriggerFreezeModal}
+            title={isFrozen ? '服务端写拦截策略：HTTP 409 SPACE_COMPLIANCE_FROZEN' : '发起 PCC 申报期只读锁库'}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap ${
               isFrozen
                 ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
@@ -532,7 +541,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
             }`}
           >
             {isFrozen ? <Lock className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5 text-sky-700" />}
-            {isFrozen ? '合规只读冻结中 (409)' : 'PCC 合规冻结'}
+            {isFrozen ? '申报期只读锁库中' : 'PCC 合规锁库'}
           </button>
 
           <button
@@ -565,8 +574,8 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
           <div className="flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 text-rose-700 shrink-0" />
             <span>
-              <strong>申报期合规只读冻结已生效（HTTP 409 SPACE_COMPLIANCE_FROZEN）：</strong>
-              原因「{spaceState?.freezeReason}」· 冻结人 {spaceState?.frozenBy} ({spaceState?.frozenAt})。当前尝试写入决策、锁定或批注将由服务端协议级阻断并写入哈希审计链。
+              <strong>已进入申报期只读锁库：</strong>
+              原因「{spaceState?.freezeReason}」· 操作人 {spaceState?.frozenBy} ({spaceState?.frozenAt})。当前仅支持查阅与迎检核验，任何修改将被系统合规拦截并留痕。
             </span>
           </div>
           <button
@@ -589,7 +598,15 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
         <section className="lg:w-[32%] lg:min-w-[340px] lg:max-w-[440px] lg:h-full flex flex-col border-b lg:border-b-0 lg:border-r border-slate-200 bg-white lg:overflow-hidden">
           <div className="shrink-0 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
             <h2 className="text-xs font-semibold text-slate-900">
-              {molecule.modality === 'peptide' ? '大环序列与 3D 结合口袋' : '分子结构与 3D 口袋构象'}
+              {molecule.modality === 'peptide'
+                ? '大环序列与 3D 结合口袋'
+                : molecule.modality === 'adc'
+                  ? 'ADC 偶联结构与表位可开发性'
+                  : molecule.modality === 'antibody'
+                    ? '抗体表位与序列构象特征'
+                    : molecule.modality === 'mrna_lnp'
+                      ? 'mRNA 序列折叠与 LNP 制剂特征'
+                      : '分子结构与 3D 口袋构象'}
             </h2>
             <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/80 rounded-md text-[11px]">
               <button
@@ -666,7 +683,17 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
             {/* SMILES / Sequence copy-ready reference */}
             <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
               <div className="flex items-center justify-between gap-2 text-slate-500 mb-1">
-                <span>{molecule.modality === 'peptide' ? '序列 / 环化拓扑' : 'SMILES 结构式'}</span>
+                <span>
+                  {molecule.modality === 'peptide'
+                    ? '序列 / 环化拓扑'
+                    : molecule.modality === 'adc'
+                      ? 'ADC 偶联拓扑 / Linker-Payload 标识'
+                      : molecule.modality === 'antibody'
+                        ? '抗体 CDR 序列与工程化标识'
+                        : molecule.modality === 'mrna_lnp'
+                          ? 'mRNA 序列结构 / LNP 配方标识'
+                          : 'SMILES 结构式'}
+                </span>
                 <div className="flex items-center gap-2">
                   <span className="font-mono truncate max-w-[150px]">{molecule.scaffoldSummary}</span>
                   <button
@@ -692,6 +719,193 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                 {molecule.smilesOrSeq}
               </div>
             </div>
+
+            {/* Biologics / ADC Developability & Conjugation Profile */}
+            {molecule.biologicsProfile && (
+              <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-900">
+                    大分子 / ADC 关键可开发性与偶联参数
+                  </span>
+                  <span
+                    className={`font-mono text-[11px] font-medium ${
+                      molecule.biologicsProfile.immunogenicityRisk === 'pass'
+                        ? 'text-emerald-700'
+                        : molecule.biologicsProfile.immunogenicityRisk === 'warn'
+                          ? 'text-amber-700'
+                          : 'text-rose-700'
+                    }`}
+                  >
+                    免疫原性：
+                    {molecule.biologicsProfile.immunogenicityRisk === 'pass'
+                      ? '低风险'
+                      : molecule.biologicsProfile.immunogenicityRisk === 'warn'
+                        ? '中风险'
+                        : '高风险'}
+                  </span>
+                </div>
+                <div className="p-3 grid grid-cols-2 gap-x-3 gap-y-2 text-[11px]">
+                  {molecule.biologicsProfile.dar !== undefined && (
+                    <div>
+                      <div className="text-slate-500">药抗比 (DAR)</div>
+                      <div className="font-mono tabular-nums font-semibold text-slate-900">
+                        {molecule.biologicsProfile.dar.toFixed(1)}
+                      </div>
+                    </div>
+                  )}
+                  {molecule.biologicsProfile.linkerType && (
+                    <div>
+                      <div className="text-slate-500">连接子 (Linker)</div>
+                      <div className="font-medium text-slate-900 truncate" title={molecule.biologicsProfile.linkerType}>
+                        {molecule.biologicsProfile.linkerType}
+                      </div>
+                    </div>
+                  )}
+                  {molecule.biologicsProfile.payloadClass && (
+                    <div>
+                      <div className="text-slate-500">载荷 (Payload)</div>
+                      <div className="font-medium text-slate-900 truncate" title={molecule.biologicsProfile.payloadClass}>
+                        {molecule.biologicsProfile.payloadClass}
+                      </div>
+                    </div>
+                  )}
+                  {molecule.biologicsProfile.conjugationSite && (
+                    <div>
+                      <div className="text-slate-500">偶联位点</div>
+                      <div className="font-mono text-slate-900 truncate" title={molecule.biologicsProfile.conjugationSite}>
+                        {molecule.biologicsProfile.conjugationSite}
+                      </div>
+                    </div>
+                  )}
+                  {molecule.biologicsProfile.internalizationPct !== undefined && (
+                    <div>
+                      <div className="text-slate-500">肿瘤细胞内化率</div>
+                      <div className="font-mono tabular-nums font-semibold text-sky-800">
+                        {molecule.biologicsProfile.internalizationPct}%
+                      </div>
+                    </div>
+                  )}
+                  {molecule.biologicsProfile.plasmaStabilityDays !== undefined && (
+                    <div>
+                      <div className="text-slate-500">血浆稳定性</div>
+                      <div className="font-mono tabular-nums font-semibold text-slate-900">
+                        {molecule.biologicsProfile.plasmaStabilityDays} days
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <div className="text-slate-500">SEC-HPLC 聚体率</div>
+                    <div
+                      className={`font-mono tabular-nums font-semibold ${
+                        molecule.biologicsProfile.secAggregationPct <= 2.5
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {molecule.biologicsProfile.secAggregationPct}%
+                    </div>
+                  </div>
+                  <div className="col-span-2 pt-1.5 border-t border-slate-100">
+                    <div className="text-slate-500">结合表位与分子机制</div>
+                    <div className="text-slate-800 mt-0.5 leading-relaxed">
+                      {molecule.biologicsProfile.epitopeSummary}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* mRNA Sequence Optimization & LNP Delivery Formulation Profile */}
+            {molecule.nucleicAcidLnpProfile && (
+              <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-900">
+                    mRNA 序列优化与 LNP 递送制剂参数
+                  </span>
+                  <span
+                    className={`font-mono text-[11px] font-medium ${
+                      molecule.nucleicAcidLnpProfile.innateImmuneRisk === 'pass'
+                        ? 'text-emerald-700'
+                        : molecule.nucleicAcidLnpProfile.innateImmuneRisk === 'warn'
+                          ? 'text-amber-700'
+                          : 'text-rose-700'
+                    }`}
+                  >
+                    天然免疫风险：
+                    {molecule.nucleicAcidLnpProfile.innateImmuneRisk === 'pass'
+                      ? '低风险'
+                      : molecule.nucleicAcidLnpProfile.innateImmuneRisk === 'warn'
+                        ? '中风险'
+                        : '高风险'}
+                  </span>
+                </div>
+                <div className="p-3 grid grid-cols-2 gap-x-3 gap-y-2 text-[11px]">
+                  <div className="col-span-2">
+                    <div className="text-slate-500">核酸构型</div>
+                    <div className="font-medium text-slate-900">
+                      {molecule.nucleicAcidLnpProfile.constructType}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">UTR 翻译优化评分</div>
+                    <div className="font-mono tabular-nums font-semibold text-sky-800">
+                      {molecule.nucleicAcidLnpProfile.utrOptimizationScore} / 100
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">密码子适应指数 (CAI)</div>
+                    <div className="font-mono tabular-nums font-semibold text-slate-900">
+                      {molecule.nucleicAcidLnpProfile.caiIndex.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">二级结构自由能 (MFE)</div>
+                    <div className="font-mono tabular-nums font-semibold text-slate-900">
+                      {molecule.nucleicAcidLnpProfile.mfeKcalMol} kcal/mol
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">可电离脂质编号</div>
+                    <div className="font-mono text-slate-900 truncate" title={molecule.nucleicAcidLnpProfile.lnpLipidId}>
+                      {molecule.nucleicAcidLnpProfile.lnpLipidId}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">DLS 水合粒径 / PDI</div>
+                    <div className="font-mono tabular-nums font-semibold text-slate-900">
+                      {molecule.nucleicAcidLnpProfile.particleSizeNm} nm ·{' '}
+                      <span
+                        className={
+                          molecule.nucleicAcidLnpProfile.pdi <= 0.15
+                            ? 'text-emerald-700'
+                            : 'text-amber-700'
+                        }
+                      >
+                        PDI {molecule.nucleicAcidLnpProfile.pdi.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">RiboGreen 包封率 (EE%)</div>
+                    <div
+                      className={`font-mono tabular-nums font-semibold ${
+                        molecule.nucleicAcidLnpProfile.encapsulationPct >= 90
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {molecule.nucleicAcidLnpProfile.encapsulationPct}%
+                    </div>
+                  </div>
+                  <div className="col-span-2 pt-1.5 border-t border-slate-100">
+                    <div className="text-slate-500">靶向器官趋向性与递送特征</div>
+                    <div className="text-slate-800 mt-0.5 leading-relaxed">
+                      {molecule.nucleicAcidLnpProfile.organTropism}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Interactive Modification Sites List */}
             <div className="space-y-2">
@@ -988,12 +1202,20 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                           onOpenDispatch([molecule.id], {
                             moleculeIds: [molecule.id],
                             taskType: '体外生化/细胞测定',
+                            croPartner: '内部肿瘤细胞学与生化平台',
+                            sampleAmountMg: 10,
+                            concentrationGradient: '10 点 3 倍梯度 (0.1 nM – 10 μM, n=3)',
+                            controlGroup:
+                              molecule.projectId === 'PRJ-KRAS-G12D'
+                                ? 'MRTX1133 (阳性对照) + DMSO'
+                                : 'Deucravacitinib (阳性对照)',
                             priority: '高',
-                            notes: `[偏差预警复测] ${molecule.id} 干湿对照出现 ${
+                            rationale: `[偏差预警复测] ${molecule.id} 干湿对照出现 ${
                               highDeviationMetrics
                                 .map((m) => `${m.label}(${computeDryWetDeviation(m).summaryLabel})`)
                                 .join('、') || molecule.anomalyFlags.join('、')
                             }，申请复测核验批次误差。`,
+                            sourceLabel: '干湿偏差预警复测',
                           })
                         }
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-medium disabled:opacity-50"

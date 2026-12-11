@@ -2,6 +2,7 @@ export type GatewayMode = 'simulation' | 'live';
 export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
 export type IpClassification = 'CONFIDENTIAL_IP' | 'INTERNAL' | 'CRO_REDACTED';
 export type LlmChannelPolicy = 'PRIVATE_VPC_ONLY' | 'STANDARD';
+export type WorkbenchStatePayload = Record<string, unknown>;
 
 export interface OpenBotIdentity {
   actor: string;
@@ -1023,4 +1024,671 @@ export const knowledgeClient = {
     if (!res.ok) throw new Error('重置基线数据失败');
     return res.json();
   },
+
+  async getExecutiveRoiMetrics(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<import('../types/discovery').ExecutiveRoiSnapshot> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/roi-metrics${q}`, {
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: projectId && projectId !== 'ALL' ? projectId : undefined,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载研发效能 ROI 指标失败');
+    }
+    return res.json();
+  },
+
+  async listDatasets(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; snapshots: import('../types/discovery').ScientificDatasetSnapshot[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/datasets${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载科学数据集版本失败');
+    }
+    return res.json();
+  },
+
+  async createDatasetSnapshot(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      label: string;
+      modelVersion?: string;
+      notes?: string;
+      includeSyntheticTier?: boolean;
+      includeExternalTier?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    snapshot?: import('../types/discovery').ScientificDatasetSnapshot;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/datasets', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '冻结科学数据集快照失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      snapshot: body.snapshot,
+    };
+  },
+
+  async listTargets(
+    identity: OpenBotIdentity,
+  ): Promise<{ ok: boolean; targets: import('../types/discovery').TargetScoutCandidate[] }> {
+    const res = await fetch('/api/nexpharma/targets', {
+      headers: buildIdentityHeaders(identity),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载 AI 靶点发现清单失败');
+    }
+    return res.json();
+  },
+
+  async initiatePipelineFromTarget(
+    identity: OpenBotIdentity,
+    targetId: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    target?: import('../types/discovery').TargetScoutCandidate;
+    project?: import('../types/discovery').ProjectInfo;
+    molecules?: import('../types/discovery').MoleculeCandidate[];
+    state?: WorkbenchStatePayload;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/targets/${encodeURIComponent(targetId)}/initiate-pipeline`,
+      {
+        method: 'POST',
+        headers: buildIdentityHeaders(identity, { actorType: 'HUMAN' }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '发起新管线立项失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      target: body.target,
+      project: body.project,
+      molecules: body.molecules,
+      state: body.state,
+    };
+  },
+
+  async listSyntheticBatches(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; batches: import('../types/discovery').PhysicsSyntheticBatch[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/synthetic-data${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载物理合成数据批次失败');
+    }
+    return res.json();
+  },
+
+  async generateSyntheticBatch(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      method: import('../types/discovery').PhysicsSimulationMethod;
+      targetBiasGap: string;
+      requestedCount: number;
+      confidenceThreshold?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    batch?: import('../types/discovery').PhysicsSyntheticBatch;
+    updatedDataset?: import('../types/discovery').ScientificDatasetSnapshot | null;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/synthetic-data/generate', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '生成物理合成数据批次失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      batch: body.batch,
+      updatedDataset: body.updatedDataset,
+    };
+  },
+
+  async listExternalJobs(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; jobs: import('../types/discovery').ExternalDataIngestionJob[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/external-ingestion${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载外部数据清洗入库记录失败');
+    }
+    return res.json();
+  },
+
+  async runExternalIngestion(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      source: import('../types/discovery').ExternalDataSource;
+      queryTopic: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    job?: import('../types/discovery').ExternalDataIngestionJob;
+    updatedDataset?: import('../types/discovery').ScientificDatasetSnapshot | null;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/external-ingestion/run', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '执行外部科学数据清洗入库失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      job: body.job,
+      updatedDataset: body.updatedDataset,
+    };
+  },
+
+  async listAutoLabRuns(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; runs: import('../types/discovery').AutoLabRun[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/autolab/runs${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载自主实验室高通量批次失败');
+    }
+    return res.json();
+  },
+
+  async submitAutoLabRun(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      workcell: import('../types/discovery').AutoLabWorkcell;
+      protocolCode?: string;
+      moleculeIds: string[];
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    run?: import('../types/discovery').AutoLabRun;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/autolab/runs', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '派发自主实验室高通量批次失败',
+      };
+    }
+    return { ok: true, status: res.status, run: body.run };
+  },
+
+  async ingestAutoLabRun(
+    identity: OpenBotIdentity,
+    runId: string,
+    projectId: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    run?: import('../types/discovery').AutoLabRun;
+    updatedDataset?: import('../types/discovery').ScientificDatasetSnapshot | null;
+    state?: WorkbenchStatePayload;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/autolab/runs/${encodeURIComponent(runId)}/ingest`,
+      {
+        method: 'POST',
+        headers: buildIdentityHeaders(identity, {
+          pipelineId: projectId,
+          actorType: 'HUMAN',
+        }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '回流自主实验室金标准数据失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      run: body.run,
+      updatedDataset: body.updatedDataset,
+      state: body.state,
+    };
+  },
+
+  async getTranslationalIndDossier(
+    identity: OpenBotIdentity,
+    projectId: string,
+    moleculeId: string,
+  ): Promise<{
+    ok: boolean;
+    dossier: import('../types/discovery').TranslationalIndDossier;
+  }> {
+    const q = `?projectId=${encodeURIComponent(projectId)}&moleculeId=${encodeURIComponent(moleculeId)}`;
+    const res = await fetch(`/api/nexpharma/translational/ind-dossier${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载临床前转化与 IND CTD 核查包失败');
+    }
+    return res.json();
+  },
+
+  async signoffIndModule(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      moleculeId: string;
+      moduleCode: import('../types/discovery').IndCtdModuleCode;
+      decision: 'approved' | 'revision_requested';
+      comment: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    signoff?: import('../types/discovery').IndDossierSignoff;
+    dossier?: import('../types/discovery').TranslationalIndDossier;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/translational/ind-dossier/signoff', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '提交 CTD 模块审核签核失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      signoff: body.signoff,
+      dossier: body.dossier,
+    };
+  },
+
+  async listModels(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; models: import('../types/discovery').ModelRegistryRecord[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/models${q}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载 AI4S 模型注册与评测台账失败');
+    }
+    return res.json();
+  },
+
+  async evaluateModel(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      taskDomain: import('../types/discovery').ModelTaskDomain;
+      name?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    model?: import('../types/discovery').ModelRegistryRecord;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/models/evaluate', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '触发 AI4S 候选模型盲测评测失败',
+      };
+    }
+    return { ok: true, status: res.status, model: body.model };
+  },
+
+  async promoteModel(
+    identity: OpenBotIdentity,
+    modelId: string,
+    projectId: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    model?: import('../types/discovery').ModelRegistryRecord;
+    models?: import('../types/discovery').ModelRegistryRecord[];
+    message?: string;
+  }> {
+    const res = await fetch(`/api/nexpharma/models/${encodeURIComponent(modelId)}/promote`, {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: projectId,
+        actorType: 'HUMAN',
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '晋升生产模型失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      model: body.model,
+      models: body.models,
+    };
+  },
+
+  async getIpLandscape(
+    identity: OpenBotIdentity,
+    projectId: string,
+  ): Promise<{
+    ok: boolean;
+    projectId: string;
+    patents: import('../types/discovery').PatentFtoRecord[];
+    competitors: import('../types/discovery').CompetitorPipelineEntry[];
+    summary: {
+      totalPatents: number;
+      blockingCount: number;
+      designAroundCount: number;
+      clearCount: number;
+      ftoReadinessPct: number;
+    };
+  }> {
+    const res = await fetch(`/api/nexpharma/fto?projectId=${encodeURIComponent(projectId)}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载全球竞争格局与专利 FTO 数据失败');
+    }
+    return res.json();
+  },
+
+  async screenCandidateFto(
+    identity: OpenBotIdentity,
+    payload: { projectId: string; moleculeId: string },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    record?: import('../types/discovery').PatentFtoRecord;
+    patents?: import('../types/discovery').PatentFtoRecord[];
+    competitors?: import('../types/discovery').CompetitorPipelineEntry[];
+    summary?: {
+      totalPatents: number;
+      blockingCount: number;
+      designAroundCount: number;
+      clearCount: number;
+      ftoReadinessPct: number;
+    };
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/fto/screen', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '执行候选实体专利 FTO 实时检索失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      record: body.record,
+      patents: body.patents,
+      competitors: body.competitors,
+      summary: body.summary,
+    };
+  },
+
+  async mitigatePatentRisk(
+    identity: OpenBotIdentity,
+    payload: { patentId: string; projectId: string; note: string },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    patent?: import('../types/discovery').PatentFtoRecord;
+    patents?: import('../types/discovery').PatentFtoRecord[];
+    competitors?: import('../types/discovery').CompetitorPipelineEntry[];
+    summary?: {
+      totalPatents: number;
+      blockingCount: number;
+      designAroundCount: number;
+      clearCount: number;
+      ftoReadinessPct: number;
+    };
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/fto/${encodeURIComponent(payload.patentId)}/mitigate`,
+      {
+        method: 'POST',
+        headers: buildIdentityHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({ note: payload.note }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '提交专利规避设计确认失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      patent: body.patent,
+      patents: body.patents,
+      competitors: body.competitors,
+      summary: body.summary,
+    };
+  },
+
+  async getClinicalProtocolSimulation(
+    identity: OpenBotIdentity,
+    params: {
+      projectId: string;
+      moleculeId: string;
+      escalationDesign?: import('../types/discovery').EscalationDesign;
+      biomarkerStrategy?: import('../types/discovery').BiomarkerStrategy;
+      targetSampleSize?: number;
+    },
+  ): Promise<{ ok: boolean; protocol: import('../types/discovery').ClinicalProtocolSimulation }> {
+    const qs = new URLSearchParams({
+      projectId: params.projectId,
+      moleculeId: params.moleculeId,
+    });
+    if (params.escalationDesign) qs.set('escalationDesign', params.escalationDesign);
+    if (params.biomarkerStrategy) qs.set('biomarkerStrategy', params.biomarkerStrategy);
+    if (params.targetSampleSize !== undefined) {
+      qs.set('targetSampleSize', String(params.targetSampleSize));
+    }
+    const res = await fetch(`/api/nexpharma/clinical/protocol?${qs.toString()}`, {
+      headers: buildIdentityHeaders(identity, { pipelineId: params.projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载临床 I/II 期方案模拟结果失败');
+    }
+    return res.json();
+  },
+
+  async freezeClinicalProtocol(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      moleculeId: string;
+      escalationDesign: import('../types/discovery').EscalationDesign;
+      biomarkerStrategy: import('../types/discovery').BiomarkerStrategy;
+      targetSampleSize: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    protocol?: import('../types/discovery').ClinicalProtocolSimulation;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/clinical/protocol/freeze', {
+      method: 'POST',
+      headers: buildIdentityHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '定稿锁定临床 I/II 期方案草案失败',
+      };
+    }
+    return { ok: true, status: res.status, protocol: body.protocol };
+  },
+
+  async getProductionConnectors(identity: OpenBotIdentity): Promise<{
+    ok: boolean;
+    liveCount: number;
+    totalCount: number;
+    connectors: Array<{
+      id: string;
+      name: string;
+      domain: string;
+      mode: 'live_connected' | 'builtin_closed_loop';
+      endpointConfigured: boolean;
+      credentialConfigured: boolean;
+      sanitizedHost: string | null;
+      urlValid: boolean;
+      envVars: string[];
+      notes: string;
+    }>;
+  }> {
+    const res = await fetch('/api/nexpharma/connectors/status', {
+      headers: buildIdentityHeaders(identity),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载企业生产连接器状态失败');
+    }
+    return res.json();
+  },
 };
+
+
+
+

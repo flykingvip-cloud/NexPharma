@@ -226,7 +226,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const detailSectionRef = useRef<HTMLDivElement | null>(null);
 
-  const handleRetryErrorWorker = async (worker: DigitalWorkerNode) => {
+  const handleRetryErrorWorker = async (worker: WorkerLiveStatusCard) => {
     const targetProject = worker.currentTask?.projectId || activeProjectId;
     setRetryingBotId(worker.botId);
     setSyncMessage(null);
@@ -268,7 +268,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
     }
   };
 
-  const handleResetErrorWorker = async (worker: DigitalWorkerNode) => {
+  const handleResetErrorWorker = async (worker: WorkerLiveStatusCard) => {
     setResettingBotId(worker.botId);
     setSyncMessage(null);
     try {
@@ -1058,9 +1058,9 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                       <div className={`font-medium line-clamp-2 ${titleTextClass}`}>
                         {worker.currentTask.title}
                       </div>
-                      {worker.state === 'error' && worker.intermediateArtifacts[0]?.detail && (
+                      {worker.state === 'error' && worker.intermediateArtifacts[0]?.summary && (
                         <div className="text-[11px] text-rose-700 line-clamp-2 leading-snug">
-                          原因：{worker.intermediateArtifacts[0].detail}
+                          原因：{worker.intermediateArtifacts[0].summary}
                         </div>
                       )}
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

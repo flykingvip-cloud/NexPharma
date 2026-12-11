@@ -49,7 +49,7 @@ export function buildLivePipelineOverviewState(params: {
     .slice(0, 4);
   const projectHandoffs = params.croHandoffs.filter((h) => h.projectId === project.id);
   const openCroHandoffs = projectHandoffs.filter((h) => h.status !== 'cro_acked');
-  const isFrozen = spaceState?.complianceStatus === 'frozen';
+  const isFrozen = Boolean(spaceState?.frozen);
 
   const byStage = (stageId: PipelineStageId) =>
     projectMolecules.filter((m) => m.stage === stageId);
@@ -84,9 +84,9 @@ export function buildLivePipelineOverviewState(params: {
         } else if (stageAnomalies.length > 0) {
           health = 'pending_review';
           blockerNote = `${stageAnomalies.length} 个初筛分子存在异常标记待复核`;
-        } else if (stageMols.some((m) => m.status === 'in_assay')) {
+        } else if (stageMols.some((m) => m.status === 'computing' || m.status === 'in_experiment')) {
           health = 'queueing';
-          blockerNote = `${stageMols.filter((m) => m.status === 'in_assay').length} 个候选分子计算评估排队中`;
+          blockerNote = `${stageMols.filter((m) => m.status === 'computing' || m.status === 'in_experiment').length} 个候选分子计算评估排队中`;
         }
         break;
       }

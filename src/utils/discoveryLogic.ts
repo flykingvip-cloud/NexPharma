@@ -4,6 +4,7 @@ import type {
   CandidateStatus,
   CompoundBatch,
   DmtaRoundStat,
+  InformationGainAssessment,
   MetricWithCI,
   Modality,
   MoleculeCandidate,
@@ -30,6 +31,7 @@ export type CandidateSortKey =
   | 'score_desc'
   | 'ic50_asc'
   | 'uncertainty_asc'
+  | 'info_gain_desc'
   | 'feasibility_desc'
   | 'updated_desc';
 
@@ -110,6 +112,11 @@ export function sortMolecules(
   sortKey: CandidateSortKey,
 ): MoleculeCandidate[] {
   const copy = [...molecules];
+  const gainMap =
+    sortKey === 'info_gain_desc'
+      ? new Map(copy.map((m) => [m.id, computeInformationGain(m, copy).score]))
+      : null;
+
   copy.sort((a, b) => {
     switch (sortKey) {
       case 'score_desc':
@@ -121,6 +128,8 @@ export function sortMolecules(
       }
       case 'uncertainty_asc':
         return a.scoreUncertainty - b.scoreUncertainty;
+      case 'info_gain_desc':
+        return (gainMap?.get(b.id) ?? 0) - (gainMap?.get(a.id) ?? 0);
       case 'feasibility_desc':
         return b.feasibilityPct - a.feasibilityPct;
       case 'updated_desc':
@@ -214,7 +223,14 @@ export function computeStageMetrics(
   const projectMols = molecules.filter(
     (m) => m.projectId === projectId && (modality === 'all' || m.modality === modality),
   );
-  const scaleFactor = modality === 'all' ? 1 : modality === 'small_molecule' ? 0.72 : 0.28;
+  const scaleFactor =
+    modality === 'all'
+      ? 1
+      : modality === 'small_molecule'
+        ? 0.72
+        : modality === 'peptide'
+          ? 0.28
+          : 0.35;
 
   return stages.map((stage) => {
     const inStage = projectMols.filter((m) => m.stage === stage.id);
@@ -319,6 +335,9 @@ export const STATUS_LABELS: Record<CandidateStatus, string> = {
 export const MODALITY_LABELS: Record<Modality, string> = {
   small_molecule: '小分子',
   peptide: '大环多肽',
+  adc: 'ADC 偶联药',
+  antibody: '单抗/双抗',
+  mrna_lnp: 'mRNA / LNP',
 };
 
 /**
@@ -1164,3 +1183,123 @@ export function buildClientSignatureDigest(seed: string): string {
     part(h1 ^ h2);
   return raw.slice(0, 64);
 }
+
+/**
+ * Active Exploration Information-Gain Engine (Phase 1 Data-Centric AI).
+ * Evaluates how much wet-lab testing of a given molecule will reduce model epistemic
+ * uncertainty and close scaffold / activity blind spots in the project dataset.
+ */
+export function computeInformationGain(
+  molecule: MoleculeCandidate,
+  projectMolecules: MoleculeCandidate[],
+): InformationGainAssessment {
+  const sameProject = projectMolecules.filter((m) => m.projectId === molecule.projectId);
+  const pool = sameProject.length > 0 ? sameProject : projectMolecules;
+
+  // 1. Epistemic uncertainty contribution (0-42 pts)
+  const uqPoints = Math.min(42, Math.round((molecule.scoreUncertainty / 10) * 42));
+
+  // 2. Scaffold novelty contribution (0-26 pts): rarer scaffolds provide higher generalization gain
+  const scaffoldKey = molecule.rGroupDecomp?.coreScaffold || molecule.structureVariant;
+  const sameScaffoldCount = pool.filter(
+    (m) => (m.rGroupDecomp?.coreScaffold || m.structureVariant) === scaffoldKey,
+  ).length;
+  const scaffoldShare = pool.length > 0 ? sameScaffoldCount / pool.length : 1;
+  const noveltyPoints = Math.round((1 - Math.min(1, scaffoldShare)) * 26);
+
+  // 3. Wet-lab gap contribution (0-20 pts): untested or high-deviation anchor candidates
+  const hasHighDeviation = molecule.dryWetMetrics.some(
+    (metric) => computeDryWetDeviation(metric).isHighDeviation,
+  );
+  const wetGapPoints =
+    molecule.ic50WetNm === null ? 20 : hasHighDeviation ? 16 : 4;
+
+  // 4. Activity boundary region bonus (0-12 pts): 5–100 nM transition window sharpens SAR slope
+  const refIc50 = molecule.ic50WetNm ?? molecule.ic50PredNm;
+  const inTransitionWindow = refIc50 >= 5 && refIc50 <= 100;
+  const boundaryPoints = inTransitionWindow ? 12 : 5;
+
+  // Rejected molecules should not be prioritized for exploratory synthesis
+  const rejectedPenalty = molecule.status === 'rejected' ? 35 : 0;
+  const score = Math.max(
+    8,
+    Math.min(99, uqPoints + noveltyPoints + wetGapPoints + boundaryPoints - rejectedPenalty),
+  );
+
+  const tier: InformationGainAssessment['tier'] =
+    score >= 68 ? 'high' : score >= 48 ? 'medium' : 'low';
+  const isRecommendedExploration =
+    tier === 'high' && molecule.status !== 'rejected';
+  const expectedErrorDropPct = Math.max(4, Math.min(26, Math.round(score * 0.24)));
+
+  let primaryGapLabel = '常规 SAR 补点';
+  if (hasHighDeviation) {
+    primaryGapLabel = '高干湿偏差复测锚点';
+  } else if (molecule.ic50WetNm === null && molecule.scoreUncertainty >= 6.0) {
+    primaryGapLabel = '高不确定度未测化学空间';
+  } else if (scaffoldShare <= 0.25) {
+    primaryGapLabel = '稀缺母核跨骨架泛化';
+  } else if (inTransitionWindow) {
+    primaryGapLabel = '5–100 nM 活性边界过渡区';
+  }
+
+  const rationale = `${primaryGapLabel} · 预计降低下轮预测误差 ~${expectedErrorDropPct}%`;
+
+  return {
+    moleculeId: molecule.id,
+    score,
+    tier,
+    isRecommendedExploration,
+    primaryGapLabel,
+    rationale,
+    expectedErrorDropPct,
+  };
+}
+
+/**
+ * Builds an 80% Exploitation (top composite score / Pareto) + 20% Active Exploration
+ * (highest information gain) CRO wet-lab dispatch batch.
+ */
+export function buildHybridDispatchSelection(
+  projectMolecules: MoleculeCandidate[],
+  targetBatchSize = 5,
+): {
+  moleculeIds: string[];
+  exploitationIds: string[];
+  explorationIds: string[];
+  summaryNote: string;
+} {
+  const eligible = projectMolecules.filter((m) => m.status !== 'rejected');
+  if (eligible.length === 0) {
+    return {
+      moleculeIds: [],
+      exploitationIds: [],
+      explorationIds: [],
+      summaryNote: '当前管线暂无可派单的非淘汰候选分子。',
+    };
+  }
+
+  const count = Math.min(targetBatchSize, eligible.length);
+  const exploreTarget = Math.max(1, Math.round(count * 0.25));
+  const exploitTarget = Math.max(1, count - exploreTarget);
+
+  const byScore = [...eligible].sort((a, b) => b.compositeScore - a.compositeScore);
+  const exploitationIds = byScore.slice(0, exploitTarget).map((m) => m.id);
+  const exploitSet = new Set(exploitationIds);
+
+  const byGain = [...eligible]
+    .filter((m) => !exploitSet.has(m.id))
+    .map((m) => ({ mol: m, gain: computeInformationGain(m, eligible) }))
+    .sort((a, b) => b.gain.score - a.gain.score);
+
+  const explorationIds = byGain.slice(0, exploreTarget).map((x) => x.mol.id);
+  const moleculeIds = [...exploitationIds, ...explorationIds];
+
+  return {
+    moleculeIds,
+    exploitationIds,
+    explorationIds,
+    summaryNote: `已按 80/20 主动学习配比组合：${exploitationIds.length} 个高分寻优分子（${exploitationIds.join('、')}）+ ${explorationIds.length} 个高信息增益探索分子（${explorationIds.join('、') || '无'}），兼顾 PCC 推进与模型盲区收敛。`,
+  };
+}
+

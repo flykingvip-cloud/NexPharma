@@ -39,6 +39,28 @@ import {
 } from './src/server/workerTelemetry.ts';
 import { delegationPolicyStore } from './src/server/delegationPolicyStore.ts';
 import { croCommGovernanceStore } from './src/server/croCommGovernanceStore.ts';
+import { datasetRegistryStore } from './src/server/datasetRegistryStore.ts';
+import {
+  EXTERNAL_SOURCE_META,
+  PHYSICS_METHOD_META,
+  scienceEngineStore,
+} from './src/server/scienceEngineStore.ts';
+import {
+  AUTOLAB_WORKCELL_META,
+  isValidIndModuleCode,
+  phase3EngineStore,
+} from './src/server/phase3EngineStore.ts';
+import {
+  isValidModelTaskDomain,
+  MODEL_TASK_META,
+  modelRegistryStore,
+} from './src/server/modelRegistryStore.ts';
+import {
+  isValidBiomarkerStrategy,
+  isValidEscalationDesign,
+  phase5ClinicalIpStore,
+} from './src/server/phase5ClinicalIpStore.ts';
+import { getProductionConnectorStatuses } from './src/server/productionConnectors.ts';
 import {
   runCopilotChat,
   type CopilotWorkflowMode,
@@ -1898,11 +1920,1988 @@ async function startServer() {
   const handleResetWorkbenchState: express.RequestHandler = (_req, res) => {
     const state = workbenchStore.reset();
     knowledgeGateway.resetToSeed();
+    datasetRegistryStore.reset();
+    scienceEngineStore.reset();
+    phase3EngineStore.reset();
+    modelRegistryStore.reset();
+    phase5ClinicalIpStore.reset();
     res.json({
       state,
       gateway: knowledgeGateway.getStatus(),
     });
   };
+
+  // ==================== Phase 1: Executive R&D ROI & Data-Centric Dataset Registry ====================
+  app.get('/api/nexpharma/roi-metrics', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const requestedProject =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : 'ALL';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: requestedProject !== 'ALL' ? requestedProject : 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/roi-metrics',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (requestedProject !== 'ALL' && allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: requestedProject,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: requestedProject,
+        traceId,
+        channel: 'NexPharma-ROI-API',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const fullState = workbenchStore.getState();
+    const scopedState = allowedPipelines
+      ? filterStateByAllowedPipelines(fullState, allowedPipelines)
+      : fullState;
+
+    const roi = workerTelemetryRegistry.buildExecutiveRoiSnapshot({
+      projectId: requestedProject,
+      projects: scopedState.projects,
+      molecules: scopedState.molecules,
+      dmtaRounds: scopedState.dmtaRounds,
+      tasks: scopedState.tasks,
+      proposals: knowledgeGateway.listAgentProposals({ allowedPipelines }),
+      ai4sJobs: knowledgeGateway.listAi4sJobs({ allowedPipelines }),
+      croHandoffs: knowledgeGateway.listCroHandoffs({ allowedPipelines }),
+      auditChain: knowledgeGateway.listAuditEvents().events,
+    });
+    res.json(roi);
+  });
+
+  app.get('/api/nexpharma/datasets', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/datasets',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (projectId && allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-Datasets-API',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const state = workbenchStore.getState();
+    const snapshots = datasetRegistryStore
+      .listSnapshots({
+        projectId,
+        molecules: state.molecules,
+        rounds: state.dmtaRounds,
+      })
+      .filter((s) => !allowedPipelines || allowedPipelines.includes(s.projectId));
+
+    res.json({ ok: true, snapshots });
+  });
+
+  app.post('/api/nexpharma/datasets', (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/datasets',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/datasets',
+        message: 'QA 合规官处于只读职责分离模式，禁止创建或冻结科学训练数据集快照。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    if (!projectId || !label) {
+      res.status(400).json({
+        error: 'INVALID_DATASET_PAYLOAD',
+        message: 'projectId 与数据集快照名称（label）为必填项。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-Datasets-Write',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const snapshot = datasetRegistryStore.createSnapshot({
+      projectId,
+      label,
+      modelVersion:
+        typeof req.body?.modelVersion === 'string' ? req.body.modelVersion.trim() : undefined,
+      notes: typeof req.body?.notes === 'string' ? req.body.notes.trim() : undefined,
+      includeSyntheticTier: req.body?.includeSyntheticTier !== false,
+      includeExternalTier: req.body?.includeExternalTier !== false,
+      createdBy: actor,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: 'DMTA 决策快照',
+      title: `科学数据集冻结快照 ${snapshot.datasetId} (${snapshot.version}) · ${snapshot.label}`,
+      content: `冻结科学数据集快照 ${snapshot.datasetId}（${snapshot.version} · 共 ${snapshot.totalSamples} 条样本：湿实验 ${snapshot.sourceBreakdown.wetGoldCount} / 物理合成 ${snapshot.sourceBreakdown.physicsSyntheticCount} / 外部清洗 ${snapshot.sourceBreakdown.externalCuratedCount} · SHA256=${snapshot.sha256.slice(0, 12)} · Scaffold-Split RMSE=${snapshot.benchmark.potencyRmse} · R²=${snapshot.benchmark.rSquared}）`,
+      moleculeIds: state.molecules
+        .filter((m) => m.projectId === projectId)
+        .slice(0, 8)
+        .map((m) => m.id),
+      snapshotRef: `${snapshot.datasetId} · ${snapshot.version}`,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '科学数据集版本冻结与模型评测基准锁定',
+    });
+
+    res.status(201).json({ ok: true, snapshot, audit: audit.body });
+  });
+
+  app.get('/api/nexpharma/datasets/:datasetId/bias-report', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const datasetId = String(req.params.datasetId || '').trim();
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `GET /api/nexpharma/datasets/${datasetId}/bias-report`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const report = datasetRegistryStore.getBiasReport({
+      datasetId,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+    if (!report) {
+      res.status(404).json({ error: 'DATASET_NOT_FOUND', message: `未找到数据集 ${datasetId}` });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: report.projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: datasetId,
+        traceId,
+        channel: 'NexPharma-Dataset-Bias',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    res.json({ ok: true, report });
+  });
+
+  // ==================== Phase 2: AI Target Discovery, Physics Synthetic Data & External ETL ====================
+  app.get('/api/nexpharma/targets', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/targets',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    res.json({ ok: true, targets: scienceEngineStore.listTargets() });
+  });
+
+  app.post('/api/nexpharma/targets/:targetId/initiate-pipeline', async (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const targetId = String(req.params.targetId || '').trim();
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /api/nexpharma/targets/${targetId}/initiate-pipeline`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `从靶点 ${targetId} 发起新管线立项`,
+        targetId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const target = scienceEngineStore.getTargetById(targetId);
+    if (!target) {
+      res.status(404).json({ error: 'TARGET_NOT_FOUND', message: `未找到靶点评估条目 ${targetId}` });
+      return;
+    }
+
+    const projectId = `PRJ-${target.targetId.replace(/^TGT-/, '').toUpperCase()}`;
+    const projRes = workbenchStore.createProject(
+      {
+        id: projectId,
+        code: projectId,
+        name: `${target.geneSymbol} ${target.recommendedModality === 'adc' ? '定点偶联 ADC' : target.recommendedModality === 'antibody' ? '全人源抗体' : '高选择性小分子'}研发管线`,
+        target: `${target.geneSymbol} · ${target.proteinName}`,
+        indication: target.primaryIndication,
+        mechanism: target.mechanismSummary,
+        pocketId: target.pocketOrEpitopeNote,
+        leadScientist: actor,
+        modalities: [target.recommendedModality],
+        modelVersion:
+          target.recommendedModality === 'adc' || target.recommendedModality === 'antibody'
+            ? 'BioAb-Design v2.1'
+            : 'BioMol-Gen v3.5',
+      },
+      {
+        maxIc50Nm: target.recommendedMaxIc50Nm,
+        updatedBy: actor,
+      },
+    );
+
+    const spaceRes = await knowledgeGateway.ensureSpaceForProject({
+      project: projRes.project,
+      actor,
+      role,
+      traceId,
+    });
+    const seeded = workbenchStore.seedInitialRoundMoleculesForProject(
+      projRes.project,
+      projRes.tppProfile,
+    );
+    const updatedTarget = scienceEngineStore.markTargetInitiated(targetId, projRes.project.id);
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projRes.project.id,
+      category: 'DMTA 决策快照',
+      title: `AI 靶点发现立项章程 · ${target.geneSymbol} (${projRes.project.code})`,
+      content: `基于多组学靶点评估（未满足需求 ${target.unmetNeedScore} / 遗传学证据 ${target.geneticEvidenceScore} / 成药性 ${target.druggabilityScore}）正式立项 ${projRes.project.name}，推荐模态：${target.recommendedModality}，自动初始化 Round 1 候选分子 ${seeded.molecules.map((m) => m.id).join('、')}。`,
+      moleculeIds: seeded.molecules.map((m) => m.id),
+      snapshotRef: `CHARTER-${projRes.project.id}-R1`,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: 'AI 靶点发现一键立项与 Round 1 冷启动确认',
+    });
+
+    res.status(201).json({
+      ok: true,
+      target: updatedTarget,
+      project: projRes.project,
+      tppProfile: projRes.tppProfile,
+      molecules: seeded.molecules,
+      space: spaceRes,
+      state: workbenchStore.getState(),
+      audit: audit.body,
+    });
+  });
+
+  app.get('/api/nexpharma/synthetic-data', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/synthetic-data',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (projectId && allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-SyntheticData-Read',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    res.json({ ok: true, batches: scienceEngineStore.listSyntheticBatches(projectId) });
+  });
+
+  app.post('/api/nexpharma/synthetic-data/generate', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const methodRaw = typeof req.body?.method === 'string' ? req.body.method.trim() : '';
+    const targetBiasGap =
+      typeof req.body?.targetBiasGap === 'string' ? req.body.targetBiasGap.trim() : '';
+    const requestedCount = Number(req.body?.requestedCount ?? 50);
+    const confidenceThreshold = Number(req.body?.confidenceThreshold ?? 0.8);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/synthetic-data/generate',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: '触发物理模拟合成数据批量生成',
+        targetId: projectId || 'synthetic-data',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+    if (!projectId || !(methodRaw in PHYSICS_METHOD_META) || !Number.isFinite(requestedCount)) {
+      res.status(400).json({
+        error: 'INVALID_SYNTHETIC_PAYLOAD',
+        message: '请提供合法的管线编号、物理模拟方法与生成数量（10~500）。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-SyntheticData-Write',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const existingDatasets = datasetRegistryStore.listSnapshots({
+      projectId,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+    const batch = scienceEngineStore.generateSyntheticBatch({
+      projectId,
+      method: methodRaw as keyof typeof PHYSICS_METHOD_META,
+      targetBiasGap,
+      requestedCount,
+      confidenceThreshold: Number.isFinite(confidenceThreshold) ? confidenceThreshold : 0.8,
+      createdBy: actor,
+      linkedDatasetId: existingDatasets[0]?.datasetId ?? null,
+    });
+
+    const updatedDataset = datasetRegistryStore.augmentTierCounts({
+      projectId,
+      syntheticDelta: batch.passedQcCount,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: 'DMTA 决策快照',
+      title: `物理合成数据入库 ${batch.batchId} · ${batch.methodLabel}`,
+      content: `${batch.notes} 目标缺口：${batch.targetBiasGap}。平均 ΔG=${batch.meanDeltaG} kcal/mol，通过率 ${batch.passRatePct}%。`,
+      moleculeIds: state.molecules
+        .filter((m) => m.projectId === projectId)
+        .slice(0, 6)
+        .map((m) => m.id),
+      snapshotRef: batch.batchId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '物理合成数据置信度门控通过并入库',
+    });
+
+    res.status(201).json({ ok: true, batch, updatedDataset, audit: audit.body });
+  });
+
+  app.get('/api/nexpharma/external-ingestion', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/external-ingestion',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (projectId && allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-ExternalETL-Read',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    res.json({ ok: true, jobs: scienceEngineStore.listExternalJobs(projectId) });
+  });
+
+  app.post('/api/nexpharma/external-ingestion/run', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const sourceRaw = typeof req.body?.source === 'string' ? req.body.source.trim() : '';
+    const queryTopic = typeof req.body?.queryTopic === 'string' ? req.body.queryTopic.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/external-ingestion/run',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: '执行外部科学数据库清洗入库任务',
+        targetId: projectId || 'external-etl',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+    if (!projectId || !(sourceRaw in EXTERNAL_SOURCE_META) || !queryTopic) {
+      res.status(400).json({
+        error: 'INVALID_EXTERNAL_ETL_PAYLOAD',
+        message: '请提供合法的管线编号、外部数据源（ChEMBL/PubMed/PatSnap/BindingDB）与检索主题。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-ExternalETL-Write',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const existingDatasets = datasetRegistryStore.listSnapshots({
+      projectId,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+    const job = scienceEngineStore.runExternalIngestion({
+      projectId,
+      source: sourceRaw as keyof typeof EXTERNAL_SOURCE_META,
+      queryTopic,
+      createdBy: actor,
+      linkedDatasetId: existingDatasets[0]?.datasetId ?? null,
+    });
+
+    const updatedDataset = datasetRegistryStore.augmentTierCounts({
+      projectId,
+      externalDelta: job.qualityPassedCount,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: '专利 FTO',
+      title: `外部科学数据清洗入库 ${job.jobId} · ${job.sourceLabel}`,
+      content: `主题「${job.queryTopic}」共抽取 ${job.rawFetchedCount} 条，去重标准化 ${job.deduplicatedCount} 条，质控通过 ${job.qualityPassedCount} 条（均分 ${job.avgQualityScore}）已自动并入 Tier-3 外部清洗集。`,
+      moleculeIds: state.molecules
+        .filter((m) => m.projectId === projectId)
+        .slice(0, 6)
+        .map((m) => m.id),
+      snapshotRef: job.jobId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '外部公开数据清洗去重与标准化入库确认',
+    });
+
+    res.status(201).json({ ok: true, job, updatedDataset, audit: audit.body });
+  });
+
+  // ==================== Phase 3: Self-Driving Lab (SDL) & Preclinical Translational / IND CTD ====================
+  app.get('/api/nexpharma/autolab/runs', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/autolab/runs',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && projectId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-AutoLab',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const runs = phase3EngineStore.listAutoLabRuns(projectId);
+    res.json({ ok: true, runs });
+  });
+
+  app.post('/api/nexpharma/autolab/runs', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/autolab/runs',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/autolab/runs',
+        message: 'QA 合规官处于只读审计职责分离模式，禁止派发自主实验室高通量运行批次。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const workcellRaw =
+      typeof req.body?.workcell === 'string' ? req.body.workcell.trim() : '';
+    const protocolCode =
+      typeof req.body?.protocolCode === 'string' ? req.body.protocolCode.trim() : undefined;
+    const rawMoleculeIds = Array.isArray(req.body?.moleculeIds)
+      ? req.body.moleculeIds.filter(
+          (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0,
+        )
+      : [];
+
+    if (
+      !projectId ||
+      !(workcellRaw in AUTOLAB_WORKCELL_META) ||
+      rawMoleculeIds.length === 0
+    ) {
+      res.status(400).json({
+        error: 'INVALID_AUTOLAB_REQUEST',
+        message: '请选择有效的研发管线、自动化实验工作站及至少 1 个候选分子。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-AutoLab',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const matchedMols = state.molecules.filter(
+      (m) => m.projectId === projectId && rawMoleculeIds.includes(m.id),
+    );
+    if (matchedMols.length === 0) {
+      res.status(400).json({
+        error: 'NO_MATCHING_MOLECULES',
+        message: '所选候选分子不属于当前管线或不存在。',
+      });
+      return;
+    }
+
+    const run = phase3EngineStore.submitAutoLabRun({
+      projectId,
+      workcell: workcellRaw as keyof typeof AUTOLAB_WORKCELL_META,
+      protocolCode,
+      molecules: matchedMols,
+      createdBy: actor,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: 'CRO 实验报告',
+      title: `自主实验室批次执行完成 ${run.runId} · ${run.workcellLabel}`,
+      content: `${run.summary}（板条码 ${run.plateBarcode}，平均收率 ${run.meanYieldPct}%，平均纯度 ${run.meanPurityPct}%）`,
+      moleculeIds: run.moleculeIds,
+      snapshotRef: run.runId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '自主实验室高通量批次执行与板间质控确认',
+    });
+
+    res.status(201).json({ ok: true, run, audit: audit.body });
+  });
+
+  app.post('/api/nexpharma/autolab/runs/:runId/ingest', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const runId = String(req.params.runId || '').trim();
+    const existingRun = phase3EngineStore.getAutoLabRunById(runId);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: existingRun?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /api/nexpharma/autolab/runs/${runId}/ingest`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: existingRun?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `POST /api/nexpharma/autolab/runs/${runId}/ingest`,
+        message: 'QA 合规官处于只读审计职责分离模式，禁止触发自动化湿实验回流写入。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (!existingRun) {
+      res.status(404).json({ error: 'RUN_NOT_FOUND', message: '未找到对应的自主实验室运行批次。' });
+      return;
+    }
+    if (existingRun.status === 'ingested') {
+      res.status(409).json({ error: 'ALREADY_INGESTED', message: '该自主实验室批次已回流至金标准数据集，禁止重复入库。' });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: existingRun.projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: runId,
+        traceId,
+        channel: 'NexPharma-AutoLab',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(existingRun.projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: existingRun.projectId,
+        actor,
+        role,
+        targetId: runId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const passedWells = existingRun.wellResults.filter((w) => w.qcPassed);
+    const wellByMol = new Map(passedWells.map((w) => [w.moleculeId, w]));
+    const currentState = workbenchStore.getState();
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+
+    const updatedMolecules = currentState.molecules.map((mol) => {
+      const well = wellByMol.get(mol.id);
+      if (!well || mol.projectId !== existingRun.projectId) return mol;
+      const nextDryWet = mol.dryWetMetrics.map((m) =>
+        m.key === 'ic50' ||
+        m.key === 'biochem_ic50' ||
+        (existingRun.workcell === 'microplate_cell_assay' && m.key === 'cell_ic50')
+          ? {
+              ...m,
+              wetMeasured: well.measuredIc50Nm,
+              assaySource: `AutoLab ${existingRun.runId} · ${existingRun.plateBarcode} (${well.wellPosition})`,
+              measuredAt: nowStr,
+            }
+          : m,
+      );
+      return {
+        ...mol,
+        ic50WetNm: well.measuredIc50Nm,
+        dryWetMetrics: nextDryWet,
+        wetLabStatus: 'completed' as const,
+        updatedAt: nowStr,
+      };
+    });
+
+    const nextState = workbenchStore.saveState({ molecules: updatedMolecules });
+    const updatedDataset = datasetRegistryStore.augmentTierCounts({
+      projectId: existingRun.projectId,
+      wetGoldDelta: Math.max(1, passedWells.length * 4),
+      molecules: nextState.molecules,
+      rounds: nextState.dmtaRounds,
+    });
+
+    const updatedRun = phase3EngineStore.markAutoLabRunIngested(
+      runId,
+      updatedDataset?.datasetId ?? null,
+    );
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: existingRun.projectId,
+      category: 'DMTA 决策快照',
+      title: `自主实验室金标准回流 ${existingRun.runId} → Tier-1 数据集`,
+      content: `批次 ${existingRun.runId}（${existingRun.plateBarcode}，Z'=${existingRun.plateZPrime}）共 ${passedWells.length} 个 QC 通过候选物已回流同步湿实验 IC50，并向 Tier-1 金标准数据集追加 +${Math.max(1, passedWells.length * 4)} 条高置信样本。`,
+      moleculeIds: passedWells.map((w) => w.moleculeId),
+      snapshotRef: existingRun.runId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '自主实验室高通量湿实验结果回流至 Tier-1 金标准与 DMTA 模型确认',
+    });
+
+    res.json({
+      ok: true,
+      run: updatedRun,
+      updatedDataset,
+      state: nextState,
+      audit: audit.body,
+    });
+  });
+
+  app.get('/api/nexpharma/translational/ind-dossier', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+    const moleculeId =
+      typeof req.query.moleculeId === 'string' ? req.query.moleculeId.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/translational/ind-dossier',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && projectId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId || projectId,
+        traceId,
+        channel: 'NexPharma-IND-Dossier',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId) ?? state.projects[0];
+    const molecule =
+      state.molecules.find((m) => m.id === moleculeId && m.projectId === project.id) ??
+      state.molecules.find((m) => m.projectId === project.id);
+
+    if (!project || !molecule) {
+      res.status(404).json({
+        error: 'DOSSIER_TARGET_NOT_FOUND',
+        message: '未找到对应的研发管线或候选分子。',
+      });
+      return;
+    }
+
+    const auditSnap = knowledgeGateway.listAuditEvents(project.id);
+    const dossier = phase3EngineStore.buildTranslationalIndDossier({
+      project,
+      molecule,
+      compoundBatches: state.compoundBatches,
+      electronicSignatures: state.electronicSignatures,
+      autoLabRuns: phase3EngineStore.listAutoLabRuns(project.id),
+      auditEventCount: auditSnap.events.length,
+    });
+
+    res.json({ ok: true, dossier });
+  });
+
+  app.post('/api/nexpharma/translational/ind-dossier/signoff', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const moleculeId =
+      typeof req.body?.moleculeId === 'string' ? req.body.moleculeId.trim() : '';
+    const moduleCodeRaw =
+      typeof req.body?.moduleCode === 'string' ? req.body.moduleCode.trim() : '';
+    const decisionRaw =
+      typeof req.body?.decision === 'string' ? req.body.decision.trim() : '';
+    const comment =
+      typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/translational/ind-dossier/signoff',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/translational/ind-dossier/signoff',
+        message: 'QA 合规官处于只读审计职责分离模式，请通过独立 QA 复核签核台执行二审。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (
+      !projectId ||
+      !moleculeId ||
+      !isValidIndModuleCode(moduleCodeRaw) ||
+      (decisionRaw !== 'approved' && decisionRaw !== 'revision_requested') ||
+      comment.length < 4
+    ) {
+      res.status(400).json({
+        error: 'INVALID_IND_SIGNOFF',
+        message: '请提供有效的 CTD 模块编号、审核结论与至少 4 字的科学审核意见。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+        channel: 'NexPharma-IND-Dossier',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    const molecule = state.molecules.find(
+      (m) => m.id === moleculeId && m.projectId === projectId,
+    );
+    if (!project || !molecule) {
+      res.status(404).json({ error: 'DOSSIER_TARGET_NOT_FOUND', message: '未找到对应候选分子。' });
+      return;
+    }
+
+    const signoff = phase3EngineStore.recordIndModuleSignoff({
+      projectId,
+      moleculeId,
+      moduleCode: moduleCodeRaw,
+      decision: decisionRaw,
+      comment,
+      signedBy: actor,
+      signedRole: role,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: 'DMTA 决策快照',
+      title: `IND CTD 模块核查签核 ${signoff.signoffId} · ${moduleCodeRaw} (${moleculeId})`,
+      content: `结论：${decisionRaw === 'approved' ? '技术就绪通过' : '退回补齐缺口'} · 审核意见：「${comment}」 · SHA-256: ${signoff.sha256.slice(0, 16)}`,
+      moleculeIds: [moleculeId],
+      snapshotRef: signoff.signoffId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: `IND/CTD 模块 ${moduleCodeRaw} 申报就绪度复核签核`,
+    });
+
+    const auditSnap = knowledgeGateway.listAuditEvents(project.id);
+    const dossier = phase3EngineStore.buildTranslationalIndDossier({
+      project,
+      molecule,
+      compoundBatches: state.compoundBatches,
+      electronicSignatures: state.electronicSignatures,
+      autoLabRuns: phase3EngineStore.listAutoLabRuns(project.id),
+      auditEventCount: auditSnap.events.length,
+    });
+
+    res.status(201).json({ ok: true, signoff, dossier, audit: audit.body });
+  });
+
+  // ==================== Phase 4: AI4S Model Registry, Benchmark & Champion-Challenger Promotion ====================
+  app.get('/api/nexpharma/models', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : undefined;
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/models',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines && projectId) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-ModelRegistry',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const models = modelRegistryStore.listModels(projectId);
+    res.json({ ok: true, models });
+  });
+
+  app.post('/api/nexpharma/models/evaluate', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const taskDomainRaw =
+      typeof req.body?.taskDomain === 'string' ? req.body.taskDomain.trim() : '';
+    const name =
+      typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/models/evaluate',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/models/evaluate',
+        message: 'QA 合规官处于只读审计职责分离模式，禁止注册或触发新模型盲测评测。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (!projectId || !isValidModelTaskDomain(taskDomainRaw)) {
+      res.status(400).json({
+        error: 'INVALID_MODEL_EVAL_REQUEST',
+        message: '请提供有效的研发管线 ID 与 AI4S 模型任务域。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-ModelRegistry',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    const snapshots = datasetRegistryStore.listSnapshots({
+      projectId,
+      molecules: state.molecules,
+      rounds: state.dmtaRounds,
+    });
+    const latestDataset = snapshots[0] ?? null;
+    const modalityScope =
+      project?.modalities[0] ?? MODEL_TASK_META[taskDomainRaw].defaultModality;
+
+    const model = modelRegistryStore.registerAndEvaluateModel({
+      projectId,
+      name: name || `${project?.code || projectId} · ${MODEL_TASK_META[taskDomainRaw].label}`,
+      taskDomain: taskDomainRaw,
+      modalityScope,
+      dataset: latestDataset,
+      createdBy: actor,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: projectId,
+      category: 'DMTA 决策快照',
+      title: `AI4S 候选模型盲测评测 ${model.modelId} (${model.version})`,
+      content: `基于数据集 ${model.trainingDatasetId}（${model.sampleCount} 样本，SHA ${model.trainingDatasetSha256.slice(0, 12)}）完成 Scaffold-Split R²=${model.evalMetrics.scaffoldSplitR2}、Temporal RMSE=${model.evalMetrics.temporalSplitRmse}、ECE=${model.evalMetrics.eceCalibrationError} 评测。${model.gateSummary}`,
+      moleculeIds: state.molecules
+        .filter((m) => m.projectId === projectId)
+        .slice(0, 4)
+        .map((m) => m.id),
+      snapshotRef: model.modelId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: 'AI4S Challenger 模型离线盲测与准入门控评估存证',
+    });
+
+    res.status(201).json({ ok: true, model, audit: audit.body });
+  });
+
+  app.post('/api/nexpharma/models/:modelId/promote', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const modelId = String(req.params.modelId || '').trim();
+    const existing = modelRegistryStore.getModelById(modelId);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: existing?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /api/nexpharma/models/${modelId}/promote`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: existing?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `POST /api/nexpharma/models/${modelId}/promote`,
+        message: 'QA 合规官处于只读审计职责分离模式，禁止执行模型生产晋升切换。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (!existing) {
+      res.status(404).json({ error: 'MODEL_NOT_FOUND', message: '未找到对应的模型注册记录。' });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: existing.projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: modelId,
+        traceId,
+        channel: 'NexPharma-ModelRegistry',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(existing.projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: existing.projectId,
+        actor,
+        role,
+        targetId: modelId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const promotedRes = modelRegistryStore.promoteChallengerToChampion({
+      modelId,
+      promotedBy: `${actor} (${role})`,
+    });
+    if (!promotedRes.ok) {
+      res.status(promotedRes.status).json({
+        error: promotedRes.error,
+        message: promotedRes.message,
+      });
+      return;
+    }
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: existing.projectId,
+      category: 'DMTA 决策快照',
+      title: `模型灰度晋升生产 Champion · ${promotedRes.promoted.modelId} (${promotedRes.promoted.version})`,
+      content: `已批准将 ${promotedRes.promoted.name} 晋升为生产 Champion（原 Champion ${promotedRes.archivedChampionId || '无'} 已归档）；模型指纹 SHA-256: ${promotedRes.promoted.sha256.slice(0, 16)}。`,
+      moleculeIds: workbenchStore
+        .getState()
+        .molecules.filter((m) => m.projectId === existing.projectId)
+        .slice(0, 4)
+        .map((m) => m.id),
+      snapshotRef: promotedRes.promoted.modelId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: 'AI4S 模型生产版本准入与 Champion 切换审批确认',
+    });
+
+    res.json({
+      ok: true,
+      model: promotedRes.promoted,
+      archivedChampionId: promotedRes.archivedChampionId,
+      models: modelRegistryStore.listModels(existing.projectId),
+      audit: audit.body,
+    });
+  });
+
+  // ==================== Phase 5: Global Patent FTO, Competitive Landscape & Phase I/II Clinical Trial Simulator ====================
+  app.get('/api/nexpharma/fto', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : 'PRJ-KRAS-G12D';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId,
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/fto',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: projectId,
+        traceId,
+        channel: 'NexPharma-IP-FTO',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId) ?? state.projects[0];
+    if (!project) {
+      res.status(404).json({ error: 'PROJECT_NOT_FOUND', message: '未找到指定研发管线。' });
+      return;
+    }
+
+    const landscape = phase5ClinicalIpStore.getIpLandscape(project);
+    res.json({ ok: true, projectId: project.id, ...landscape });
+  });
+
+  app.post('/api/nexpharma/fto/screen', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const moleculeId =
+      typeof req.body?.moleculeId === 'string' ? req.body.moleculeId.trim() : '';
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/fto/screen',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/fto/screen',
+        message: 'QA 合规官处于只读职责分离模式，禁止执行新专利 FTO 检索写入操作。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (!projectId || !moleculeId) {
+      res.status(400).json({
+        error: 'INVALID_FTO_SCREEN_REQUEST',
+        message: '请提供有效的研发管线 ID 与候选分子/序列 ID。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+        channel: 'NexPharma-IP-FTO',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    const molecule = state.molecules.find(
+      (m) => m.projectId === projectId && m.id === moleculeId,
+    );
+    if (!project || !molecule) {
+      res.status(404).json({
+        error: 'MOLECULE_NOT_FOUND',
+        message: '未找到对应的研发管线或候选实体。',
+      });
+      return;
+    }
+
+    const record = phase5ClinicalIpStore.screenCandidateFto({
+      project,
+      molecule,
+      actor: `${actor} (${role})`,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: project.id,
+      category: '专利 FTO',
+      title: `实时 FTO 专利侵权检索 · ${molecule.id} (${record.overlapScorePct}% 重叠度)`,
+      content: `${record.title}；权利要求关注点：${record.claimFocus}；规避建议：${record.designAroundStrategy}（SHA-256: ${record.sha256.slice(0, 16)}）。`,
+      moleculeIds: [molecule.id],
+      snapshotRef: record.patentId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '候选分子专利新颖性与 FTO 侵权预警检索存证',
+    });
+
+    const landscape = phase5ClinicalIpStore.getIpLandscape(project);
+    res.status(201).json({ ok: true, record, ...landscape, audit: audit.body });
+  });
+
+  app.post('/api/nexpharma/fto/:patentId/mitigate', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const patentId = String(req.params.patentId || '').trim();
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+    const existing = phase5ClinicalIpStore.getPatentById(patentId);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: existing?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: `POST /api/nexpharma/fto/${patentId}/mitigate`,
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: existing?.projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: `POST /api/nexpharma/fto/${patentId}/mitigate`,
+        message: 'QA 合规官处于只读职责分离模式，禁止核销或修改 FTO 专利规避状态。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (!existing) {
+      res.status(404).json({ error: 'PATENT_NOT_FOUND', message: '未找到对应的专利 FTO 记录。' });
+      return;
+    }
+    if (note.length < 4) {
+      res.status(400).json({
+        error: 'INVALID_MITIGATION_NOTE',
+        message: '请填写至少 4 字的规避设计确认或专利律师意见说明。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: existing.projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: patentId,
+        traceId,
+        channel: 'NexPharma-IP-FTO',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(existing.projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: existing.projectId,
+        actor,
+        role,
+        targetId: patentId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const mitigatedRes = phase5ClinicalIpStore.mitigatePatentRisk({
+      patentId,
+      note,
+      actor: `${actor} (${role})`,
+    });
+    if (!mitigatedRes.ok) {
+      res.status(mitigatedRes.status).json({
+        error: mitigatedRes.error,
+        message: mitigatedRes.message,
+      });
+      return;
+    }
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: existing.projectId,
+      category: '专利 FTO',
+      title: `FTO 规避设计与法务意见确认 · ${mitigatedRes.patent.patentNumber}`,
+      content: `已确认规避设计并核销 FTO 风险（专利 ${mitigatedRes.patent.patentNumber}）：${note}（SHA-256: ${mitigatedRes.patent.sha256.slice(0, 16)}）。`,
+      moleculeIds: existing.screenedMoleculeId ? [existing.screenedMoleculeId] : [],
+      snapshotRef: patentId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: '专利 FTO 规避设计与自由实施意见归档签核',
+    });
+
+    const project = workbenchStore
+      .getState()
+      .projects.find((p) => p.id === existing.projectId);
+    const landscape = project ? phase5ClinicalIpStore.getIpLandscape(project) : null;
+    res.json({
+      ok: true,
+      patent: mitigatedRes.patent,
+      ...(landscape ?? {}),
+      audit: audit.body,
+    });
+  });
+
+  app.get('/api/nexpharma/clinical/protocol', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+    const moleculeId =
+      typeof req.query.moleculeId === 'string' ? req.query.moleculeId.trim() : '';
+    const designRaw =
+      typeof req.query.escalationDesign === 'string'
+        ? req.query.escalationDesign.trim()
+        : 'boin';
+    const biomarkerRaw =
+      typeof req.query.biomarkerStrategy === 'string'
+        ? req.query.biomarkerStrategy.trim()
+        : 'biomarker_enriched';
+    const sampleSizeRaw = Number(req.query.targetSampleSize ?? 48);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/clinical/protocol',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    if (!projectId || !moleculeId) {
+      res.status(400).json({
+        error: 'INVALID_PROTOCOL_QUERY',
+        message: '请提供有效的研发管线 ID 与候选分子 ID。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+        channel: 'NexPharma-ClinicalSim',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    const molecule = state.molecules.find(
+      (m) => m.projectId === projectId && m.id === moleculeId,
+    );
+    if (!project || !molecule) {
+      res.status(404).json({
+        error: 'MOLECULE_NOT_FOUND',
+        message: '未找到指定研发管线或候选实体。',
+      });
+      return;
+    }
+
+    const dossier = phase3EngineStore.buildTranslationalIndDossier({
+      project,
+      molecule,
+      compoundBatches: state.compoundBatches.filter((b) => b.moleculeId === molecule.id),
+      electronicSignatures: state.electronicSignatures.filter(
+        (s) => s.projectId === project.id,
+      ),
+      autoLabRuns: phase3EngineStore.listAutoLabRuns(project.id),
+      auditEventCount: knowledgeGateway.listAuditEvents(project.id).totalCount,
+    });
+
+    const frozenExisting = phase5ClinicalIpStore.getFrozenProtocol(project.id, molecule.id);
+    const useExplicitParams = Boolean(
+      req.query.escalationDesign ||
+        req.query.biomarkerStrategy ||
+        req.query.targetSampleSize,
+    );
+
+    const escalationDesign = useExplicitParams && isValidEscalationDesign(designRaw)
+      ? designRaw
+      : (frozenExisting?.escalationDesign ?? 'boin');
+    const biomarkerStrategy = useExplicitParams && isValidBiomarkerStrategy(biomarkerRaw)
+      ? biomarkerRaw
+      : (frozenExisting?.biomarkerStrategy ?? 'biomarker_enriched');
+    const targetSampleSize =
+      useExplicitParams && Number.isFinite(sampleSizeRaw)
+        ? sampleSizeRaw
+        : (frozenExisting?.targetSampleSize ?? 48);
+
+    const protocol = phase5ClinicalIpStore.simulateClinicalProtocol({
+      project,
+      molecule,
+      dossier,
+      escalationDesign,
+      biomarkerStrategy,
+      targetSampleSize,
+    });
+
+    res.json({ ok: true, protocol });
+  });
+
+  app.post('/api/nexpharma/clinical/protocol/freeze', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+    const projectId =
+      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const moleculeId =
+      typeof req.body?.moleculeId === 'string' ? req.body.moleculeId.trim() : '';
+    const designRaw =
+      typeof req.body?.escalationDesign === 'string'
+        ? req.body.escalationDesign.trim()
+        : '';
+    const biomarkerRaw =
+      typeof req.body?.biomarkerStrategy === 'string'
+        ? req.body.biomarkerStrategy.trim()
+        : '';
+    const sampleSizeRaw = Number(req.body?.targetSampleSize ?? 48);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/clinical/protocol/freeze',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+    if (role === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: projectId || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/clinical/protocol/freeze',
+        message: 'QA 合规官处于只读职责分离模式，禁止定稿锁定临床 I/II 期试验方案草案。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    if (
+      !projectId ||
+      !moleculeId ||
+      !isValidEscalationDesign(designRaw) ||
+      !isValidBiomarkerStrategy(biomarkerRaw) ||
+      !Number.isFinite(sampleSizeRaw)
+    ) {
+      res.status(400).json({
+        error: 'INVALID_PROTOCOL_FREEZE_REQUEST',
+        message: '请提供有效的管线 ID、候选分子 ID、剂量爬坡设计、生物标志物分层策略与入组例数。',
+      });
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+        channel: 'NexPharma-ClinicalSim',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const frozenCheck = knowledgeGateway.isSpaceFrozen(projectId);
+    if (frozenCheck.frozen) {
+      const blocked = knowledgeGateway.recordFrozenWorkbenchMutationBlock({
+        spaceIdOrProjectId: projectId,
+        actor,
+        role,
+        targetId: moleculeId,
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const state = workbenchStore.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    const molecule = state.molecules.find(
+      (m) => m.projectId === projectId && m.id === moleculeId,
+    );
+    if (!project || !molecule) {
+      res.status(404).json({
+        error: 'MOLECULE_NOT_FOUND',
+        message: '未找到指定研发管线或候选实体。',
+      });
+      return;
+    }
+
+    const dossier = phase3EngineStore.buildTranslationalIndDossier({
+      project,
+      molecule,
+      compoundBatches: state.compoundBatches.filter((b) => b.moleculeId === molecule.id),
+      electronicSignatures: state.electronicSignatures.filter(
+        (s) => s.projectId === project.id,
+      ),
+      autoLabRuns: phase3EngineStore.listAutoLabRuns(project.id),
+      auditEventCount: knowledgeGateway.listAuditEvents(project.id).totalCount,
+    });
+
+    const protocol = phase5ClinicalIpStore.freezeClinicalProtocol({
+      project,
+      molecule,
+      dossier,
+      escalationDesign: designRaw,
+      biomarkerStrategy: biomarkerRaw,
+      targetSampleSize: sampleSizeRaw,
+      actor: `${actor} (${role})`,
+    });
+
+    const audit = knowledgeGateway.ingestAsset({
+      spaceId: project.id,
+      category: 'DMTA 决策快照',
+      title: `临床 I/II 期方案与患者分层定稿 · ${molecule.id} (${protocol.protocolId})`,
+      content: `锁定 ${protocol.escalationDesign.toUpperCase()} 剂量爬坡与 ${protocol.biomarkerLabel} 方案（N=${protocol.targetSampleSize}，统计效能 ${protocol.projectedPowerPct}%，预测 ORR ${protocol.projectedOrrPct}% vs SoC ${protocol.socBaselineOrrPct}%，推荐 RP2D：${protocol.recommendedRp2dLabel}，SHA-256: ${protocol.sha256.slice(0, 16)}）。`,
+      moleculeIds: [molecule.id],
+      snapshotRef: protocol.protocolId,
+      actor,
+      role,
+      traceId,
+      signatureMeaning: 'Pre-IND 临床 I/II 期试验方案与生物标志物分层草案定稿存证',
+    });
+
+    res.status(201).json({ ok: true, protocol, audit: audit.body });
+  });
+
+  app.get('/api/nexpharma/connectors/status', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const traceId = getTraceId(req);
+
+    if (role === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        croPartner: getCroPartner(req),
+        action: 'GET /api/nexpharma/connectors/status',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    const connectors = getProductionConnectorStatuses();
+    const liveCount = connectors.filter((c) => c.mode === 'live_connected').length;
+    res.json({
+      ok: true,
+      liveCount,
+      totalCount: connectors.length,
+      connectors,
+    });
+  });
 
   for (const prefix of ['/api/nexpharma', '/api/bionexus']) {
     app.get(`${prefix}/state`, handleGetWorkbenchState);
@@ -3008,6 +5007,7 @@ async function startServer() {
   });
 
   if (!IS_PROD) {
+    app.use(express.static(path.resolve(__dirname, 'public')));
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

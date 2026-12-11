@@ -41,6 +41,7 @@ export interface NexPharmaEventPayload {
   projectId?: string;
   moleculeId?: string;
   traceId?: string;
+  payload?: Record<string, unknown>;
 }
 
 export type InboundOpenBotMessage =
@@ -285,6 +286,7 @@ export function buildNexPharmaEventMessage(
       ...(payload.projectId ? { projectId: cleanToken(payload.projectId, 64) } : {}),
       ...(payload.moleculeId ? { moleculeId: cleanToken(payload.moleculeId, 64) } : {}),
       ...(payload.traceId ? { traceId: cleanToken(payload.traceId, 128) } : {}),
+      ...(payload.payload ? { payload: payload.payload } : {}),
     },
   };
 }

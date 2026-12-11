@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, Cpu, Lock, MessageSquareText, ShieldCheck, X } from 'lucide-react';
+import { Bot, Cpu, Lock, MessageSquareText, Settings2, ShieldCheck, X } from 'lucide-react';
 import {
   ARCHITECTURE_MODULES,
   DMTA_ROUNDS,
@@ -43,6 +43,7 @@ import {
   runActiveLearningRetrain,
   STATUS_LABELS,
   syncMoleculeWetLabData,
+  type CandidateSortKey,
   type CroAssayPreviewRow,
 } from './utils/discoveryLogic';
 import {
@@ -68,6 +69,7 @@ import {
   type OpenBotCroHandoff,
   type OpenBotIdentity,
   type PipelineSpaceState,
+  type WorkbenchStatePayload,
 } from './services/knowledgeClient';
 import { PipelineOverview } from './components/PipelineOverview';
 import { CandidateWorkbench } from './components/CandidateWorkbench';
@@ -82,6 +84,7 @@ import { AssayImportModal } from './components/AssayImportModal';
 import { PccReportModal } from './components/PccReportModal';
 import { CroPortalView } from './components/CroPortalView';
 import { DigitalWorkerCommandCenter } from './components/DigitalWorkerCommandCenter';
+import { QaReviewDesk } from './components/QaReviewDesk';
 
 const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'overview', label: '管线全景' },
@@ -89,8 +92,23 @@ const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'evidence', label: '分子证据舱' },
   { id: 'dmta', label: 'DMTA 演化' },
   { id: 'command', label: '数字人指挥台' },
-  { id: 'architecture', label: '系统架构' },
 ];
+
+function getDefaultViewForRole(role: OpenBotIdentity['role']): ViewId {
+  switch (role) {
+    case '项目负责人':
+      return 'overview';
+    case '计算化学':
+      return 'dmta';
+    case '药物化学':
+    case '药理':
+    case '毒理':
+      return 'candidates';
+    case 'QA 合规官':
+    default:
+      return 'overview';
+  }
+}
 
 const OPENBOT_PROFILES: OpenBotIdentity[] = [
   {
@@ -157,8 +175,9 @@ function readInitialUrlContext(): {
   ssoIdentity: OpenBotIdentity | null;
   embedded: boolean;
 } {
+  const defaultRoleView = getDefaultViewForRole(OPENBOT_PROFILES[0].role);
   const fallback = {
-    view: 'evidence' as ViewId,
+    view: defaultRoleView,
     projectId: PROJECTS[0].id,
     moleculeId: 'MF-108',
     ssoIdentity: null as OpenBotIdentity | null,
@@ -173,7 +192,13 @@ function readInitialUrlContext(): {
   const projParam = pick('project');
   const molParam = pick('mol');
 
-  const view = viewParam && VALID_VIEWS.includes(viewParam) ? viewParam : fallback.view;
+  const ssoIdentity = sanitizeOpenBotIdentity({
+    actor: pick('actor'),
+    role: pick('role'),
+    tenantId: pick('tenantId'),
+  });
+  const roleDefaultView = ssoIdentity ? getDefaultViewForRole(ssoIdentity.role) : fallback.view;
+  const view = viewParam && VALID_VIEWS.includes(viewParam) ? viewParam : roleDefaultView;
   const projectId =
     projParam && PROJECTS.some((p) => p.id === projParam) ? projParam : fallback.projectId;
   const firstProjectMol =
@@ -182,11 +207,6 @@ function readInitialUrlContext(): {
     molParam && INITIAL_MOLECULES.some((m) => m.id === molParam && m.projectId === projectId)
       ? molParam
       : firstProjectMol;
-  const ssoIdentity = sanitizeOpenBotIdentity({
-    actor: pick('actor'),
-    role: pick('role'),
-    tenantId: pick('tenantId'),
-  });
   const embedded = pick('embedded') === '1' || pick('embedded') === 'true';
   return { view, projectId, moleculeId, ssoIdentity, embedded };
 }
@@ -197,6 +217,7 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string>(initNav.projectId);
   const [modalityFilter, setModalityFilter] = useState<Modality | 'all'>('all');
   const [stageFilter, setStageFilter] = useState<PipelineStageId | 'all'>('all');
+  const [candidateSortKey, setCandidateSortKey] = useState<CandidateSortKey>('score_desc');
 
   const [molecules, setMolecules] = useState<MoleculeCandidate[]>(INITIAL_MOLECULES);
   const [activeMoleculeId, setActiveMoleculeId] = useState<string>(initNav.moleculeId);
@@ -217,6 +238,10 @@ export default function App() {
   const [identity, setIdentity] = useState<OpenBotIdentity>(
     initNav.ssoIdentity ?? OPENBOT_PROFILES[0],
   );
+  const [qaDeskMode, setQaDeskMode] = useState<boolean>(() => {
+    const startProfile = initNav.ssoIdentity ?? OPENBOT_PROFILES[0];
+    return Boolean(startProfile.readOnlyQa || startProfile.role === 'QA 合规官');
+  });
   const [ssoExternalProfile, setSsoExternalProfile] = useState<OpenBotIdentity | null>(
     initNav.ssoIdentity &&
       !OPENBOT_PROFILES.some((p) => p.actor === initNav.ssoIdentity?.actor)
@@ -354,6 +379,7 @@ export default function App() {
       projectId?: string;
       moleculeId?: string;
       traceId?: string;
+      payload?: Record<string, unknown>;
     }) => {
       const result = postToVerifiedOpenBotParent({
         message: buildNexPharmaEventMessage({
@@ -778,6 +804,56 @@ export default function App() {
     if (firstMol) setActiveMoleculeId(firstMol.id);
   };
 
+  const handlePipelineInitiatedFromTarget = useCallback(
+    (payload: { project: ProjectInfo; state?: WorkbenchStatePayload }) => {
+      const snap = payload.state as
+        | {
+            projects?: ProjectInfo[];
+            molecules?: MoleculeCandidate[];
+            tppProfiles?: Record<string, TppProfile>;
+            dmtaRounds?: DmtaRoundStat[];
+          }
+        | undefined;
+      if (snap) {
+        if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+          setProjects(snap.projects);
+        }
+        if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
+          setMolecules(snap.molecules);
+          const firstNewMol = snap.molecules.find((m) => m.projectId === payload.project.id);
+          if (firstNewMol) setActiveMoleculeId(firstNewMol.id);
+        }
+        if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
+          setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
+        }
+        if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
+          setDmtaRounds(snap.dmtaRounds);
+        }
+      } else {
+        setProjects((prev) =>
+          prev.some((p) => p.id === payload.project.id) ? prev : [...prev, payload.project],
+        );
+      }
+      setActiveProjectId(payload.project.id);
+      setModalityFilter('all');
+      setStageFilter('all');
+      setActiveView('candidates');
+      void refreshKnowledgeState();
+    },
+    [refreshKnowledgeState],
+  );
+
+  const handleAutoLabIngested = useCallback(
+    (payload: { state?: WorkbenchStatePayload }) => {
+      const snap = payload.state as { molecules?: MoleculeCandidate[] } | undefined;
+      if (snap && Array.isArray(snap.molecules) && snap.molecules.length > 0) {
+        setMolecules(snap.molecules);
+      }
+      void refreshKnowledgeState();
+    },
+    [refreshKnowledgeState],
+  );
+
   const handleModalityChange = (nextModality: Modality | 'all') => {
     setModalityFilter(nextModality);
     if (nextModality !== 'all') {
@@ -797,6 +873,13 @@ export default function App() {
   };
 
   const handleInspectMolecule = (moleculeId: string) => {
+    const targetMol = molecules.find((m) => m.id === moleculeId);
+    if (targetMol && targetMol.projectId !== activeProjectId) {
+      setActiveProjectId(targetMol.projectId);
+      setModalityFilter('all');
+      setStageFilter('all');
+    }
+    setQaDeskMode(false);
     setActiveMoleculeId(moleculeId);
     setActiveView('evidence');
   };
@@ -1567,7 +1650,7 @@ export default function App() {
   ): Promise<boolean> => {
     const ingestRes = await knowledgeClient.ingestAsset(identity, {
       spaceId: activeSpaceId,
-      category: 'SAR 偏差纠偏交办',
+      category: 'DMTA 决策快照',
       title: `干湿高偏差交办前端药化数字人：${moleculeId}`,
       content: summary,
       moleculeIds: [moleculeId],
@@ -1615,7 +1698,7 @@ export default function App() {
   ): Promise<boolean> => {
     const ingestRes = await knowledgeClient.ingestAsset(identity, {
       spaceId: activeSpaceId,
-      category: '专利 FTO 深度核查交办',
+      category: '专利 FTO',
       title: `FTO 专利核查交办前端 IP 助理：${moleculeId}`,
       content: summary,
       moleculeIds: [moleculeId],
@@ -1852,8 +1935,31 @@ export default function App() {
     () => agentProposals.filter((p) => p.status === 'pending_review').length,
     [agentProposals],
   );
+  const pendingCoSignCount = useMemo(
+    () => electronicSignatures.filter((s) => s.status === 'pending_cosign').length,
+    [electronicSignatures],
+  );
 
+  const isQaRole = Boolean(identity.readOnlyQa || identity.role === 'QA 合规官');
+  const isCroRole = identity.role === '外部 CRO';
   const isFrozen = Boolean(activeSpace?.frozen);
+
+  const handleSelectProfile = (actorValue: string) => {
+    const allProfiles = ssoExternalProfile
+      ? [ssoExternalProfile, ...OPENBOT_PROFILES]
+      : OPENBOT_PROFILES;
+    const found = allProfiles.find((p) => p.actor === actorValue);
+    if (!found) return;
+    setIdentity(found);
+    if (found.readOnlyQa || found.role === 'QA 合规官') {
+      setQaDeskMode(true);
+    } else {
+      setQaDeskMode(false);
+      if (found.role !== '外部 CRO') {
+        setActiveView(getDefaultViewForRole(found.role));
+      }
+    }
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -1863,129 +1969,161 @@ export default function App() {
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveView('overview')}
+            onClick={() => {
+              if (isQaRole) {
+                setQaDeskMode(true);
+              } else {
+                setActiveView('overview');
+              }
+            }}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-sky-800 transition-colors"
           >
             灵犀药枢-NexPharma
           </button>
 
           {/* Zone 2: 5 concise single-line text nav links */}
-          <nav
-            aria-label="主工作区导航"
-            className="flex items-center gap-6 overflow-x-auto h-full"
-          >
-            {NAV_ITEMS.map((item) => {
-              const isActive = activeView === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveView(item.id)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    isActive
-                      ? 'text-slate-950'
-                      : 'text-slate-500 hover:text-slate-900'
-                  }`}
-                >
-                  {item.label}
-                  {isActive && (
-                    <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-sky-700" />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: Single primary action */}
-          <div className="shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                handleOpenDispatch(activeMolecule ? [activeMolecule.id] : [])
-              }
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+          {!isCroRole && (
+            <nav
+              aria-label="主工作区导航"
+              className="flex items-center gap-6 overflow-x-auto h-full"
             >
-              派发实验任务
-            </button>
+              {NAV_ITEMS.map((item) => {
+                const isActive = !(isQaRole && qaDeskMode) && activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setQaDeskMode(false);
+                      setActiveView(item.id);
+                    }}
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isActive
+                        ? 'text-slate-950'
+                        : 'text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    {item.label}
+                    {isActive && (
+                      <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-sky-700" />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+
+          {/* Zone 3: Single role-adaptive primary action */}
+          <div className="shrink-0">
+            {isQaRole ? (
+              <button
+                type="button"
+                onClick={() => setQaDeskMode(true)}
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                QA 核查待办台{pendingCoSignCount > 0 ? ` (${pendingCoSignCount})` : ''}
+              </button>
+            ) : isCroRole ? (
+              <span className="text-xs font-medium text-amber-800 whitespace-nowrap shrink-0">
+                外部盲样协同模式
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  handleOpenDispatch(activeMolecule ? [activeMolecule.id] : [])
+                }
+                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                派发实验任务
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      {/* Contextual OpenBot pharma_rd / Pipeline / KnowledgeOS Space Workspace Bar */}
+      {/* Contextual Pipeline / Identity / Governance Workspace Bar */}
       <div className="bg-white border-b border-slate-200">
         <div className="max-w-[1440px] mx-auto px-6 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-3.5">
-            <div className="flex items-center gap-2">
-              <label htmlFor="global-project-select" className="text-slate-500 whitespace-nowrap">
-                研发管线
-              </label>
-              <select
-                id="global-project-select"
-                value={activeProjectId}
-                onChange={(e) => handleProjectChange(e.target.value)}
-                className="font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-sky-600"
-              >
-                {projects.map((prj) => (
-                  <option key={prj.id} value={prj.id}>
-                    {prj.code} · {prj.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {!isCroRole && (
+              <>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="global-project-select" className="text-slate-500 whitespace-nowrap">
+                    研发管线
+                  </label>
+                  <select
+                    id="global-project-select"
+                    value={activeProjectId}
+                    onChange={(e) => handleProjectChange(e.target.value)}
+                    className="font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-sky-600"
+                  >
+                    {projects.map((prj) => (
+                      <option key={prj.id} value={prj.id}>
+                        {prj.code} · {prj.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div
-              className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md"
-              role="group"
-              aria-label="分子模态过滤"
-            >
-              {(
-                [
-                  { id: 'all', label: '全模态' },
-                  { id: 'small_molecule', label: '小分子' },
-                  { id: 'peptide', label: '大环多肽' },
-                ] as const
-              ).map((mod) => (
-                <button
-                  key={mod.id}
-                  type="button"
-                  onClick={() => handleModalityChange(mod.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                    modalityFilter === mod.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                <div
+                  className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md"
+                  role="group"
+                  aria-label="分子模态过滤"
                 >
-                  {mod.label}
-                </button>
-              ))}
-            </div>
+                  {(
+                    [
+                      { id: 'all', label: '全模态' },
+                      { id: 'small_molecule', label: '小分子' },
+                      { id: 'peptide', label: '大环多肽' },
+                      { id: 'adc', label: 'ADC 偶联' },
+                      { id: 'antibody', label: '单抗/双抗' },
+                      { id: 'mrna_lnp', label: 'mRNA/LNP' },
+                    ] as const
+                  ).map((mod) => (
+                    <button
+                      key={mod.id}
+                      type="button"
+                      onClick={() => handleModalityChange(mod.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                        modalityFilter === mod.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {mod.label}
+                    </button>
+                  ))}
+                </div>
 
-            <div className="hidden xl:flex items-center gap-2 text-slate-500 font-mono">
-              <span>OpenBot:pharma_rd</span>
-              <span aria-hidden="true">·</span>
-              <span>Space {activeSpaceId}</span>
-              <span aria-hidden="true">·</span>
-              <span className={isFrozen ? 'text-rose-700 font-semibold' : 'text-emerald-700'}>
-                {isFrozen ? '只读冻结 409' : `受控资产 ${assets.length}`}
+                <div
+                  className="hidden xl:flex items-center gap-2 text-slate-500"
+                  title={`OpenBot:pharma_rd · Space ${activeSpaceId}${isFrozen ? ' · HTTP 409 SPACE_COMPLIANCE_FROZEN' : ''}`}
+                >
+                  <span className="font-mono text-slate-600">{activeSpaceId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className={isFrozen ? 'text-rose-700 font-semibold' : 'text-emerald-700'}>
+                    {isFrozen ? '▲ 申报期只读锁库' : `● 受控资产 ${assets.length} 份`}
+                  </span>
+                </div>
+              </>
+            )}
+            {isCroRole && (
+              <span className="text-slate-600">
+                当前合作机构：<strong className="text-slate-900">{identity.croPartner || '药明康德'}</strong> · 仅展示本机构脱敏湿实验工单
               </span>
-            </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="openbot-actor-select" className="sr-only">
-              切换 OpenBot SSO 评审身份
+              切换评审身份
             </label>
             <select
               id="openbot-actor-select"
               value={identity.actor}
-              onChange={(e) => {
-                const allProfiles = ssoExternalProfile
-                  ? [ssoExternalProfile, ...OPENBOT_PROFILES]
-                  : OPENBOT_PROFILES;
-                const found = allProfiles.find((p) => p.actor === e.target.value);
-                if (found) setIdentity(found);
-              }}
+              onChange={(e) => handleSelectProfile(e.target.value)}
               className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2 py-1 focus:outline-none focus:border-sky-600"
             >
               {ssoExternalProfile && (
@@ -2001,11 +2139,11 @@ export default function App() {
             </select>
             {isEmbeddedMode && (
               <span className="font-mono text-[11px] text-sky-800 px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200">
-                OpenBot Embed
+                OpenBot 嵌入模式
               </span>
             )}
 
-            {identity.role !== '外部 CRO' && (
+            {!isCroRole && (
               <button
                 type="button"
                 onClick={() => setAutomationOpen(true)}
@@ -2016,14 +2154,16 @@ export default function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setCopilotOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md transition-colors whitespace-nowrap"
-            >
-              <Cpu className="w-3.5 h-3.5 text-sky-700" />
-              双脑科研副驾
-            </button>
+            {!isCroRole && (
+              <button
+                type="button"
+                onClick={() => setCopilotOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Cpu className="w-3.5 h-3.5 text-sky-700" />
+                双脑科研副驾
+              </button>
+            )}
 
             <button
               type="button"
@@ -2037,12 +2177,31 @@ export default function App() {
               )}
               治理与审计链 ({auditEvents.length})
             </button>
+
+            {!isCroRole && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQaDeskMode(false);
+                  setActiveView('architecture');
+                }}
+                title="查看系统架构、OpenBot 集成蓝图与仿真校验控制台"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                  !(isQaRole && qaDeskMode) && activeView === 'architecture'
+                    ? 'text-sky-900 bg-sky-50 border-sky-300'
+                    : 'text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border-slate-200'
+                }`}
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                系统与集成
+              </button>
+            )}
           </div>
         </div>
       </div>
 
       {/* QA Read-Only Separation-of-Duties Context Banner */}
-      {(identity.readOnlyQa || identity.role === 'QA 合规官') && (
+      {isQaRole && (
         <div
           role="status"
           className="bg-amber-50 border-b border-amber-200 text-xs text-amber-950"
@@ -2051,32 +2210,43 @@ export default function App() {
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
               <span>
-                <strong>QA 合规官只读核查模式（SoD 职责分离）：</strong>
-                可核验哈希审计链、审批合规冻结/解冻与导出 GxP 核查包；任何研发业务写入（锁定/淘汰/派发/批注）将由服务端返回 HTTP 403 拦截留痕。
+                <strong>QA 合规官只读核查模式（职责分离保护）：</strong>
+                支持二审四眼联签、管线锁库解冻审批与迎检审计包导出；研发业务修改操作受服务端权限保护，防止误改记录。
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setAuditOpen(true)}
-              className="font-semibold text-amber-900 underline underline-offset-2 whitespace-nowrap"
-            >
-              打开合规审计台 →
-            </button>
+            {qaDeskMode ? (
+              <button
+                type="button"
+                onClick={() => setAuditOpen(true)}
+                className="font-semibold text-amber-900 underline underline-offset-2 whitespace-nowrap"
+              >
+                查看完整审计流水 →
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setQaDeskMode(true)}
+                className="font-semibold text-amber-900 underline underline-offset-2 whitespace-nowrap"
+              >
+                返回 QA 核查待办台{pendingCoSignCount > 0 ? ` (${pendingCoSignCount})` : ''} →
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* Cross-Pipeline ACL Interception Banner (Phase 2 Hard Acceptance #3) */}
-      {pipelineAclBlocked && identity.role !== '外部 CRO' && (
+      {/* Cross-Pipeline ACL Interception Banner */}
+      {pipelineAclBlocked && !isCroRole && (
         <div
           role="alert"
           className="bg-rose-50 border-b border-rose-200 text-xs text-rose-950"
+          title="HTTP 403 PIPELINE_SCOPE_FORBIDDEN · ks_v7_security_event"
         >
           <div className="max-w-[1440px] mx-auto px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Lock className="w-4 h-4 text-rose-700 shrink-0" />
               <span>
-                <strong>HTTP 403 跨管线硬隔离拦截（ks_v7_security_event 已落盘）：</strong>
+                <strong>跨管线权限保护已触发（拦截事件已自动记入合规审计链）：</strong>
                 {pipelineAclBlocked}
               </span>
             </div>
@@ -2093,7 +2263,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Transient confirmation / 409 / 403 block toast */}
+      {/* Transient confirmation / block toast */}
       {notice && (
         <div
           role="status"
@@ -2110,10 +2280,10 @@ export default function App() {
       {/* Main Content Stage */}
       <main
         className={`flex-1 max-w-[1440px] w-full mx-auto px-6 ${
-          activeView === 'evidence' && identity.role !== '外部 CRO' ? 'py-3' : 'py-6'
+          activeView === 'evidence' && !isCroRole && !(isQaRole && qaDeskMode) ? 'py-3' : 'py-6'
         }`}
       >
-        {identity.role === '外部 CRO' ? (
+        {isCroRole ? (
           <CroPortalView
             identity={identity}
             tasks={tasks}
@@ -2124,14 +2294,34 @@ export default function App() {
             onAuditChanged={() => refreshKnowledgeState()}
             onNotify={showNotice}
           />
+        ) : isQaRole && qaDeskMode ? (
+          <QaReviewDesk
+            identity={identity}
+            electronicSignatures={electronicSignatures}
+            spaces={spaces}
+            auditEvents={auditEvents}
+            chainValid={chainValid}
+            onCoSignSignature={handleCoSignSignature}
+            onInspectMolecule={handleInspectMolecule}
+            onOpenAuditDrawer={() => setAuditOpen(true)}
+            onBrowseResearchViews={() => {
+              setQaDeskMode(false);
+              setActiveView('overview');
+            }}
+            onSpaceChanged={() => void refreshKnowledgeState()}
+            onNotify={showNotice}
+          />
         ) : pipelineAclBlocked ? (
           <div className="bg-white border border-rose-200 rounded-lg p-8 text-center space-y-3">
-            <div className="inline-flex items-center gap-1.5 font-mono text-xs text-rose-700 font-semibold">
+            <div
+              className="inline-flex items-center gap-1.5 text-xs text-rose-700 font-semibold"
+              title="HTTP 403 PIPELINE_SCOPE_FORBIDDEN · ks_v7_security_event"
+            >
               <Lock className="w-4 h-4" />
-              <span>HTTP 403 PIPELINE_SCOPE_FORBIDDEN · ks_v7_security_event</span>
+              <span>跨管线权限边界保护 · 本次越权尝试已自动留痕</span>
             </div>
             <h2 className="text-base font-semibold text-slate-900">
-              当前身份无权访问管线 {activeProject.code}
+              当前身份未授权访问管线 {activeProject.code}
             </h2>
             <p className="text-xs text-slate-600 max-w-lg mx-auto leading-relaxed">
               {pipelineAclBlocked}
@@ -2148,133 +2338,147 @@ export default function App() {
           </div>
         ) : (
           <>
-        {activeView === 'overview' && (
-          <PipelineOverview
-            project={activeProject}
-            stages={PIPELINE_STAGES}
-            molecules={molecules}
-            tasks={tasks}
-            croHandoffs={croHandoffs}
-            proposals={agentProposals}
-            spaceState={activeSpace}
-            canApproveProposals={!identity.readOnlyQa && identity.role !== 'QA 合规官'}
-            actorName={identity.actor}
-            modalityFilter={modalityFilter}
-            onOpenStageInWorkbench={handleOpenStageInWorkbench}
-            onInspectMolecule={handleInspectMolecule}
-            onOpenDispatch={handleOpenDispatch}
-            onOpenTaskQueue={handleOpenTaskQueue}
-            onOpenAssayImport={() => setAssayImportOpen(true)}
-            onOpenDmta={() => setActiveView('dmta')}
-            onOpenCommandCenter={() => setActiveView('command')}
-            onReviewProposal={handleReviewAgentProposal}
-          />
-        )}
+            {activeView === 'overview' && (
+              <PipelineOverview
+                project={activeProject}
+                allProjects={projects}
+                stages={PIPELINE_STAGES}
+                molecules={molecules}
+                tasks={tasks}
+                croHandoffs={croHandoffs}
+                proposals={agentProposals}
+                spaceState={activeSpace}
+                canApproveProposals={!isQaRole}
+                actorName={identity.actor}
+                identity={identity}
+                modalityFilter={modalityFilter}
+                onOpenStageInWorkbench={handleOpenStageInWorkbench}
+                onInspectMolecule={handleInspectMolecule}
+                onOpenDispatch={handleOpenDispatch}
+                onOpenTaskQueue={handleOpenTaskQueue}
+                onOpenAssayImport={() => setAssayImportOpen(true)}
+                onOpenDmta={() => setActiveView('dmta')}
+                onOpenCommandCenter={() => setActiveView('command')}
+                onReviewProposal={handleReviewAgentProposal}
+                onSwitchProject={handleProjectChange}
+                onPipelineInitiated={handlePipelineInitiatedFromTarget}
+                onNotify={showNotice}
+              />
+            )}
 
-        {activeView === 'candidates' && (
-          <CandidateWorkbench
-            projectId={activeProject.id}
-            molecules={molecules}
-            tppProfile={activeTppProfile}
-            stageFilter={stageFilter}
-            modalityFilter={modalityFilter}
-            onChangeStageFilter={setStageFilter}
-            onChangeModalityFilter={setModalityFilter}
-            onInspectMolecule={handleInspectMolecule}
-            onOpenDispatch={handleOpenDispatch}
-            onBatchUpdateStatus={handleBatchUpdateStatus}
-            onSaveTppProfile={handleSaveTppProfile}
-            onResetTppProfile={handleResetTppProfile}
-          />
-        )}
+            {activeView === 'candidates' && (
+              <CandidateWorkbench
+                projectId={activeProject.id}
+                molecules={molecules}
+                tppProfile={activeTppProfile}
+                stageFilter={stageFilter}
+                modalityFilter={modalityFilter}
+                initialSortKey={candidateSortKey}
+                onChangeStageFilter={setStageFilter}
+                onChangeModalityFilter={setModalityFilter}
+                onInspectMolecule={handleInspectMolecule}
+                onOpenDispatch={handleOpenDispatch}
+                onBatchUpdateStatus={handleBatchUpdateStatus}
+                onSaveTppProfile={handleSaveTppProfile}
+                onResetTppProfile={handleResetTppProfile}
+              />
+            )}
 
-        {activeView === 'evidence' && activeMolecule && (
-          <MoleculeEvidence
-            molecule={activeMolecule}
-            allProjectMolecules={projectMolecules}
-            annotations={annotations}
-            verifiedRisks={verifiedRisks}
-            compoundBatches={compoundBatches}
-            electronicSignatures={electronicSignatures}
-            spaceState={activeSpace}
-            identity={identity}
-            onSelectMolecule={(id) => setActiveMoleculeId(id)}
-            onDecision={handleDecision}
-            onToggleSiteLock={handleToggleSiteLock}
-            onToggleRiskCheck={handleToggleRiskCheck}
-            onQuickSyncWetLab={handleQuickSyncWetLab}
-            onAddAnnotation={handleAddAnnotation}
-            onRegisterBatch={handleRegisterBatch}
-            onCoSignSignature={handleCoSignSignature}
-            onOpenDispatch={handleOpenDispatch}
-            onOpenAuditDrawer={() => setAuditOpen(true)}
-            onOpenDmta={(molId) => {
-              setActiveMoleculeId(molId);
-              setActiveView('dmta');
-            }}
-            onTriggerRetrain={handleTriggerRetrain}
-            onEscalateDeviation={handleEscalateDeviationToOpenBot}
-            onEscalateFto={handleEscalateFtoToOpenBot}
-            onOpenCommandCenter={() => setActiveView('command')}
-            onTriggerFreezeModal={() => setFreezeModalOpen(true)}
-            onOpenPccReport={() => setPccReportOpen(true)}
-            onOpenAssayImport={() => setAssayImportOpen(true)}
-            onAuditChanged={() => refreshKnowledgeState()}
-          />
-        )}
+            {activeView === 'evidence' && activeMolecule && (
+              <MoleculeEvidence
+                molecule={activeMolecule}
+                allProjectMolecules={projectMolecules}
+                annotations={annotations}
+                verifiedRisks={verifiedRisks}
+                compoundBatches={compoundBatches}
+                electronicSignatures={electronicSignatures}
+                spaceState={activeSpace}
+                identity={identity}
+                onSelectMolecule={(id) => setActiveMoleculeId(id)}
+                onDecision={handleDecision}
+                onToggleSiteLock={handleToggleSiteLock}
+                onToggleRiskCheck={handleToggleRiskCheck}
+                onQuickSyncWetLab={handleQuickSyncWetLab}
+                onAddAnnotation={handleAddAnnotation}
+                onRegisterBatch={handleRegisterBatch}
+                onCoSignSignature={handleCoSignSignature}
+                onOpenDispatch={handleOpenDispatch}
+                onOpenAuditDrawer={() => setAuditOpen(true)}
+                onOpenDmta={(molId) => {
+                  setActiveMoleculeId(molId);
+                  setActiveView('dmta');
+                }}
+                onTriggerRetrain={handleTriggerRetrain}
+                onEscalateDeviation={handleEscalateDeviationToOpenBot}
+                onEscalateFto={handleEscalateFtoToOpenBot}
+                onOpenCommandCenter={() => setActiveView('command')}
+                onTriggerFreezeModal={() => setFreezeModalOpen(true)}
+                onOpenPccReport={() => setPccReportOpen(true)}
+                onOpenAssayImport={() => setAssayImportOpen(true)}
+                onAuditChanged={() => refreshKnowledgeState()}
+              />
+            )}
 
-        {activeView === 'dmta' && (
-          <DmtaLineage
-            project={activeProject}
-            molecules={molecules}
-            rounds={dmtaRounds}
-            assayBatches={assayQcHistory}
-            isQaReadOnly={Boolean(identity.readOnlyQa || identity.role === 'QA 合规官')}
-            isFrozen={isFrozen}
-            initialFocusedMoleculeId={activeMolecule?.id ?? null}
-            onInspectMolecule={handleInspectMolecule}
-            onTriggerRetrain={handleTriggerRetrain}
-          />
-        )}
+            {activeView === 'dmta' && (
+              <DmtaLineage
+                project={activeProject}
+                molecules={molecules}
+                rounds={dmtaRounds}
+                assayBatches={assayQcHistory}
+                isQaReadOnly={isQaRole}
+                isFrozen={isFrozen}
+                identity={identity}
+                initialFocusedMoleculeId={activeMolecule?.id ?? null}
+                onInspectMolecule={handleInspectMolecule}
+                onTriggerRetrain={handleTriggerRetrain}
+                onJumpToActiveExploration={() => {
+                  setCandidateSortKey('info_gain_desc');
+                  setActiveView('candidates');
+                }}
+                onAutoLabIngested={handleAutoLabIngested}
+                onAuditChanged={() => void refreshKnowledgeState()}
+                onNotify={showNotice}
+              />
+            )}
 
-        {activeView === 'command' && (
-          <DigitalWorkerCommandCenter
-            activeProjectId={activeProject.id}
-            activeProjectName={activeProject.name}
-            identity={identity}
-            onOpenProposal={(pid) => {
-              setHighlightedProposalId(pid);
-              setAutomationOpen(true);
-              void knowledgeClient
-                .listAgentProposals(identity)
-                .then((res) => {
-                  setAgentProposals(res.proposals);
-                  setAutomationSummary(res.summary);
-                })
-                .catch(() => undefined);
-            }}
-            onSwitchProject={(pid) => {
-              if (projects.some((p) => p.id === pid)) {
-                handleProjectChange(pid);
-              }
-            }}
-          />
-        )}
+            {activeView === 'command' && (
+              <DigitalWorkerCommandCenter
+                activeProjectId={activeProject.id}
+                activeProjectName={activeProject.name}
+                identity={identity}
+                onOpenProposal={(pid) => {
+                  setHighlightedProposalId(pid);
+                  setAutomationOpen(true);
+                  void knowledgeClient
+                    .listAgentProposals(identity)
+                    .then((res) => {
+                      setAgentProposals(res.proposals);
+                      setAutomationSummary(res.summary);
+                    })
+                    .catch(() => undefined);
+                }}
+                onSwitchProject={(pid) => {
+                  if (projects.some((p) => p.id === pid)) {
+                    handleProjectChange(pid);
+                  }
+                }}
+              />
+            )}
 
-        {activeView === 'architecture' && (
-          <ArchitectureBlueprint
-            modules={ARCHITECTURE_MODULES}
-            activeMolecule={activeMolecule}
-            spaceState={activeSpace}
-            identity={identity}
-            gatewayMode={gatewayMode}
-            onNavigateView={(v) => setActiveView(v)}
-            onOpenDispatchWithMolecule={handleOpenDispatch}
-            onOpenAuditDrawer={() => setAuditOpen(true)}
-            onOpenAutomationDrawer={() => setAutomationOpen(true)}
-            onAuditChanged={() => refreshKnowledgeState()}
-          />
-        )}
+            {activeView === 'architecture' && (
+              <ArchitectureBlueprint
+                modules={ARCHITECTURE_MODULES}
+                activeMolecule={activeMolecule}
+                spaceState={activeSpace}
+                identity={identity}
+                gatewayMode={gatewayMode}
+                onNavigateView={(v) => setActiveView(v)}
+                onOpenDispatchWithMolecule={handleOpenDispatch}
+                onOpenAuditDrawer={() => setAuditOpen(true)}
+                onOpenAutomationDrawer={() => setAutomationOpen(true)}
+                onAuditChanged={() => refreshKnowledgeState()}
+              />
+            )}
           </>
         )}
       </main>
@@ -2447,8 +2651,9 @@ export default function App() {
           chainValid={chainValid}
           spaceState={activeSpace}
           identity={identity}
+          onAuditChanged={() => void refreshKnowledgeState()}
           onClose={() => setPccReportOpen(false)}
-          onNotify={(msg) => showNotice(msg)}
+          onNotify={showNotice}
         />
       )}
 

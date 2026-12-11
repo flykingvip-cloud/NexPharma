@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Download, FileText, Lock, ShieldCheck, X } from 'lucide-react';
 import type {
   AssayImportBatch,
@@ -9,7 +9,9 @@ import type {
   ReviewAnnotation,
   RiskVerificationRecord,
   TppProfile,
+  TranslationalIndDossier,
 } from '../types/discovery';
+import { IndTranslationalPanel } from './IndTranslationalPanel';
 import type {
   HashChainedAuditEvent,
   KnowledgeAssetHit,
@@ -41,8 +43,9 @@ interface PccReportModalProps {
   chainValid: boolean;
   spaceState: PipelineSpaceState | null;
   identity: OpenBotIdentity;
+  onAuditChanged?: () => void;
   onClose: () => void;
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, tone?: 'default' | 'error') => void;
 }
 
 function escapeHtml(input: string): string {
@@ -68,9 +71,12 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
   chainValid,
   spaceState,
   identity,
+  onAuditChanged,
   onClose,
   onNotify,
 }) => {
+  const [activeTab, setActiveTab] = useState<'pcc' | 'ind'>('pcc');
+  const [indDossier, setIndDossier] = useState<TranslationalIndDossier | null>(null);
   const tppEval = useMemo(
     () => evaluateTppCompliance(molecule, tppProfile),
     [molecule, tppProfile],
@@ -219,6 +225,23 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
       ...molAnnotations.map(
         (ann) => `- [${ann.tag}] ${ann.author} (${ann.role}, ${ann.timestamp})：${ann.content}`,
       ),
+      ...(indDossier
+        ? [
+            ``,
+            `## 6. 临床前转化 PK/PD 外推与 ICH M4 IND CTD 模块就绪度`,
+            ``,
+            `- **IND CTD 综合就绪度**：**${indDossier.indReadinessScore} / 100** · CMC 放大评级：${indDossier.cmcScalabilityGrade}`,
+            `- **FIH 首次人体剂量推算**：起始剂量 ${indDossier.projectedFihStartDoseMg} → 有效剂量 ${indDossier.projectedEfficaciousDoseMg} · 治疗窗 TI=${indDossier.therapeuticIndexFold}x`,
+            `- **给药与生物标志物策略**：${indDossier.dosingRegimenSummary}；${indDossier.biomarkerEnrichmentNote}`,
+            ``,
+            `| CTD 模块 | 规范引用 | 就绪度 | 状态 | 待补缺口数 |`,
+            `| --- | --- | --- | --- | --- |`,
+            ...indDossier.modules.map(
+              (m) =>
+                `| ${m.title} | ${m.regulatoryRef} | ${m.readinessPct}% | ${m.status} | ${m.openGaps.length} |`,
+            ),
+          ]
+        : []),
     ];
     return lines.join('\n');
   };
@@ -372,8 +395,62 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
           </button>
         </div>
 
+        {/* Tab Switcher */}
+        <div className="px-6 py-2.5 border-b border-slate-200 bg-white flex items-center justify-between gap-3">
+          <div
+            className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-md"
+            role="tablist"
+            aria-label="PCC 与 IND CTD 评审页签"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'pcc'}
+              onClick={() => setActiveTab('pcc')}
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                activeTab === 'pcc'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              PCC 候选物核心证据与 TPP 评审
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ind'}
+              onClick={() => setActiveTab('ind')}
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                activeTab === 'ind'
+                  ? 'bg-white text-sky-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              临床前转化 PK/PD 与 IND CTD 模块核查
+            </button>
+          </div>
+          {indDossier && (
+            <span className="text-[11px] font-mono text-sky-800 whitespace-nowrap">
+              IND 就绪度 {indDossier.indReadinessScore}/100 · TI {indDossier.therapeuticIndexFold}x
+            </span>
+          )}
+        </div>
+
         {/* Report Preview Content */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5 text-xs">
+          {activeTab === 'ind' ? (
+            <IndTranslationalPanel
+              project={project}
+              molecule={molecule}
+              identity={identity}
+              isQaReadOnly={Boolean(identity.readOnlyQa || identity.role === 'QA 合规官')}
+              isFrozen={Boolean(spaceState?.frozen)}
+              onDossierLoaded={setIndDossier}
+              onSignedOff={() => onAuditChanged?.()}
+              onNotify={onNotify}
+            />
+          ) : (
+          <>
           {/* Executive Summary Strip */}
           <div className="p-4 rounded-lg border border-slate-200 bg-slate-50/70 grid grid-cols-2 sm:grid-cols-4 gap-4">
             <div>
@@ -633,6 +710,8 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
               </div>
             )}
           </section>
+          </>
+          )}
         </div>
 
         {/* Footer Actions */}
