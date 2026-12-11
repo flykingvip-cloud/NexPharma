@@ -152,6 +152,17 @@ export const IpCompetitivePanel: React.FC<IpCompetitivePanelProps> = ({
 
   return (
     <div className="space-y-6 text-xs">
+      {/* FTO Provenance & Human Legal Review Disclosure */}
+      <div className="px-4 py-3 rounded-lg border border-amber-200 bg-amber-50/80 text-xs text-amber-950 flex items-start gap-2.5">
+        <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+        <div className="leading-relaxed">
+          <strong className="font-semibold">FTO 法务边界与数据出处声明：</strong>
+          未配置外部商业专利检索引擎（PATENT_FTO_API_URL）时，一键检索结果标记为
+          <span className="font-mono font-semibold mx-1">simulated (本地骨架初筛模拟器)</span>
+          ，系统<strong>绝不自动签发 FTO 放行结论</strong>；所有正式 FTO 放行均须由专利律师人工核查并手动提交规避签核意见。
+        </div>
+      </div>
+
       {/* Top Header & Real-time Candidate FTO Screening Controls */}
       <section className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
@@ -317,9 +328,21 @@ export const IpCompetitivePanel: React.FC<IpCompetitivePanelProps> = ({
                         {pat.jurisdiction} · 届满 {pat.expiryYear}
                       </span>
                     </div>
-                    <span className={`font-mono text-[11px] ${riskMeta.cls}`}>
-                      {riskMeta.label}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {pat.provenance === 'simulated' && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                          本地初筛模拟 (simulated)
+                        </span>
+                      )}
+                      {pat.requiresHumanLegalSignoff && !pat.mitigated && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-medium">
+                          须专利律师人工签核
+                        </span>
+                      )}
+                      <span className={`font-mono text-[11px] ${riskMeta.cls}`}>
+                        {riskMeta.label}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="font-medium text-slate-900 text-[13px]">{pat.title}</div>

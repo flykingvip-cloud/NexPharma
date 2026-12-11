@@ -212,9 +212,17 @@ export const PccReportModal: React.FC<PccReportModalProps> = ({
         ? `**21 CFR Part 11 双人电子签核记录**：\n${molSignatures
             .map(
               (s) =>
-                `- \`${s.id}\` [${s.status === 'dual_approved' ? '双人复核批准' : '待二审复核'}] 一审：${s.signerActor} (${s.signerRole}, ${s.timestamp}, sha256:${s.signatureHash.slice(0, 12)}…)${
+                `- \`${s.id}\` [${s.status === 'dual_approved' ? '双人复核批准' : '待二审复核'}] 一审：${s.signerActor} (${s.signerRole}, ${s.timestamp}, ${
+                  s.signatureHash.startsWith('preview-id:')
+                    ? s.signatureHash
+                    : `${s.digestType === 'hmac_sha256' ? 'hmac-sha256:' : 'sha256:'}${s.signatureHash.slice(0, 12)}…`
+                })${
                   s.coSignerActor
-                    ? ` → 二审：${s.coSignerActor} (${s.coSignerRole}, ${s.coSignedAt}, sha256:${s.coSignHash?.slice(0, 12)}…)`
+                    ? ` → 二审：${s.coSignerActor} (${s.coSignerRole}, ${s.coSignedAt}, ${
+                        s.coSignHash?.startsWith('preview-id:')
+                          ? s.coSignHash
+                          : `${s.digestType === 'hmac_sha256' ? 'hmac-sha256:' : 'sha256:'}${s.coSignHash?.slice(0, 12)}…`
+                      })`
                     : ''
                 }`,
             )

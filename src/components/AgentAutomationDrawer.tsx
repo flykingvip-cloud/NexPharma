@@ -572,12 +572,23 @@ export const AgentAutomationDrawer: React.FC<AgentAutomationDrawerProps> = ({
                 ) : (
                   ai4sJobs.map((job) => (
                     <div key={job.jobId} className="p-4 space-y-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 font-mono">
                           <span className="font-semibold text-sky-800">{job.engineName}</span>
                           <span className="text-slate-400">·</span>
                           <span className="text-slate-700">{job.jobId}</span>
                           <span className="text-slate-400">({job.modelVersion})</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold border ${
+                              job.executionMode === 'live_ai4s_gateway'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {job.executionMode === 'live_ai4s_gateway'
+                              ? '远端 GPU 实算 (predicted)'
+                              : '本地描述符估算核 (simulated · 非实算)'}
+                          </span>
                         </div>
                         <span className="font-mono text-[11px] text-emerald-700 font-semibold tabular-nums">
                           {job.status === 'completed' ? '已完成' : '失败'} · {job.durationMs}ms

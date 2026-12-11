@@ -337,6 +337,12 @@ export class Phase3EngineStore {
       ).toFixed(2),
     );
 
+    const liveLimsConnected = Boolean(process.env.AUTOLAB_LIMS_URL?.trim());
+    const executionMode: AutoLabRun['executionMode'] = liveLimsConnected
+      ? 'live_lims_workcell'
+      : 'local_sandbox_sim';
+    const provenance: AutoLabRun['provenance'] = liveLimsConnected ? 'measured' : 'simulated';
+
     const run: AutoLabRun = {
       runId,
       projectId: params.projectId,
@@ -354,9 +360,13 @@ export class Phase3EngineStore {
       wellResults,
       ingestedToDatasetId: null,
       ingestedAt: null,
+      executionMode,
+      provenance,
       createdAt: nowIso(),
       createdBy: params.createdBy,
-      summary: `${meta.label}已完成 ${selected.length} 个候选分子（${selected.length * 8} 孔梯度复孔）执行，板间 Z'=${plateZPrime}，质控通过 ${passedCount}/${selected.length}，待一键回流至 Tier-1 金标准数据集与 DMTA 模型。`,
+      summary: liveLimsConnected
+        ? `${meta.label}已完成 ${selected.length} 个候选分子（${selected.length * 8} 孔梯度复孔）实测执行，板间 Z'=${plateZPrime}，质控通过 ${passedCount}/${selected.length}。`
+        : `[本地沙箱演练模拟 · 非真实湿实验] ${meta.label}模拟生成 ${selected.length} 个候选分子演练数据（Z'=${plateZPrime}，${passedCount}/${selected.length} 通过阈值），严禁直接用于正式 IND 申报。`,
     };
 
     this.state.autoLabRuns.unshift(run);
@@ -552,21 +562,48 @@ export class Phase3EngineStore {
       ),
     );
 
+    const simulatedMetricCount = molecule.dryWetMetrics.filter(
+      (m) => m.wetMeasured !== null && m.wetProvenance === 'simulated',
+    ).length;
+    const isSimulatedIc50 = molecule.ic50WetProvenance === 'simulated';
+    const hasSimulatedAutoRun = linkedAutoRuns.some((r) => r.provenance === 'simulated');
+    const simulatedDataCount =
+      simulatedMetricCount + (isSimulatedIc50 ? 1 : 0) + (hasSimulatedAutoRun ? 1 : 0);
+
+    const indBlockReasons: string[] = [];
+    if (isSimulatedIc50 || simulatedMetricCount > 0) {
+      indBlockReasons.push(
+        `检测到 ${Math.max(1, simulatedMetricCount)} 项核心湿实验指标来自本地沙箱演练模拟 (provenance=simulated)，不得直接进入正式 IND CTD 申报卷宗，须导入真实 CRO/LIMS 实测数据。`,
+      );
+    }
+    if (molecule.ic50WetNm === null) {
+      indBlockReasons.push('尚无实测湿实验 IC50 数据（当前仅含 AI4S 预测值），无法锁定 FIH 起始剂量。');
+    }
+    const indSubmissionBlocked = indBlockReasons.length > 0;
+    const ic50ProvenanceLabel =
+      molecule.ic50WetNm === null
+        ? 'AI4S 预测值 (predicted)'
+        : isSimulatedIc50
+          ? '沙箱演练模拟值 (simulated · 不可申报)'
+          : '湿实验实测确认 (measured)';
+
     const modules: IndCtdModuleItem[] = [
       {
         moduleCode: 'M2.4_Nonclinical_Overview',
         title: 'Module 2.4 · 非临床综述与 FIH 剂量外推',
-        regulatoryRef: 'ICH M4S(R2) · Section 2.4',
-        readinessPct: m24Pct,
-        status: computeStatus(m24Pct, m24Signoff),
+        regulatoryRef: 'ICH M4S(R2) · Section 2.4（启发式外推估算）',
+        readinessPct: isSimulatedIc50 ? Math.min(62, m24Pct) : m24Pct,
+        status: isSimulatedIc50 ? 'gap_detected' : computeStatus(m24Pct, m24Signoff),
         evidenceCount: wetCompletedCount + 2,
         ownerRole: '项目负责人 / 药理转化',
         keyFindings: [
-          `靶点 ${project.target} · 有效浓度 IC50=${effectiveIc50} nM（${molecule.ic50WetNm !== null ? '湿实验实测确认' : 'AI4S 预测值'}）`,
-          `基于异速缩放与 MABEL 原则推算治疗窗 TI=${therapeuticIndexFold}x，${dosingRegimenSummary}`,
+          `靶点 ${project.target} · 有效浓度 IC50=${effectiveIc50} nM（${ic50ProvenanceLabel}）`,
+          `[启发式转化估算 · 非正式 MABEL 计算] 预估治疗窗 TI=${therapeuticIndexFold}x，${dosingRegimenSummary}（正式申报前须补充体外受体占有率与多物种 PK 实测数据）`,
         ],
         openGaps: [
-          ...(molecule.ic50WetNm === null ? ['需先完成首轮湿实验 IC50 确认以锁定 MABEL 起始剂量'] : []),
+          ...(isSimulatedIc50 ? ['当前 IC50 为沙箱演练模拟数据 (simulated)，已硬性阻断 IND 申报签核，请导入真实 CRO/LIMS 实测数据'] : []),
+          ...(molecule.ic50WetNm === null ? ['需先完成首轮湿实验 IC50 确认以锁定起始剂量'] : []),
+          '尚缺体外受体占有率（RO）与双种属 GLP PK 实测数据，当前 FIH 剂量为启发式估算占位',
           ...(therapeuticIndexFold < 10 ? ['治疗窗 < 10x，建议补充种属间代谢差异评估'] : []),
         ],
         latestSignoff: m24Signoff,
@@ -575,17 +612,18 @@ export class Phase3EngineStore {
         moduleCode: 'M2.6_Pharmacology_PK_Tox',
         title: 'Module 2.6 · 药理、药代与毒理书面及列表摘要',
         regulatoryRef: 'ICH M4S(R2) · Section 2.6.1–2.6.7',
-        readinessPct: m26Pct,
-        status: computeStatus(m26Pct, m26Signoff),
+        readinessPct: simulatedMetricCount > 0 ? Math.min(60, m26Pct) : m26Pct,
+        status: simulatedMetricCount > 0 ? 'gap_detected' : computeStatus(m26Pct, m26Signoff),
         evidenceCount: molecule.admetTable.length + linkedAutoRuns.length,
         ownerRole: '药理 / 毒理 / DMPK',
         keyFindings: [
-          `干湿对照已完成 ${wetCompletedCount}/${molecule.dryWetMetrics.length} 项核心药效/ADME 实测校核`,
+          `干湿对照已录入 ${wetCompletedCount}/${molecule.dryWetMetrics.length} 项（其中模拟演练 ${simulatedMetricCount} 项，实测 ${Math.max(0, wetCompletedCount - simulatedMetricCount)} 项）`,
           `安全药理与毒理谱共 ${molecule.admetTable.length} 项指标，当前预警项 ${admetWarnOrFail} 项（安全性评分 ${safetyScore}）`,
         ],
         openGaps: [
+          ...(simulatedMetricCount > 0 ? [`存在 ${simulatedMetricCount} 项模拟演练回流指标 (simulated)，IND 正式放行前须替换为实测 GLP/CRO 数据`] : []),
           ...(admetWarnOrFail > 0 ? [`存在 ${admetWarnOrFail} 项 ADMET/毒理边界预警，需补充 14 天探索性重复给药毒理预实验`] : []),
-          ...(wetCompletedCount < molecule.dryWetMetrics.length ? ['仍有待回流湿实验指标，可通过自主实验室闭环补齐'] : []),
+          ...(wetCompletedCount < molecule.dryWetMetrics.length ? ['仍有待回流湿实验指标，请通过 CRO 或真实 LIMS 实测补齐'] : []),
         ],
         latestSignoff: m26Signoff,
       },
@@ -621,7 +659,7 @@ export class Phase3EngineStore {
         ownerRole: 'QA 合规官 / 注册法规',
         keyFindings: [
           `已采集电子签核记录 ${molSigs.length} 条（其中 QA 双人复核通过 ${dualApprovedSigs} 条）`,
-          `KnowledgeOS 不可篡改 SHA-256 审计链已存证 ${auditEventCount} 条全生命周期研发决策事件`,
+          `KnowledgeOS 不可篡改 HMAC-SHA256 审计链已存证 ${auditEventCount} 条全生命周期研发决策事件`,
         ],
         openGaps: [
           ...(dualApprovedSigs === 0 ? ['尚未完成 QA 双人复核签章，申报锁库前需由 QA 合规官执行二审复核'] : []),
@@ -648,6 +686,10 @@ export class Phase3EngineStore {
       biomarkerEnrichmentNote: `${project.indication} · 建议采用靶点表达/突变分层与外周血药效标志物伴随入组，加速 Phase Ia 剂量爬坡。`,
       cmcScalabilityGrade,
       indReadinessScore,
+      pkProvenance: 'simulated',
+      indSubmissionBlocked,
+      indBlockReasons,
+      simulatedDataCount,
       modules,
       signoffs: molSignoffs,
       updatedAt: nowIso(),

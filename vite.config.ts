@@ -33,6 +33,49 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules')) {
+              if (id.includes('react') || id.includes('react-dom')) return 'vendor-react';
+              if (id.includes('lucide-react')) return 'vendor-icons';
+              if (id.includes('motion')) return 'vendor-motion';
+              return 'vendor-misc';
+            }
+            if (
+              id.includes('IndTranslationalPanel') ||
+              id.includes('ClinicalTrialSimulatorPanel') ||
+              id.includes('IpCompetitivePanel') ||
+              id.includes('AutoLabOrchestratorPanel') ||
+              id.includes('ModelRegistryPanel') ||
+              id.includes('DatasetBiasCenter') ||
+              id.includes('TargetScoutingPanel')
+            ) {
+              return 'chunk-scientific-engines';
+            }
+            if (
+              id.includes('DigitalWorkerCommandCenter') ||
+              id.includes('OpenBotDigitalWorkerCatalog') ||
+              id.includes('CroCommGovernancePanel') ||
+              id.includes('ArchitectureBlueprint') ||
+              id.includes('ExecutiveRoiPanel')
+            ) {
+              return 'chunk-governance-ops';
+            }
+            if (
+              id.includes('MoleculeEvidence') ||
+              id.includes('Pocket3DCanvas') ||
+              id.includes('PccReportModal') ||
+              id.includes('ResearchCopilotDrawer')
+            ) {
+              return 'chunk-evidence-workbench';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

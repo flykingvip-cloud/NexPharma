@@ -51,6 +51,8 @@ export interface StageConfig {
   blockerNote?: string;
 }
 
+export type DataProvenance = 'measured' | 'predicted' | 'simulated';
+
 export interface MetricWithCI {
   label: string;
   key: string;
@@ -59,6 +61,7 @@ export interface MetricWithCI {
   ciLow: number;
   ciHigh: number;
   wetMeasured: number | null;
+  wetProvenance?: DataProvenance;
   targetThreshold: string;
   higherIsBetter: boolean;
   scale: 'log' | 'linear';
@@ -159,6 +162,7 @@ export interface MoleculeCandidate {
   scoreUncertainty: number; // ± points
   ic50PredNm: number;
   ic50WetNm: number | null;
+  ic50WetProvenance?: DataProvenance;
   saScore: number; // 1 (easy) - 10 (hard)
   feasibilityPct: number;
   admetLights: {
@@ -304,12 +308,16 @@ export interface ElectronicSignatureRecord {
   moleculeId: string;
   actionType: 'pcc_lock' | 'negative_archive' | 'risk_waiver';
   meaning: '发起审定' | '质量复核批准' | '淘汰归档确认';
+  signerSubjectId?: string;
   signerActor: string;
   signerRole: string;
   rationale: string;
   timestamp: string;
   signatureHash: string;
+  digestType?: 'hmac_sha256' | 'sha256' | 'client_preview';
+  reauthenticated?: boolean;
   status: 'pending_cosign' | 'dual_approved';
+  coSignerSubjectId?: string;
   coSignerActor?: string;
   coSignerRole?: string;
   coSignedAt?: string;
@@ -582,6 +590,8 @@ export interface AutoLabRun {
   wellResults: AutoLabWellResult[];
   ingestedToDatasetId: string | null;
   ingestedAt: string | null;
+  executionMode?: 'live_lims_workcell' | 'local_sandbox_sim';
+  provenance?: DataProvenance;
   createdAt: string;
   createdBy: string;
   summary: string;
@@ -635,6 +645,10 @@ export interface TranslationalIndDossier {
   biomarkerEnrichmentNote: string;
   cmcScalabilityGrade: 'A (可放大)' | 'B (需工艺微调)' | 'C (存在放大瓶颈)';
   indReadinessScore: number; // 0-100
+  pkProvenance?: DataProvenance;
+  indSubmissionBlocked?: boolean;
+  indBlockReasons?: string[];
+  simulatedDataCount?: number;
   modules: IndCtdModuleItem[];
   signoffs: IndDossierSignoff[];
   updatedAt: string;
@@ -712,6 +726,8 @@ export interface PatentFtoRecord {
   mitigatedBy: string | null;
   mitigatedAt: string | null;
   screenedMoleculeId: string | null;
+  provenance?: DataProvenance;
+  requiresHumanLegalSignoff?: boolean;
   updatedAt: string;
   sha256: string;
 }
@@ -766,6 +782,8 @@ export interface ClinicalProtocolSimulation {
   frozen: boolean;
   frozenBy: string | null;
   frozenAt: string | null;
+  provenance?: DataProvenance;
+  methodologyNote?: string;
   sha256: string;
 }
 

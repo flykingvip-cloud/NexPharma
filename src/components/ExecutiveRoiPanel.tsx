@@ -158,6 +158,11 @@ export const ExecutiveRoiPanel: React.FC<ExecutiveRoiPanelProps> = ({
             </div>
           ) : (
             <>
+              <div className="px-3 py-2 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600">
+                <strong className="text-slate-800">核算口径说明（模型估算基准）：</strong>
+                下述周期压缩与成本节约基于行业参考假设（每轮 DMTA 基准提速与单分子合成前拦截成本）推算，供研发管理效能对比参考，不替代企业财务实账核算。
+              </div>
+
               {/* 5 Calibrated Scientific KPI Cells */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                 <div className="p-4 bg-slate-50/70 border border-slate-200 rounded-md">

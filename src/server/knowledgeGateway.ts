@@ -8,6 +8,7 @@ import { computeDryWetDeviation } from '../utils/discoveryLogic.ts';
 import { buildProposalReviewFormDocument } from './knowledgeAssetTemplates.ts';
 import { delegationPolicyStore } from './delegationPolicyStore.ts';
 import { croCommGovernanceStore } from './croCommGovernanceStore.ts';
+import { deriveCanonicalSubjectId, isSamePersonForFourEyes } from './authSession.ts';
 
 export type GatewayMode = 'simulation' | 'live';
 export type ActorType = 'HUMAN' | 'HUMAN_CONFIRMED_AGENT' | 'SYSTEM';
@@ -196,6 +197,7 @@ export interface Ai4sComputeJob {
   moleculeIds: string[];
   status: 'completed' | 'failed';
   executionMode: 'live_ai4s_gateway' | 'local_scientific_kernel';
+  provenance?: 'predicted' | 'simulated';
   requestedBy: string;
   requestedByBotId?: string;
   durationMs: number;
@@ -243,7 +245,16 @@ export interface KnowledgeAssetRecord {
   smilesRedacted?: boolean;
 }
 
+export interface AuditChainAnchor {
+  headSeq: number;
+  headEventId: string;
+  headHash: string;
+  anchorMac: string;
+  updatedAt: string;
+}
+
 export interface HashChainedAuditEvent {
+  seq?: number;
   eventId: string;
   spaceId: string;
   projectId: string;
@@ -280,6 +291,7 @@ export interface HashChainedAuditEvent {
   timestamp: string;
   prevHash: string;
   entryHash: string;
+  hashAlgorithm?: 'hmac-sha256';
   v21Trace: {
     tenant_id: string;
     space_id: string;
@@ -329,8 +341,27 @@ export function redactSensitiveSmiles(
   return { redactedText: out, hadSensitiveSmiles };
 }
 
+const FALLBACK_AUDIT_HMAC_KEY = crypto.randomBytes(32).toString('hex');
+
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function hmacSha256Hex(key: string, input: string): string {
+  return crypto.createHmac('sha256', key).update(input, 'utf8').digest('hex');
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
 }
 
 function formatNow(): string {
@@ -344,6 +375,7 @@ export class KnowledgeGateway {
   private tenantId: string;
   private liveBaseUrl: string | null;
   private hmacSecret: string | null;
+  private auditHmacKey: string;
   private croBotWebhookUrl: string | null;
   private croBotId: string;
   private eventWebhookUrl: string | null;
@@ -352,6 +384,7 @@ export class KnowledgeGateway {
   private spaces: Map<string, PipelineSpaceState> = new Map();
   private assets: KnowledgeAssetRecord[] = [];
   private auditChain: HashChainedAuditEvent[] = [];
+  private auditAnchor: AuditChainAnchor | null = null;
   private outbox: OutboxItem[] = [];
   private croHandoffs: OpenBotCroHandoff[] = [];
   private domainEvents: NexPharmaDomainEvent[] = [];
@@ -360,6 +393,7 @@ export class KnowledgeGateway {
 
   constructor(
     storagePath: string | null = path.resolve(process.cwd(), '.bionexus-data', 'knowledge-store.json'),
+    auditHmacSecretOverride?: string,
   ) {
     this.storagePath = storagePath;
     this.tenantId = process.env.KNOWLEDGE_SDK_TENANT_ID?.trim() || 'pharma-demo-tenant';
@@ -368,6 +402,11 @@ export class KnowledgeGateway {
       this.mode = 'live';
     }
     this.hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || null;
+    this.auditHmacKey =
+      auditHmacSecretOverride?.trim() ||
+      process.env.KNOWLEDGE_AUDIT_HMAC_SECRET?.trim() ||
+      this.hmacSecret ||
+      FALLBACK_AUDIT_HMAC_KEY;
     this.croBotWebhookUrl = this.sanitizeBaseUrl(process.env.OPENBOT_CRO_BOT_WEBHOOK_URL);
     this.croBotId = process.env.OPENBOT_CRO_BOT_ID?.trim() || 'openbot-cro-coordinator';
     this.eventWebhookUrl = this.sanitizeBaseUrl(process.env.OPENBOT_EVENT_WEBHOOK_URL);
@@ -376,6 +415,46 @@ export class KnowledgeGateway {
       this.seedInitialState();
       this.persistToDisk();
     }
+  }
+
+  private getAnchorSealPath(): string | null {
+    return this.storagePath ? `${this.storagePath}.anchor.json` : null;
+  }
+
+  private computeAuditEntryHash(entry: Omit<HashChainedAuditEvent, 'entryHash' | 'hashAlgorithm'>): string {
+    const canonical = stableStringify({
+      seq: entry.seq ?? 0,
+      prevHash: entry.prevHash,
+      eventId: entry.eventId,
+      spaceId: entry.spaceId,
+      projectId: entry.projectId,
+      actor: entry.actor,
+      role: entry.role,
+      eventType: entry.eventType,
+      httpStatus: entry.httpStatus,
+      targetId: entry.targetId,
+      summary: entry.summary,
+      snapshotRef: entry.snapshotRef,
+      timestamp: entry.timestamp,
+      v21Trace: entry.v21Trace,
+    });
+    return hmacSha256Hex(this.auditHmacKey, canonical);
+  }
+
+  private buildAnchorForHead(head: HashChainedAuditEvent): AuditChainAnchor {
+    const headSeq = head.seq ?? this.auditChain.length;
+    const updatedAt = head.timestamp;
+    const anchorMac = hmacSha256Hex(
+      this.auditHmacKey,
+      `ANCHOR|${headSeq}|${head.eventId}|${head.entryHash}|${updatedAt}`,
+    );
+    return {
+      headSeq,
+      headEventId: head.eventId,
+      headHash: head.entryHash,
+      anchorMac,
+      updatedAt,
+    };
   }
 
   private loadFromDisk(): boolean {
@@ -387,6 +466,7 @@ export class KnowledgeGateway {
         spaces?: PipelineSpaceState[];
         assets?: KnowledgeAssetRecord[];
         auditChain?: HashChainedAuditEvent[];
+        auditAnchor?: AuditChainAnchor | null;
         outbox?: OutboxItem[];
         croHandoffs?: OpenBotCroHandoff[];
         domainEvents?: NexPharmaDomainEvent[];
@@ -402,6 +482,7 @@ export class KnowledgeGateway {
         this.spaces = new Map(parsed.spaces.map((s) => [s.spaceId, s]));
         this.assets = parsed.assets;
         this.auditChain = parsed.auditChain;
+        this.auditAnchor = parsed.auditAnchor ?? null;
         this.outbox = Array.isArray(parsed.outbox) ? parsed.outbox : [];
         this.croHandoffs = Array.isArray(parsed.croHandoffs) && parsed.croHandoffs.length > 0
           ? parsed.croHandoffs
@@ -428,11 +509,13 @@ export class KnowledgeGateway {
     if (!this.storagePath) return;
     const dir = path.dirname(this.storagePath);
     fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${this.storagePath}.tmp`;
+    const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const tmpPath = `${this.storagePath}.${suffix}`;
     const payload = {
       spaces: Array.from(this.spaces.values()),
       assets: this.assets,
       auditChain: this.auditChain,
+      auditAnchor: this.auditAnchor,
       outbox: this.outbox,
       croHandoffs: this.croHandoffs,
       domainEvents: this.domainEvents,
@@ -441,12 +524,21 @@ export class KnowledgeGateway {
     };
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tmpPath, this.storagePath);
+
+    // Mirror signed tail anchor into an independent seal file to detect silent truncation
+    const anchorPath = this.getAnchorSealPath();
+    if (anchorPath && this.auditAnchor) {
+      const anchorTmp = `${anchorPath}.${suffix}`;
+      fs.writeFileSync(anchorTmp, JSON.stringify(this.auditAnchor, null, 2), 'utf8');
+      fs.renameSync(anchorTmp, anchorPath);
+    }
   }
 
   public resetToSeed(): void {
     this.spaces.clear();
     this.assets = [];
     this.auditChain = [];
+    this.auditAnchor = null;
     this.outbox = [];
     this.croHandoffs = [];
     this.domainEvents = [];
@@ -529,6 +621,7 @@ export class KnowledgeGateway {
   }): HashChainedAuditEvent {
     const prevHash =
       this.auditChain.length > 0 ? this.auditChain[0].entryHash : '0'.repeat(64);
+    const seq = this.auditChain.length + 1;
     const timestamp = formatNow();
     const eventId = `EVT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const requestId = `req_${crypto.randomBytes(4).toString('hex')}`;
@@ -545,19 +638,31 @@ export class KnowledgeGateway {
           ? 'SYSTEM'
           : 'HUMAN');
     const resolvedAgent = params.agent || 'nexpharma-workbench';
-    const canonicalPayload = [
-      prevHash,
-      eventId,
-      params.spaceId,
-      params.eventType,
-      params.httpStatus,
-      params.targetId,
-      params.summary,
-      timestamp,
-    ].join('|');
-    const entryHash = sha256Hex(canonicalPayload);
+    const v21Trace: HashChainedAuditEvent['v21Trace'] = {
+      tenant_id: this.tenantId,
+      space_id: params.spaceId,
+      pipeline_code: pipelineCode,
+      ...(params.candidateId ? { candidate_id: params.candidateId } : {}),
+      snap_id: params.snapshotRef.split(' · ')[0] || params.snapshotRef,
+      kb_snapshot_version: `kb-v7.${this.assets.length}`,
+      ...(params.modelVersion ? { model_version: params.modelVersion } : {}),
+      trace_id: traceId,
+      actor: params.actor,
+      actor_type: resolvedActorType,
+      agent: resolvedAgent,
+      agent_id: params.agentId || resolvedAgent,
+      ...(params.signatureMeaning ? { signature_meaning: params.signatureMeaning } : {}),
+      purpose: params.purpose || 'pharma_rd_governance',
+      request_id: requestId,
+      policy_decision: params.policyDecision || 'ALLOW',
+      ...(isSecurityDeny ? { security_event_schema: 'ks_v7_security_event' as const } : {}),
+      ...(typeof params.redacted === 'boolean' ? { redacted: params.redacted } : {}),
+      ...(params.citationIds ? { citation_ids: params.citationIds } : {}),
+      ...(params.copilotEngine ? { copilot_engine: params.copilotEngine } : {}),
+    };
 
-    const entry: HashChainedAuditEvent = {
+    const unsignedEntry: Omit<HashChainedAuditEvent, 'entryHash' | 'hashAlgorithm'> = {
+      seq,
       eventId,
       spaceId: params.spaceId,
       projectId: params.projectId,
@@ -570,31 +675,17 @@ export class KnowledgeGateway {
       snapshotRef: params.snapshotRef,
       timestamp,
       prevHash,
+      v21Trace,
+    };
+    const entryHash = this.computeAuditEntryHash(unsignedEntry);
+
+    const entry: HashChainedAuditEvent = {
+      ...unsignedEntry,
       entryHash,
-      v21Trace: {
-        tenant_id: this.tenantId,
-        space_id: params.spaceId,
-        pipeline_code: pipelineCode,
-        ...(params.candidateId ? { candidate_id: params.candidateId } : {}),
-        snap_id: params.snapshotRef.split(' · ')[0] || params.snapshotRef,
-        kb_snapshot_version: `kb-v7.${this.assets.length}`,
-        ...(params.modelVersion ? { model_version: params.modelVersion } : {}),
-        trace_id: traceId,
-        actor: params.actor,
-        actor_type: resolvedActorType,
-        agent: resolvedAgent,
-        agent_id: params.agentId || resolvedAgent,
-        ...(params.signatureMeaning ? { signature_meaning: params.signatureMeaning } : {}),
-        purpose: params.purpose || 'pharma_rd_governance',
-        request_id: requestId,
-        policy_decision: params.policyDecision || 'ALLOW',
-        ...(isSecurityDeny ? { security_event_schema: 'ks_v7_security_event' as const } : {}),
-        ...(typeof params.redacted === 'boolean' ? { redacted: params.redacted } : {}),
-        ...(params.citationIds ? { citation_ids: params.citationIds } : {}),
-        ...(params.copilotEngine ? { copilot_engine: params.copilotEngine } : {}),
-      },
+      hashAlgorithm: 'hmac-sha256',
     };
     this.auditChain.unshift(entry);
+    this.auditAnchor = this.buildAnchorForHead(entry);
     this.persistToDisk();
     return entry;
   }
@@ -3013,6 +3104,7 @@ export class KnowledgeGateway {
     role: string;
     requestedByBotId?: string;
     traceId?: string;
+    molecules?: MoleculeCandidate[];
   }): Promise<{ status: number; body: Record<string, unknown> }> {
     const space = this.getSpaceByProjectOrSpaceId(params.projectId);
     if (!space) {
@@ -3048,49 +3140,126 @@ export class KnowledgeGateway {
     const now = formatNow();
     const traceId = params.traceId?.trim() || `trc_${crypto.randomBytes(6).toString('hex')}`;
     const jobId = `AI4S-2026-${String(this.ai4sJobs.length + 11).padStart(3, '0')}`;
+
+    // Resolve actual molecular structures so local kernel never returns identical hardcoded constants across molecules
+    const availableMolecules: MoleculeCandidate[] =
+      (params as { molecules?: MoleculeCandidate[] }).molecules &&
+      Array.isArray((params as { molecules?: MoleculeCandidate[] }).molecules)
+        ? ((params as { molecules?: MoleculeCandidate[] }).molecules as MoleculeCandidate[])
+        : INITIAL_MOLECULES;
+    const molById = new Map(availableMolecules.map((m) => [m.id, m]));
+    const resolvedMols: MoleculeCandidate[] = [];
+    const missingIds: string[] = [];
+    for (const id of params.moleculeIds) {
+      const found = molById.get(id);
+      if (found) resolvedMols.push(found);
+      else missingIds.push(id);
+    }
+    if (
+      params.taskType !== 'active_learning_retrain' &&
+      params.moleculeIds.length > 0 &&
+      resolvedMols.length === 0
+    ) {
+      return {
+        status: 404,
+        body: {
+          error: 'MOLECULE_NOT_FOUND',
+          message: `未在管线中检索到目标分子（${missingIds.join(', ')}），已拒绝提交无效 AI4S 计算作业。`,
+        },
+      };
+    }
+
+    // Derive structure-dependent physicochemical descriptors from actual SMILES / sequence
+    const primaryMol = resolvedMols[0];
+    const smiles = primaryMol?.smilesOrSeq || params.moleculeIds.join(',');
+    const heavyChars = smiles.replace(/[^A-Za-z]/g, '').length;
+    const heteroCount = (smiles.match(/[NOSnos]/g) || []).length;
+    const halogenCount = (smiles.match(/F|Cl|Br|I/g) || []).length;
+    const ringDigits = (smiles.match(/[0-9]/g) || []).length;
+    const hasDeuterium = smiles.includes('[2H]') || smiles.includes('D');
+    const structDigest = parseInt(sha256Hex(`${space.projectId}:${smiles}`).slice(0, 6), 16);
+    const structFine = ((structDigest % 100) - 50) / 100; // -0.50 .. +0.49
+
+    const ic50Base = primaryMol ? (primaryMol.ic50WetNm ?? primaryMol.ic50PredNm) : 12;
+    const dockingScoreKcal = Number(
+      Math.max(
+        -13.6,
+        Math.min(-6.4, -7.8 - Math.log10(Math.max(0.2, 80 / Math.max(0.3, ic50Base))) * 1.45 - halogenCount * 0.14 + structFine * 0.45),
+      ).toFixed(2),
+    );
+    const rmsdAngstrom = Number(
+      Math.max(0.58, Math.min(2.35, 0.72 + Math.max(0, heavyChars - 24) * 0.014 + Math.abs(structFine) * 0.35)).toFixed(2),
+    );
+    const hbonds = Math.max(1, Math.min(6, Math.round(heteroCount / 3)));
+    const safetyBase = primaryMol?.radar?.safety ?? 76;
+    const hergIc50PredUm = Number(
+      Math.max(6.5, Math.min(68.0, 14 + (safetyBase - 55) * 0.85 - Math.max(0, ringDigits - 6) * 0.8 + structFine * 3.5)).toFixed(1),
+    );
+    const microsomalT12Min = Math.round(
+      Math.max(22, Math.min(180, 48 + (primaryMol?.radar?.metabolicStability ?? 74) * 0.75 + (hasDeuterium ? 24 : 0) + structFine * 14)),
+    );
+    const uncertaintyPct = Number(
+      Math.max(2.4, Math.min(18.5, (primaryMol?.scoreUncertainty ?? 4.2) * 1.35 + Math.abs(structFine) * 1.6)).toFixed(1),
+    );
+    const totalSteps = Math.max(3, Math.min(9, Math.round((primaryMol?.saScore ?? 3.6) * 1.25)));
+    const overallYieldPct = Number(
+      Math.max(14.0, Math.min(68.0, 66 - totalSteps * 6.4 + structFine * 4.2)).toFixed(1),
+    );
+    const avgQED = Number(
+      Math.max(0.38, Math.min(0.89, 0.86 - Math.max(0, heavyChars - 28) * 0.008 - halogenCount * 0.015 + structFine * 0.04)).toFixed(2),
+    );
+
     const engineMeta: Record<
       Ai4sModelTaskType,
       { engineName: string; modelVersion: string; metrics: Record<string, string | number>; summary: string }
     > = {
       molecular_docking_3d: {
-        engineName: 'NexDock-3D / FEP+ Scientific Engine',
-        modelVersion: 'v1.4',
-        metrics: { dockingScoreKcal: -11.8, switchIIHbonds: 3, rmsdAngstrom: 0.79 },
-        summary: `3D 口袋精细对接与 FEP 自由能微扰完成（${params.moleculeIds.join(', ')}）：最佳结合能 ΔG = -11.8 kcal/mol，构象 RMSD 0.79 Å。`,
+        engineName: 'NexDock-3D / Descriptor-Surrogate Kernel',
+        modelVersion: 'v1.4-local-sim',
+        metrics: { dockingScoreKcal, pocketHbonds: hbonds, rmsdAngstrom, smilesHeavyTokens: heavyChars },
+        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')}（SMILES 长度 ${smiles.length}）完成构效代理对接估算：ΔG ≈ ${dockingScoreKcal} kcal/mol，氢键 ${hbonds} 处，估算 RMSD ${rmsdAngstrom} Å。`,
       },
       admet_herg_predict: {
-        engineName: 'NexADMET-GNN Multi-Task Engine',
-        modelVersion: 'v1.4',
-        metrics: { hergIc50PredUm: 31.2, microsomalT12Min: 92, uncertaintyPct: 5.1 },
-        summary: `全谱 ADMET/hERG 多任务图神经网络推理完成（${params.moleculeIds.join(', ')}）：预测 hERG IC50 = 31.2 μM，微粒体 t1/2 = 92 min。`,
+        engineName: 'NexADMET Descriptor-Surrogate Kernel',
+        modelVersion: 'v1.4-local-sim',
+        metrics: { hergIc50PredUm, microsomalT12Min, uncertaintyPct, halogenCount },
+        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')} 完成 ADMET/hERG 代理估算：预测 hERG IC50 ≈ ${hergIc50PredUm} μM，微粒体 t1/2 ≈ ${microsomalT12Min} min（不确定度 ±${uncertaintyPct}%）。`,
       },
       retrosynthesis_plan: {
-        engineName: 'NexRetro-MCTS Route Planner',
-        modelVersion: 'v2.1',
-        metrics: { totalSteps: 5, overallYieldPct: 34.5, feasibleRoutes: 3 },
-        summary: `逆合成路线规划完成（${params.moleculeIds.join(', ')}）：检出 3 条可行路线，最优路线 5 步总收率 34.5%，全部原料现货可用。`,
+        engineName: 'NexRetro Route Heuristic Kernel',
+        modelVersion: 'v2.1-local-sim',
+        metrics: { totalSteps, overallYieldPct, feasibleRoutes: Math.max(1, 6 - Math.floor(totalSteps / 2)) },
+        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')} 完成逆合成复杂度评估：估算最优路线 ${totalSteps} 步、总收率 ≈ ${overallYieldPct}%（仅供参考，未连接真实逆合成求解器）。`,
       },
       active_learning_retrain: {
         engineName: 'NexAL-Bayesian Surrogate Retrainer',
-        modelVersion: 'v1.4',
-        metrics: { potencyRmseLog: 0.24, admetMae: 0.16, uncertaintyDropPct: 22 },
-        summary: `主动学习代理模型增量重训完成（${space.pipelineCode}）：发布 v1.4 快照，Potency RMSE 收敛至 0.24 log，高偏差分子不确定度下降 22%。`,
+        modelVersion: 'v1.4-local-sim',
+        metrics: {
+          potencyRmseLog: Number(Math.max(0.18, 0.34 - resolvedMols.length * 0.02 + Math.abs(structFine) * 0.04).toFixed(2)),
+          admetMae: Number(Math.max(0.11, 0.21 - resolvedMols.length * 0.015).toFixed(2)),
+          uncertaintyDropPct: Math.min(32, 14 + resolvedMols.length * 3),
+        },
+        summary: `[本地科学模拟核 · 非远端 GPU 实算] 主动学习代理模拟重训完成（${space.pipelineCode}，覆盖 ${resolvedMols.length || availableMolecules.length} 个候选分子）。`,
       },
       molecule_generation: {
         engineName: 'NexDiff-3D Structure-Based Generator',
-        modelVersion: 'v2.0',
-        metrics: { generatedCount: 120, tppPassedCount: 14, avgQED: 0.78 },
-        summary: `基于口袋约束的 3D 分子生成完成（种子 ${params.moleculeIds.join(', ')}）：生成 120 个衍生物，14 个通过管线 TPP 硬门控。`,
+        modelVersion: 'v2.0-local-sim',
+        metrics: { generatedCount: 80 + (structDigest % 60), tppPassedCount: 8 + (structDigest % 12), avgQED },
+        summary: `[本地科学模拟核 · 非远端 GPU 实算] 基于种子 ${params.moleculeIds.join(', ')} 完成结构衍生模拟，估算平均 QED ≈ ${avgQED}。`,
       },
     };
 
     const meta = engineMeta[params.taskType];
     let executionMode: Ai4sComputeJob['executionMode'] = 'local_scientific_kernel';
+    let provenance: 'predicted' | 'simulated' = 'simulated';
+    let engineName = meta.engineName;
+    let modelVersion = meta.modelVersion;
     let outputSummary = meta.summary;
     let metricsSummary = meta.metrics;
 
     if (this.ai4sGatewayUrl) {
       executionMode = 'live_ai4s_gateway';
+      provenance = 'predicted';
       try {
         const res = await fetch(`${this.ai4sGatewayUrl}/jobs`, {
           method: 'POST',
@@ -3103,6 +3272,7 @@ export class KnowledgeGateway {
             spaceId: space.spaceId,
             taskType: params.taskType,
             moleculeIds: params.moleculeIds,
+            smilesList: resolvedMols.map((m) => ({ id: m.id, smiles: m.smilesOrSeq })),
           }),
           signal: AbortSignal.timeout(5000),
         });
@@ -3110,6 +3280,8 @@ export class KnowledgeGateway {
           const liveData = (await res.json().catch(() => ({}))) as {
             summary?: string;
             metrics?: Record<string, string | number>;
+            engineName?: string;
+            modelVersion?: string;
           };
           if (typeof liveData.summary === 'string' && liveData.summary.trim()) {
             outputSummary = liveData.summary.trim();
@@ -3117,10 +3289,20 @@ export class KnowledgeGateway {
           if (liveData.metrics && typeof liveData.metrics === 'object') {
             metricsSummary = liveData.metrics;
           }
+          if (typeof liveData.engineName === 'string' && liveData.engineName.trim()) {
+            engineName = liveData.engineName.trim();
+          }
+          if (typeof liveData.modelVersion === 'string' && liveData.modelVersion.trim()) {
+            modelVersion = liveData.modelVersion.trim();
+          }
+        } else {
+          executionMode = 'local_scientific_kernel';
+          provenance = 'simulated';
         }
       } catch {
         // Fall back gracefully to local deterministic scientific kernel if external GPU gateway unreachable
         executionMode = 'local_scientific_kernel';
+        provenance = 'simulated';
       }
     }
 
@@ -3130,12 +3312,13 @@ export class KnowledgeGateway {
       projectId: space.projectId,
       pipelineCode: space.pipelineCode,
       taskType: params.taskType,
-      engineName: meta.engineName,
-      modelVersion: meta.modelVersion,
+      engineName,
+      modelVersion,
       snapshotId: `SNAP-${space.pipelineCode}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
       moleculeIds: params.moleculeIds,
       status: 'completed',
       executionMode,
+      provenance,
       requestedBy: params.requestedBy,
       requestedByBotId: params.requestedByBotId,
       durationMs: Math.max(120, Date.now() - startedAt + 340),
@@ -3157,7 +3340,7 @@ export class KnowledgeGateway {
       eventType: 'AI4S_JOB_SUBMITTED',
       httpStatus: 201,
       targetId: jobId,
-      summary: `AI4S 科学计算作业 ${jobId} (${meta.engineName} · ${meta.modelVersion}) 已完成：${outputSummary}`,
+      summary: `AI4S 作业 ${jobId} (${engineName} · ${modelVersion} · ${executionMode}/${provenance}) 已完成：${outputSummary}`,
       snapshotRef: `${job.snapshotId} · ${job.modelVersion}`,
       traceId,
       purpose: 'ai4s_scientific_compute',
@@ -3268,11 +3451,88 @@ export class KnowledgeGateway {
     };
   }
 
+  public recordPrimarySignature(params: {
+    spaceIdOrProjectId: string;
+    signatureId: string;
+    moleculeId: string;
+    actionType: 'pcc_lock' | 'negative_archive' | 'risk_waiver';
+    meaning: '发起审定' | '质量复核批准' | '淘汰归档确认';
+    signerSubjectId?: string;
+    signerActor: string;
+    signerRole: string;
+    rationale: string;
+    traceId?: string;
+  }) {
+    const space = this.getSpaceByProjectOrSpaceId(params.spaceIdOrProjectId);
+    if (!space) {
+      return { status: 404, body: { error: 'SPACE_NOT_FOUND', message: '未找到对应研发管线空间' } };
+    }
+    if (space.frozen) {
+      const audit = this.appendAudit({
+        spaceId: space.spaceId,
+        projectId: space.projectId,
+        actor: params.signerActor,
+        role: params.signerRole,
+        eventType: 'COMPLIANCE_WRITE_BLOCKED_409',
+        httpStatus: 409,
+        targetId: params.signatureId,
+        summary: `空间处于合规冻结期，已拦截对 ${params.signatureId} (${params.moleculeId}) 的电子签章发起`,
+        snapshotRef: `${params.signatureId} · FROZEN-BLOCK`,
+        traceId: params.traceId,
+        purpose: 'compliance_signature_blocked',
+        policyDecision: 'DENY_FROZEN_409',
+      });
+      return {
+        status: 409,
+        body: {
+          error: 'SPACE_COMPLIANCE_FROZEN',
+          message: `空间 ${space.spaceId} 已处于申报期合规冻结态（${space.freezeReason}），禁止新增电子签章。`,
+          audit,
+        },
+      };
+    }
+
+    const timestamp = formatNow();
+    const signerSubjectId = deriveCanonicalSubjectId(params.signerActor, params.signerSubjectId);
+    const signatureHash = hmacSha256Hex(
+      this.auditHmacKey,
+      `ESIG-PRIMARY|${params.signatureId}|${space.projectId}|${params.moleculeId}|${params.actionType}|${signerSubjectId}|${params.signerActor}|${params.signerRole}|${timestamp}|${params.rationale}`,
+    );
+
+    const audit = this.appendAudit({
+      spaceId: space.spaceId,
+      projectId: space.projectId,
+      actor: params.signerActor,
+      role: params.signerRole,
+      eventType: 'DECISION_RECORDED',
+      httpStatus: 201,
+      targetId: params.moleculeId,
+      summary: `21 CFR Part 11 一审电子签章已生成：${params.signatureId} (${params.moleculeId}) · ${params.meaning} · 签署人 ${params.signerActor} (${signerSubjectId})`,
+      snapshotRef: `${params.signatureId} · hmac:${signatureHash.slice(0, 12)}`,
+      signatureMeaning: params.meaning,
+      traceId: params.traceId,
+      purpose: '21cfr_part11_primary_sign',
+      policyDecision: 'ALLOW',
+    });
+
+    return {
+      status: 201,
+      body: {
+        timestamp,
+        signerSubjectId,
+        signatureHash,
+        audit,
+      },
+    };
+  }
+
   public recordComplianceCoSign(params: {
     spaceIdOrProjectId: string;
     signatureId: string;
     moleculeId: string;
+    signerSubjectId?: string;
     signerActor: string;
+    coSignerSubjectId?: string;
     coSignerActor: string;
     coSignerRole: string;
     coSignNote: string;
@@ -3305,7 +3565,15 @@ export class KnowledgeGateway {
       };
     }
 
-    if (params.signerActor.trim() === params.coSignerActor.trim()) {
+    const signerSub = deriveCanonicalSubjectId(params.signerActor, params.signerSubjectId);
+    const coSignerSub = deriveCanonicalSubjectId(params.coSignerActor, params.coSignerSubjectId);
+
+    if (
+      isSamePersonForFourEyes(
+        { subjectId: signerSub, actor: params.signerActor },
+        { subjectId: coSignerSub, actor: params.coSignerActor },
+      )
+    ) {
       const audit = this.appendAudit({
         spaceId: space.spaceId,
         projectId: space.projectId,
@@ -3314,7 +3582,7 @@ export class KnowledgeGateway {
         eventType: 'SOD_WRITE_BLOCKED_403',
         httpStatus: 403,
         targetId: params.signatureId,
-        summary: `21 CFR Part 11 四眼复核拦截：发起人 ${params.signerActor} 禁止自审自批 ${params.signatureId}`,
+        summary: `21 CFR Part 11 四眼复核拦截：主体 ${signerSub} (${params.signerActor}) 禁止以同主体/姓名变体 (${params.coSignerActor}) 自审自批 ${params.signatureId}`,
         snapshotRef: `${params.signatureId} · FOUR-EYES-DENY`,
         purpose: 'four_eyes_violation',
         policyDecision: 'DENY_AUTH_403',
@@ -3323,15 +3591,16 @@ export class KnowledgeGateway {
         status: 403,
         body: {
           error: 'SELF_COSIGN_FORBIDDEN',
-          message: '依据 21 CFR Part 11 双人复核原则，发起人与二审复核人不得为同一身份。请切换至 QA 合规官或其他评审负责人完成复核签章。',
+          message: '依据 21 CFR Part 11 双人复核原则，发起人与二审复核人不得为同一认证主体（含姓名/头衔变体）。请由另一位独立评审人完成复核签章。',
           audit,
         },
       };
     }
 
     const coSignedAt = formatNow();
-    const coSignHash = sha256Hex(
-      `${params.signatureId}|${params.moleculeId}|${params.signerActor}|${params.coSignerActor}|${params.coSignerRole}|${coSignedAt}|${params.coSignNote}`,
+    const coSignHash = hmacSha256Hex(
+      this.auditHmacKey,
+      `ESIG-COSIGN|${params.signatureId}|${params.moleculeId}|${signerSub}|${coSignerSub}|${params.coSignerActor}|${params.coSignerRole}|${coSignedAt}|${params.coSignNote}`,
     );
 
     const audit = this.appendAudit({
@@ -3342,8 +3611,9 @@ export class KnowledgeGateway {
       eventType: 'COMPLIANCE_COSIGN_APPROVED',
       httpStatus: 200,
       targetId: params.moleculeId,
-      summary: `21 CFR Part 11 双人电子复核通过：${params.signatureId} (${params.moleculeId}) 由 ${params.coSignerActor} (${params.coSignerRole}) 复核签章 · 批注：${params.coSignNote}`,
-      snapshotRef: `${params.signatureId} · sha256:${coSignHash.slice(0, 12)}`,
+      summary: `21 CFR Part 11 双人电子复核通过：${params.signatureId} (${params.moleculeId}) 由 ${params.coSignerActor} (${coSignerSub}, ${params.coSignerRole}) 复核签章 · 批注：${params.coSignNote}`,
+      snapshotRef: `${params.signatureId} · hmac:${coSignHash.slice(0, 12)}`,
+      signatureMeaning: '质量复核批准',
       purpose: '21cfr_part11_cosign',
       policyDecision: 'ALLOW',
     });
@@ -3352,6 +3622,7 @@ export class KnowledgeGateway {
       status: 200,
       body: {
         coSignedAt,
+        coSignerSubjectId: coSignerSub,
         coSignHash,
         audit,
       },
@@ -3668,19 +3939,9 @@ export class KnowledgeGateway {
       (e) => e.eventType === 'CITATION_VERIFIED',
     ).length;
 
-    const spaceEventHashesVerified = auditData.events.every((evt) => {
-      const canonical = [
-        evt.prevHash,
-        evt.eventId,
-        evt.spaceId,
-        evt.eventType,
-        evt.httpStatus,
-        evt.targetId,
-        evt.summary,
-        evt.timestamp,
-      ].join('|');
-      return sha256Hex(canonical) === evt.entryHash;
-    });
+    const spaceEventHashesVerified = auditData.events.every(
+      (evt) => this.computeAuditEntryHash(evt) === evt.entryHash,
+    );
 
     const bundleCore = {
       schemaVersion: 'KnowledgeOS-GxP-SoD-Export/v2.2',
@@ -3752,29 +4013,66 @@ export class KnowledgeGateway {
     };
   }
 
-  public verifyAuditChain(): { valid: boolean; checkedCount: number } {
-    // auditChain is newest-first; validate oldest -> newest
+  public verifyAuditChain(): { valid: boolean; checkedCount: number; reason?: string } {
+    // auditChain is newest-first; validate oldest -> newest with full-semantic HMAC-SHA256 + sequence + tail anchor
     const ordered = [...this.auditChain].reverse();
     let expectedPrev = '0'.repeat(64);
-    for (const evt of ordered) {
-      if (evt.prevHash !== expectedPrev) {
-        return { valid: false, checkedCount: ordered.length };
+    for (let idx = 0; idx < ordered.length; idx++) {
+      const evt = ordered[idx];
+      const expectedSeq = idx + 1;
+      if (evt.seq !== expectedSeq) {
+        return { valid: false, checkedCount: ordered.length, reason: `SEQUENCE_MISMATCH_AT_${expectedSeq}` };
       }
-      const canonical = [
-        evt.prevHash,
-        evt.eventId,
-        evt.spaceId,
-        evt.eventType,
-        evt.httpStatus,
-        evt.targetId,
-        evt.summary,
-        evt.timestamp,
-      ].join('|');
-      if (sha256Hex(canonical) !== evt.entryHash) {
-        return { valid: false, checkedCount: ordered.length };
+      if (evt.prevHash !== expectedPrev) {
+        return { valid: false, checkedCount: ordered.length, reason: `PREV_HASH_BROKEN_AT_${expectedSeq}` };
+      }
+      const recomputed = this.computeAuditEntryHash(evt);
+      if (recomputed !== evt.entryHash) {
+        return { valid: false, checkedCount: ordered.length, reason: `HMAC_TAMPER_DETECTED_AT_${expectedSeq}` };
       }
       expectedPrev = evt.entryHash;
     }
+
+    // Verify tail anchor (prevents silent truncation of latest N events)
+    const verifyAnchorObj = (anchor: AuditChainAnchor | null | undefined, label: string): string | null => {
+      if (ordered.length === 0) {
+        return anchor ? `${label}_NON_EMPTY_FOR_EMPTY_CHAIN` : null;
+      }
+      if (!anchor) return `${label}_MISSING`;
+      const head = ordered[ordered.length - 1];
+      const expectedMac = hmacSha256Hex(
+        this.auditHmacKey,
+        `ANCHOR|${anchor.headSeq}|${anchor.headEventId}|${anchor.headHash}|${anchor.updatedAt}`,
+      );
+      if (anchor.anchorMac !== expectedMac) return `${label}_MAC_INVALID`;
+      if (
+        anchor.headSeq !== ordered.length ||
+        anchor.headEventId !== head.eventId ||
+        anchor.headHash !== head.entryHash
+      ) {
+        return `${label}_HEAD_MISMATCH_OR_TRUNCATED`;
+      }
+      return null;
+    };
+
+    const primaryErr = verifyAnchorObj(this.auditAnchor, 'PRIMARY_ANCHOR');
+    if (primaryErr) {
+      return { valid: false, checkedCount: ordered.length, reason: primaryErr };
+    }
+
+    const anchorPath = this.getAnchorSealPath();
+    if (anchorPath && fs.existsSync(anchorPath)) {
+      try {
+        const externalAnchor = JSON.parse(fs.readFileSync(anchorPath, 'utf8')) as AuditChainAnchor;
+        const extErr = verifyAnchorObj(externalAnchor, 'EXTERNAL_SEAL_ANCHOR');
+        if (extErr) {
+          return { valid: false, checkedCount: ordered.length, reason: extErr };
+        }
+      } catch {
+        return { valid: false, checkedCount: ordered.length, reason: 'EXTERNAL_SEAL_CORRUPT' };
+      }
+    }
+
     return { valid: true, checkedCount: ordered.length };
   }
 

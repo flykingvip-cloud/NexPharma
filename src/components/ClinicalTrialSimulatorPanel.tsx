@@ -180,10 +180,13 @@ export const ClinicalTrialSimulatorPanel: React.FC<ClinicalTrialSimulatorPanelPr
       {/* Parameter Calibration Control Bar */}
       <section className="p-4 rounded-lg border border-slate-200 bg-slate-50/70 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Activity className="w-3.5 h-3.5 text-sky-700" />
             <span className="font-semibold text-slate-900">
               临床 I/II 期适应性方案与生物标志物患者分层模拟器
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-mono font-semibold">
+              {protocol.provenance ?? 'predicted'} · 标准正态近似双比例功效 (α=0.05)
             </span>
           </div>
           {protocol.frozen && (
@@ -192,6 +195,11 @@ export const ClinicalTrialSimulatorPanel: React.FC<ClinicalTrialSimulatorPanelPr
             </span>
           )}
         </div>
+        {protocol.methodologyNote && (
+          <p className="text-[11px] text-slate-600 leading-relaxed bg-white border border-slate-200/80 rounded px-3 py-1.5">
+            {protocol.methodologyNote}
+          </p>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="space-y-1.5">

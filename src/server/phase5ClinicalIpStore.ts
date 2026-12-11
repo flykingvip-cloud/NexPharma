@@ -347,40 +347,45 @@ export class Phase5ClinicalIpStore {
     actor: string;
   }): PatentFtoRecord {
     this.ensureProjectLandscape(params.project);
+    const livePatentConnected = Boolean(process.env.PATENT_FTO_API_URL?.trim());
+    const provenance = livePatentConnected ? ('measured' as const) : ('simulated' as const);
     const hashSeed = parseInt(
       sha256Hex({ id: params.molecule.id, smiles: params.molecule.smilesOrSeq }).slice(0, 6),
       16,
     );
     const overlapScorePct = 18 + (hashSeed % 55); // 18%..72%
+    // Without a live patent database + human legal review, NEVER auto-mark 'clear' or mitigated=true
     const riskLevel: FtoRiskLevel =
       overlapScorePct >= 62
         ? 'blocking_risk'
-        : overlapScorePct >= 42
-          ? 'design_around_needed'
-          : 'clear';
+        : 'design_around_needed';
 
     const shortId = params.molecule.id.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase();
     const seq = this.state.patents.filter((p) => p.projectId === params.project.id).length + 1;
     const claimFocus =
       params.molecule.modality === 'mrna_lnp'
-        ? `序列 UTR/ORF 折叠特征与 LNP 脂质 (${params.molecule.nucleicAcidLnpProfile?.lnpLipidId ?? '自研脂质'}) 权利要求全库比对`
+        ? `序列 UTR/ORF 折叠特征与 LNP 脂质 (${params.molecule.nucleicAcidLnpProfile?.lnpLipidId ?? '自研脂质'}) 启发式初筛`
         : params.molecule.modality === 'adc' || params.molecule.modality === 'antibody'
-          ? `CDR 序列同源性、表位权项及连接子-载荷 (${params.molecule.biologicsProfile?.linkerType ?? '偶联模块'}) FTO 检索`
-          : `Markush 核心母核指纹 Tanimoto 相似度及 R 基团马库什覆盖度检索`;
+          ? `CDR 序列同源性、表位权项及连接子-载荷 (${params.molecule.biologicsProfile?.linkerType ?? '偶联模块'}) 启发式初筛`
+          : `核心母核指纹相似度启发式初筛（非正式马库什检索，须由专利律师复核）`;
 
     const strategy =
-      riskLevel === 'clear'
-        ? `${params.molecule.id} 与在先核心专利重叠度仅 ${overlapScorePct}%，具备高新颖性与可专利性，建议直接启动 PCT 优先权布局。`
-        : riskLevel === 'design_around_needed'
-          ? `检测到局部特征重叠 (${overlapScorePct}%)，建议在结构证据台锁定关键活性位点后对溶剂暴露区/侧链进行定向规避修饰并补充 FTO 律师意见书。`
-          : `重叠度达 ${overlapScorePct}%（触发红线警报），建议立即启用骨架跃迁/替代脂质或连接子方案重设计后再推进 CMC 放大。`;
+      overlapScorePct < 42
+        ? `[待专利律师人工复核] 本地启发式初筛显示 ${params.molecule.id} 估算重叠度 ${overlapScorePct}%，但系统未连接官方专利检索库且无权自动放行 FTO，请由专利律师核验并签署人工放行意见。`
+        : overlapScorePct < 62
+          ? `[待规避设计复核] 本地启发式初筛提示潜在重叠 (${overlapScorePct}%)，请由专利律师结合真实专利库核查权利要求边界并签署 FTO 意见书。`
+          : `[高风险警示] 本地启发式初筛重叠度估算达 ${overlapScorePct}%，请暂停 CMC 放大并立即交由专利法务团队开展正式检索与骨架规避评估。`;
 
     const core: Omit<PatentFtoRecord, 'sha256'> = {
       patentId: `PAT-SCR-${shortId}-${String(seq).padStart(2, '0')}`,
       projectId: params.project.id,
-      patentNumber: `FTO-SCAN-${new Date().getFullYear()}-${String(1000 + (hashSeed % 8999))}`,
-      title: `候选物 ${params.molecule.id} (${params.molecule.name}) 实时专利侵权与新颖性检索`,
-      assignee: `全球专利库 (USPTO / EPO / CNIPA / WIPO) · 检索人 ${params.actor}`,
+      patentNumber: `FTO-SIM-${new Date().getFullYear()}-${String(1000 + (hashSeed % 8999))}`,
+      title: livePatentConnected
+        ? `候选物 ${params.molecule.id} (${params.molecule.name}) 专利侵权与新颖性检索`
+        : `[模拟初筛 · 非正式检索] 候选物 ${params.molecule.id} (${params.molecule.name}) 骨架新颖性预评估`,
+      assignee: livePatentConnected
+        ? `外部专利检索接口 · 发起人 ${params.actor}`
+        : `本地骨架初筛模拟器（未连接真实专利数据库 · 须法务人工复核）· 发起人 ${params.actor}`,
       jurisdiction: 'WO / PCT',
       expiryYear: 2044,
       modalityScope: params.molecule.modality,
@@ -388,11 +393,14 @@ export class Phase5ClinicalIpStore {
       overlapScorePct,
       riskLevel,
       designAroundStrategy: strategy,
-      mitigated: riskLevel === 'clear',
-      mitigatedNote: riskLevel === 'clear' ? '自动判定为低重叠高新颖性，FTO 风险放行。' : null,
-      mitigatedBy: riskLevel === 'clear' ? params.actor : null,
-      mitigatedAt: riskLevel === 'clear' ? nowIso() : null,
+      // FTO is a binding legal determination: NEVER auto-mitigate or auto-sign on behalf of counsel
+      mitigated: false,
+      mitigatedNote: null,
+      mitigatedBy: null,
+      mitigatedAt: null,
       screenedMoleculeId: params.molecule.id,
+      provenance,
+      requiresHumanLegalSignoff: true,
       updatedAt: nowIso(),
     };
 
@@ -494,13 +502,30 @@ export class Phase5ClinicalIpStore {
       Math.min(78, socBaselineOrrPct + 12 + biomarkerOrrBoost + moleculePotencyBonus),
     );
 
-    const effectSize = (projectedOrrPct - socBaselineOrrPct) / 100;
-    const rawPower =
-      52 +
-      effectSize * 115 +
-      Math.sqrt(sampleSize) * 2.4 +
-      designEfficiencyBonus * 0.8;
-    const projectedPowerPct = Number(Math.max(58, Math.min(97.5, rawPower)).toFixed(1));
+    // Standard single-arm exact-normal approximation power against historical SoC benchmark (two-sided alpha=0.05)
+    const p0 = socBaselineOrrPct / 100;
+    const p1 = projectedOrrPct / 100;
+    const zAlpha = 1.959964; // two-sided alpha = 0.05
+    const se0 = Math.sqrt((p0 * (1 - p0)) / sampleSize);
+    const se1 = Math.sqrt((p1 * (1 - p1)) / sampleSize);
+    const zStat = se1 > 0 ? ((p1 - p0) - zAlpha * se0) / se1 : 0;
+    // Abramowitz & Stegun 7.1.26 standard normal CDF approximation Φ(z)
+    const erfApprox = (x: number): number => {
+      const sign = x >= 0 ? 1 : -1;
+      const ax = Math.abs(x);
+      const t = 1 / (1 + 0.3275911 * ax);
+      const y =
+        1 -
+        (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+          0.254829592) *
+          t) *
+          Math.exp(-ax * ax);
+      return sign * y;
+    };
+    const normalCdf = (z: number): number => 0.5 * (1 + erfApprox(z / Math.SQRT2));
+    const projectedPowerPct = Number(
+      Math.max(5.0, Math.min(99.5, normalCdf(zStat) * 100)).toFixed(1),
+    );
 
     // Enrollment duration (months) — strict CDx slows screening slightly per patient but needs fewer patients overall
     const screenFactor =
@@ -619,6 +644,9 @@ export class Phase5ClinicalIpStore {
       frozen: Boolean(isSameAsFrozen),
       frozenBy: isSameAsFrozen ? existingFrozen.frozenBy : null,
       frozenAt: isSameAsFrozen ? existingFrozen.frozenAt : null,
+      provenance: 'predicted',
+      methodologyNote:
+        '单臂/历史对照二项分布正态近似统计功效计算（α=0.05 双侧）；预期 ORR 与剂量组 DLT 曲线为基于非临床假设的模型预测值，正式临床定稿须经生物统计师独立复核。',
     };
 
     return {

@@ -19,7 +19,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import type { OpenBotIdentity } from '../services/knowledgeClient';
+import { buildAuthHeaders, type OpenBotIdentity } from '../services/knowledgeClient';
 import { CroCommGovernancePanel } from './CroCommGovernancePanel';
 
 export type WorkerExecutionState = 'executing' | 'awaiting_human' | 'standby' | 'error';
@@ -231,11 +231,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
     setRetryingBotId(worker.botId);
     setSyncMessage(null);
     try {
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-KB-Actor': encodeURIComponent(identity.actor),
-        'X-OpenBot-Role': encodeURIComponent(identity.role),
-      };
+      const headers = await buildAuthHeaders(identity);
       // First clear stale error telemetry so the UI reflects active recovery, then trigger autonomous cycle
       await fetch('/api/integration/openbot/worker-telemetry', {
         method: 'POST',
@@ -272,11 +268,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
     setResettingBotId(worker.botId);
     setSyncMessage(null);
     try {
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-KB-Actor': encodeURIComponent(identity.actor),
-        'X-OpenBot-Role': encodeURIComponent(identity.role),
-      };
+      const headers = await buildAuthHeaders(identity);
       const res = await fetch('/api/integration/openbot/worker-telemetry', {
         method: 'POST',
         headers,
@@ -312,10 +304,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const fetchTelemetry = useCallback(async () => {
     try {
       const scopeParam = scopeMode === 'ALL' ? 'ALL' : activeProjectId;
-      const headers = {
-        'X-KB-Actor': encodeURIComponent(identity.actor),
-        'X-OpenBot-Role': encodeURIComponent(identity.role),
-      };
+      const headers = await buildAuthHeaders(identity);
       const [res, polRes] = await Promise.all([
         fetch(
           `/api/integration/openbot/worker-telemetry?projectId=${encodeURIComponent(scopeParam)}`,
@@ -350,11 +339,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
     try {
       const res = await fetch('/api/integration/openbot/proposals/sync-pending', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: JSON.stringify(proposalId ? { proposalId } : {}),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -385,11 +370,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
         `/api/integration/openbot/delegation-policies/${encodeURIComponent(policy.policyId)}`,
         {
           method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-KB-Actor': encodeURIComponent(identity.actor),
-            'X-OpenBot-Role': encodeURIComponent(identity.role),
-          },
+          headers: await buildAuthHeaders(identity),
           body: JSON.stringify({ enabled: !policy.enabled }),
         },
       );

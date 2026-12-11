@@ -22,7 +22,11 @@ interface QaReviewDeskProps {
   spaces: PipelineSpaceState[];
   auditEvents: HashChainedAuditEvent[];
   chainValid: boolean;
-  onCoSignSignature: (sigId: string, coSignNote: string) => Promise<boolean> | boolean;
+  onCoSignSignature: (
+    sigId: string,
+    coSignNote: string,
+    reauthPasscode?: string,
+  ) => Promise<boolean> | boolean;
   onInspectMolecule: (moleculeId: string) => void;
   onOpenAuditDrawer: () => void;
   onBrowseResearchViews: () => void;
@@ -44,6 +48,7 @@ export const QaReviewDesk: React.FC<QaReviewDeskProps> = ({
   onNotify,
 }) => {
   const [noteBySig, setNoteBySig] = useState<Record<string, string>>({});
+  const [passcodeBySig, setPasscodeBySig] = useState<Record<string, string>>({});
   const [busySigId, setBusySigId] = useState<string | null>(null);
   const [busySpaceId, setBusySpaceId] = useState<string | null>(null);
   const [exporting, setExporting] = useState<boolean>(false);
@@ -60,11 +65,13 @@ export const QaReviewDesk: React.FC<QaReviewDeskProps> = ({
       noteBySig[sig.id] ||
       `已核验 ${sig.moleculeId} 原始证据、批次纯度与哈希审计链，符合 21 CFR Part 11 二审复核要求`
     ).trim();
+    const passcode = (passcodeBySig[sig.id] || '').trim();
     setBusySigId(sig.id);
     try {
-      const ok = await onCoSignSignature(sig.id, note);
+      const ok = await onCoSignSignature(sig.id, note, passcode);
       if (ok) {
         setNoteBySig((prev) => ({ ...prev, [sig.id]: '' }));
+        setPasscodeBySig((prev) => ({ ...prev, [sig.id]: '' }));
       }
     } finally {
       setBusySigId(null);
@@ -242,7 +249,10 @@ export const QaReviewDesk: React.FC<QaReviewDeskProps> = ({
                     </div>
                     <p className="text-slate-800 leading-relaxed">{sig.rationale}</p>
                     <div className="font-mono text-[11px] text-slate-500">
-                      一审摘要：{sig.signatureHash.slice(0, 24)}…
+                      一审摘要：
+                      {sig.signatureHash.startsWith('preview-id:')
+                        ? sig.signatureHash
+                        : `${sig.digestType === 'hmac_sha256' ? 'hmac-sha256:' : 'sha256:'}${sig.signatureHash.slice(0, 24)}…`}
                     </div>
                   </div>
 
@@ -255,6 +265,17 @@ export const QaReviewDesk: React.FC<QaReviewDeskProps> = ({
                       }
                       placeholder="输入 QA 二审复核意见（留空将使用标准核验声明）..."
                       className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      aria-label="21 CFR Part 11 二次认证口令"
+                      value={passcodeBySig[sig.id] ?? ''}
+                      onChange={(e) =>
+                        setPasscodeBySig((prev) => ({ ...prev, [sig.id]: e.target.value }))
+                      }
+                      placeholder="二次认证口令 (≥6位)"
+                      className="w-full sm:w-40 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
                     />
                     <button
                       type="button"

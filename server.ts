@@ -65,6 +65,18 @@ import {
   runCopilotChat,
   type CopilotWorkflowMode,
 } from './src/server/geminiCopilot.ts';
+import {
+  authPolicyStore,
+  CANONICAL_ROLES,
+  extractBearerToken,
+  signSessionToken,
+  verifySessionToken,
+  type VerifiedSessionClaims,
+} from './src/server/authSession.ts';
+
+interface AuthenticatedRequest extends express.Request {
+  verifiedSession?: VerifiedSessionClaims;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -144,30 +156,32 @@ function safeDecodeHeader(raw: string | undefined): string {
   }
 }
 
+function getVerifiedSession(req: express.Request): VerifiedSessionClaims | null {
+  return (req as AuthenticatedRequest).verifiedSession ?? null;
+}
+
+function getSubjectId(req: express.Request): string {
+  return getVerifiedSession(req)?.sub || 'usr_anonymous';
+}
+
 function getActor(req: express.Request): string {
-  const headerActor = safeDecodeHeader(req.header('X-KB-Actor'));
-  if (headerActor && headerActor.length <= 120) return headerActor;
-  return process.env.KNOWLEDGE_SDK_DEFAULT_ACTOR?.trim() || '陈明远 博士';
+  // Security boundary: identity actor MUST come exclusively from server-signed Bearer token claims.
+  // Spoofable X-KB-Actor header is NEVER trusted for authorization, signing, or audit attribution.
+  return getVerifiedSession(req)?.actor || 'anonymous';
 }
 
 function getRole(req: express.Request): string {
-  const headerRole = safeDecodeHeader(req.header('X-OpenBot-Role'));
-  if (headerRole && headerRole.length <= 60) return headerRole;
-  return '研发评审负责人';
+  // Security boundary: RBAC role MUST come exclusively from server-signed Bearer token claims.
+  // Spoofable X-OpenBot-Role header is NEVER trusted for RBAC or CRO isolation.
+  return getVerifiedSession(req)?.role || 'unauthenticated';
 }
 
 function getAllowedPipelines(req: express.Request): string[] | null {
-  const raw = safeDecodeHeader(req.header('X-OpenBot-Allowed-Pipelines'));
-  if (!raw) return null;
-  const list = raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return list.length > 0 ? list : null;
+  return getVerifiedSession(req)?.allowedPipelines ?? null;
 }
 
 function getCroPartner(req: express.Request): string {
-  return safeDecodeHeader(req.header('X-OpenBot-Cro-Partner')) || '药明康德';
+  return getVerifiedSession(req)?.croPartner || '药明康德';
 }
 
 function getTraceId(req: express.Request): string | undefined {
@@ -349,7 +363,7 @@ function resolveMcpTargetSpaces(
   return Array.from(targets);
 }
 
-async function startServer() {
+export function createNexPharmaApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
@@ -362,7 +376,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-KB-Actor, X-OpenBot-Role, X-OpenBot-Token, X-OpenBot-Allowed-Pipelines, X-OpenBot-Cro-Partner, X-Trace-Id, X-Actor-Type, X-Signature-Meaning, Idempotency-Key, X-Pipeline-Id, X-Requested-With',
+        'Content-Type, Authorization, X-OpenBot-Token, X-Trace-Id, X-Actor-Type, X-Signature-Meaning, Idempotency-Key, X-Pipeline-Id, X-Requested-With',
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -373,6 +387,130 @@ async function startServer() {
       return;
     }
     next();
+  });
+
+  // ==================== Server-Signed Identity & Session Endpoints ====================
+  app.get('/api/auth/policy', (_req, res) => {
+    const adminStatus = authPolicyStore.isAdminPasscodeConfigured();
+    const sigStatus = authPolicyStore.isSignaturePasscodeConfigured();
+    const strictAuth =
+      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminStatus.configured;
+    res.json({
+      ok: true,
+      tokenScheme: 'HMAC-SHA256 Bearer (nxp1)',
+      strictAuth,
+      adminPasscode: adminStatus,
+      signaturePasscode: sigStatus,
+      canonicalRoles: CANONICAL_ROLES,
+    });
+  });
+
+  app.post('/api/auth/claim-passcode', (req, res) => {
+    const target = req.body?.target === 'admin' ? 'admin' : 'signature';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const claimedBy =
+      typeof req.body?.actor === 'string' && req.body.actor.trim()
+        ? req.body.actor.trim().slice(0, 80)
+        : '系统初始化管理员';
+    const result =
+      target === 'admin'
+        ? authPolicyStore.claimAdminPasscode(passcode, claimedBy)
+        : authPolicyStore.claimSignaturePasscode(passcode, claimedBy);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      target,
+      message: target === 'admin' ? '管理员口令已完成服务端加盐哈希认领。' : '电子签章二次认证口令已完成服务端加盐哈希认领。',
+    });
+  });
+
+  app.post('/api/auth/session', (req, res) => {
+    const rawActor = typeof req.body?.actor === 'string' ? req.body.actor.trim() : '';
+    const rawRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+    const rawSub = typeof req.body?.sub === 'string' ? req.body.sub.trim() : undefined;
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : undefined;
+    const allowedPipelines = Array.isArray(req.body?.allowedPipelines)
+      ? req.body.allowedPipelines.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
+      : null;
+    const croPartner = typeof req.body?.croPartner === 'string' ? req.body.croPartner.trim() : null;
+
+    if (!rawActor || rawActor.length > 120) {
+      res.status(400).json({ error: 'INVALID_ACTOR', message: '请提供有效的用户身份名称 (actor)。' });
+      return;
+    }
+    if (!CANONICAL_ROLES.includes(rawRole as (typeof CANONICAL_ROLES)[number])) {
+      res.status(400).json({
+        error: 'INVALID_ROLE',
+        message: `无效的角色标识：${rawRole}。允许角色：${CANONICAL_ROLES.join(' / ')}`,
+      });
+      return;
+    }
+
+    const adminCfg = authPolicyStore.isAdminPasscodeConfigured();
+    const strictAuth =
+      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminCfg.configured;
+    if (strictAuth) {
+      if (!authPolicyStore.verifyAdminPasscode(passcode)) {
+        res.status(401).json({
+          error: 'ADMIN_PASSCODE_REQUIRED',
+          message: '当前环境已启用严格身份鉴权，签发服务端签名会话令牌必须通过口令核验。',
+        });
+        return;
+      }
+    }
+
+    const issued = signSessionToken({
+      sub: rawSub,
+      actor: rawActor,
+      role: rawRole,
+      allowedPipelines,
+      croPartner,
+    });
+    res.status(201).json({
+      ok: true,
+      token: issued.token,
+      claims: issued.claims,
+    });
+  });
+
+  // Global Server-Signed Identity Guard on /api/* (abolishes spoofable X-KB-Actor / X-OpenBot-Role headers)
+  app.use('/api', (req, res, next) => {
+    const p = req.path;
+    const isPublicEndpoint =
+      (req.method === 'GET' && (p === '/health' || p === '/auth/policy' || p === '/knowledge/status')) ||
+      (req.method === 'POST' && (p === '/auth/session' || p === '/auth/claim-passcode')) ||
+      p.startsWith('/mcp/');
+
+    const bearer = extractBearerToken(req.header('Authorization'));
+    if (bearer) {
+      const verified = verifySessionToken(bearer);
+      if (verified.ok) {
+        (req as AuthenticatedRequest).verifiedSession = verified.claims;
+        next();
+        return;
+      }
+      if (!isPublicEndpoint) {
+        res.status(401).json({
+          error: verified.error,
+          message: '身份令牌无效或已过期，请重新获取服务端签名的 Bearer 会话令牌。',
+        });
+        return;
+      }
+    }
+
+    if (isPublicEndpoint) {
+      next();
+      return;
+    }
+
+    res.status(401).json({
+      error: 'AUTH_REQUIRED',
+      message:
+        '受保护接口必须携带服务端签名的 Authorization: Bearer 令牌；已废除不安全的 X-KB-Actor / X-OpenBot-Role 自称头部鉴权。',
+    });
   });
 
   // Service Health & Integration Readiness
@@ -1624,6 +1762,7 @@ async function startServer() {
       role,
       requestedByBotId: typeof req.body?.requestedByBotId === 'string' ? req.body.requestedByBotId : undefined,
       traceId,
+      molecules: workbenchStore.getState().molecules,
     });
     res.status(result.status).json(result.body);
   });
@@ -1765,6 +1904,29 @@ async function startServer() {
     }
 
     const current = workbenchStore.getState();
+
+    // 21 CFR Part 11 Hard Security Boundary: electronicSignatures is strictly APPEND-ONLY via dedicated endpoints.
+    // Any attempt to add, modify, forge, or delete electronicSignatures via PUT /state is blocked with 403 + audit log.
+    if (
+      electronicSignatures !== undefined &&
+      JSON.stringify(electronicSignatures) !== JSON.stringify(current.electronicSignatures)
+    ) {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: safeDecodeHeader(req.header('X-Pipeline-Id')) || 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'PUT /api/nexpharma/state (electronicSignatures)',
+        message:
+          '依据 21 CFR Part 11 电子签章不可篡改原则，禁止通过 PUT /state 覆写、伪造或删除电子签章数组；所有签章必须经由专用签章端点 (POST /signatures 与 POST /signatures/:id/cosign) 仅追加写入。',
+        traceId,
+      });
+      res.status(403).json({
+        ...blocked.body,
+        error: 'ESIGNATURE_APPEND_ONLY',
+      });
+      return;
+    }
+
     const explicitPipeline = safeDecodeHeader(req.header('X-Pipeline-Id')) || undefined;
     const mutatedProjects = detectMutatedProjects(
       current,
@@ -1775,7 +1937,6 @@ async function startServer() {
         tppProfiles,
         assayQcHistory,
         compoundBatches,
-        electronicSignatures,
         dmtaRounds,
       },
       explicitPipeline,
@@ -1815,6 +1976,7 @@ async function startServer() {
       }
     }
 
+    // Never overwrite electronicSignatures from PUT /state
     const saved = workbenchStore.saveState({
       molecules,
       tasks,
@@ -1823,18 +1985,144 @@ async function startServer() {
       tppProfiles,
       assayQcHistory,
       compoundBatches,
-      electronicSignatures,
       dmtaRounds,
     });
     res.json(saved);
   };
 
-  // 21 CFR Part 11 Dual-Approval Co-Sign (enforces Four-Eyes 403 & Frozen 409)
+  // Dedicated Append-Only 21 CFR Part 11 Primary Electronic Signature Endpoint
+  const handleCreatePrimarySignature: express.RequestHandler = (req, res) => {
+    const signerActor = getActor(req);
+    const signerRole = getRole(req);
+    const signerSubjectId = getSubjectId(req);
+    const traceId = getTraceId(req);
+
+    if (signerRole === '外部 CRO') {
+      const denied = knowledgeGateway.recordCroAccessDenied({
+        spaceIdOrProjectId: typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : 'PRJ-KRAS-G12D',
+        actor: signerActor,
+        croPartner: getCroPartner(req),
+        action: 'POST /api/nexpharma/signatures',
+        traceId,
+      });
+      res.status(denied.status).json(denied.body);
+      return;
+    }
+
+    if (signerRole === 'QA 合规官') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : 'PRJ-KRAS-G12D',
+        actor: signerActor,
+        role: signerRole,
+        action: 'POST /api/nexpharma/signatures',
+        message: 'QA 合规官不得发起一审研发签章，请仅执行独立二审复核签章 (cosign)。',
+        traceId,
+      });
+      res.status(blocked.status).json(blocked.body);
+      return;
+    }
+
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    const moleculeId = typeof req.body?.moleculeId === 'string' ? req.body.moleculeId.trim() : '';
+    const actionType =
+      req.body?.actionType === 'negative_archive' || req.body?.actionType === 'risk_waiver'
+        ? req.body.actionType
+        : 'pcc_lock';
+    const rationale = typeof req.body?.rationale === 'string' ? req.body.rationale.trim() : '';
+    const reauthPasscode =
+      typeof req.body?.reauthPasscode === 'string' ? req.body.reauthPasscode : undefined;
+
+    if (!projectId || !moleculeId || rationale.length < 4) {
+      res.status(400).json({
+        error: 'INVALID_SIGNATURE_PAYLOAD',
+        message: '发起电子签章必须提供有效的 projectId、moleculeId 与至少 4 字的审定理由。',
+      });
+      return;
+    }
+
+    const reauth = authPolicyStore.verifyOrClaimSignaturePasscode(reauthPasscode, signerActor);
+    if (!reauth.ok) {
+      res.status(401).json(reauth);
+      return;
+    }
+
+    const allowedPipelines = getAllowedPipelines(req);
+    if (allowedPipelines) {
+      const acl = knowledgeGateway.checkPipelineAccess({
+        spaceIdOrProjectId: projectId,
+        allowedPipelines,
+        actor: signerActor,
+        role: signerRole,
+        targetId: moleculeId,
+        traceId,
+        channel: 'NexPharma-Primary-Sign',
+      });
+      if (!acl.allowed) {
+        res.status(acl.status).json(acl.body);
+        return;
+      }
+    }
+
+    const currentSigs = workbenchStore.getState().electronicSignatures;
+    const sigId = `ESIG-${new Date().getFullYear()}-${String(currentSigs.length + 1).padStart(3, '0')}`;
+    const meaning =
+      actionType === 'negative_archive' ? ('淘汰归档确认' as const) : ('发起审定' as const);
+
+    const gwRes = knowledgeGateway.recordPrimarySignature({
+      spaceIdOrProjectId: projectId,
+      signatureId: sigId,
+      moleculeId,
+      actionType,
+      meaning,
+      signerSubjectId,
+      signerActor,
+      signerRole,
+      rationale,
+      traceId,
+    });
+    if (gwRes.status !== 201) {
+      res.status(gwRes.status).json(gwRes.body);
+      return;
+    }
+
+    const { timestamp, signatureHash, audit } = gwRes.body as {
+      timestamp: string;
+      signatureHash: string;
+      audit: unknown;
+    };
+
+    const newSig = {
+      id: sigId,
+      projectId,
+      moleculeId,
+      actionType,
+      meaning,
+      signerSubjectId,
+      signerActor,
+      signerRole,
+      rationale,
+      timestamp,
+      signatureHash,
+      digestType: 'hmac_sha256' as const,
+      reauthenticated: true,
+      status: 'pending_cosign' as const,
+    };
+
+    workbenchStore.saveState({
+      electronicSignatures: [newSig, ...currentSigs],
+    });
+    res.status(201).json({ ok: true, signature: newSig, audit });
+  };
+
+  // 21 CFR Part 11 Dual-Approval Co-Sign (enforces Re-Auth, Subject-ID Four-Eyes 403 & Frozen 409)
   const handleCoSignSignature: express.RequestHandler = (req, res) => {
     const sigId = String(req.params.sigId || '').trim();
     const coSignNote = typeof req.body?.coSignNote === 'string' ? req.body.coSignNote.trim() : '';
+    const reauthPasscode =
+      typeof req.body?.reauthPasscode === 'string' ? req.body.reauthPasscode : undefined;
     const coSignerActor = getActor(req);
     const coSignerRole = getRole(req);
+    const coSignerSubjectId = getSubjectId(req);
 
     if (coSignerRole === '外部 CRO') {
       const denied = knowledgeGateway.recordCroAccessDenied({
@@ -1851,6 +2139,13 @@ async function startServer() {
 
     if (!coSignNote) {
       res.status(400).json({ error: 'COSIGN_NOTE_REQUIRED', message: '执行二审电子复核签章必须填写核查意见' });
+      return;
+    }
+
+    // 21 CFR Part 11 §11.200: Mandatory re-authentication on every electronic co-sign ceremony
+    const reauth = authPolicyStore.verifyOrClaimSignaturePasscode(reauthPasscode, coSignerActor);
+    if (!reauth.ok) {
+      res.status(401).json(reauth);
       return;
     }
 
@@ -1887,7 +2182,9 @@ async function startServer() {
       spaceIdOrProjectId: target.projectId,
       signatureId: target.id,
       moleculeId: target.moleculeId,
+      signerSubjectId: target.signerSubjectId,
       signerActor: target.signerActor,
+      coSignerSubjectId,
       coSignerActor,
       coSignerRole,
       coSignNote,
@@ -1906,6 +2203,9 @@ async function startServer() {
       ...target,
       status: 'dual_approved' as const,
       meaning: '质量复核批准' as const,
+      digestType: 'hmac_sha256' as const,
+      reauthenticated: true,
+      coSignerSubjectId,
       coSignerActor,
       coSignerRole,
       coSignedAt,
@@ -1917,7 +2217,48 @@ async function startServer() {
     res.json({ signature: updatedSig, audit });
   };
 
-  const handleResetWorkbenchState: express.RequestHandler = (_req, res) => {
+  const handleResetWorkbenchState: express.RequestHandler = (req, res) => {
+    const actor = getActor(req);
+    const role = getRole(req);
+    const traceId = getTraceId(req);
+
+    if (IS_PROD) {
+      res.status(403).json({
+        error: 'RESET_DISABLED_IN_PRODUCTION',
+        message: '生产环境严禁重置研发业务数据与不可篡改审计链。',
+      });
+      return;
+    }
+
+    if (role !== '项目负责人' && role !== '研发评审负责人') {
+      const blocked = knowledgeGateway.recordSodWriteBlocked({
+        spaceIdOrProjectId: 'PRJ-KRAS-G12D',
+        actor,
+        role,
+        action: 'POST /api/nexpharma/state/reset',
+        message: '仅授权项目负责人/研发评审负责人可在非生产沙箱环境执行状态重置。',
+        traceId,
+      });
+      res.status(403).json({ ...blocked.body, error: 'RESET_PRIVILEGE_REQUIRED' });
+      return;
+    }
+
+    if (req.body?.confirmReset !== true) {
+      res.status(400).json({
+        error: 'RESET_CONFIRMATION_REQUIRED',
+        message: '重置沙箱状态必须显式提交 confirmReset: true 与二次认证口令 (reauthPasscode)。',
+      });
+      return;
+    }
+
+    const reauthPasscode =
+      typeof req.body?.reauthPasscode === 'string' ? req.body.reauthPasscode : undefined;
+    const reauth = authPolicyStore.verifyOrClaimSignaturePasscode(reauthPasscode, actor);
+    if (!reauth.ok) {
+      res.status(401).json(reauth);
+      return;
+    }
+
     const state = workbenchStore.reset();
     knowledgeGateway.resetToSeed();
     datasetRegistryStore.reset();
@@ -2850,6 +3191,8 @@ async function startServer() {
     const currentState = workbenchStore.getState();
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
 
+    const runProvenance = existingRun.provenance ?? 'simulated';
+    const isSimulatedRun = runProvenance === 'simulated';
     const updatedMolecules = currentState.molecules.map((mol) => {
       const well = wellByMol.get(mol.id);
       if (!well || mol.projectId !== existingRun.projectId) return mol;
@@ -2860,7 +3203,10 @@ async function startServer() {
           ? {
               ...m,
               wetMeasured: well.measuredIc50Nm,
-              assaySource: `AutoLab ${existingRun.runId} · ${existingRun.plateBarcode} (${well.wellPosition})`,
+              wetProvenance: runProvenance,
+              assaySource: isSimulatedRun
+                ? `[沙箱演练模拟 · 不可申报] AutoLab ${existingRun.runId} · ${existingRun.plateBarcode} (${well.wellPosition})`
+                : `AutoLab ${existingRun.runId} · ${existingRun.plateBarcode} (${well.wellPosition})`,
               measuredAt: nowStr,
             }
           : m,
@@ -2868,19 +3214,30 @@ async function startServer() {
       return {
         ...mol,
         ic50WetNm: well.measuredIc50Nm,
+        ic50WetProvenance: runProvenance,
         dryWetMetrics: nextDryWet,
-        wetLabStatus: 'completed' as const,
+        wetLabStatusLabel: isSimulatedRun
+          ? `沙箱模拟回流 (${existingRun.runId} · 非实测，禁止用于 IND 申报)`
+          : `AutoLab 实测已回流 (${existingRun.runId})`,
         updatedAt: nowStr,
       };
     });
 
     const nextState = workbenchStore.saveState({ molecules: updatedMolecules });
-    const updatedDataset = datasetRegistryStore.augmentTierCounts({
-      projectId: existingRun.projectId,
-      wetGoldDelta: Math.max(1, passedWells.length * 4),
-      molecules: nextState.molecules,
-      rounds: nextState.dmtaRounds,
-    });
+    // Prevent simulated sandbox AutoLab runs from contaminating Tier-1 Gold Standard wet-lab counts
+    const updatedDataset = isSimulatedRun
+      ? datasetRegistryStore.augmentTierCounts({
+          projectId: existingRun.projectId,
+          syntheticDelta: Math.max(1, passedWells.length * 4),
+          molecules: nextState.molecules,
+          rounds: nextState.dmtaRounds,
+        })
+      : datasetRegistryStore.augmentTierCounts({
+          projectId: existingRun.projectId,
+          wetGoldDelta: Math.max(1, passedWells.length * 4),
+          molecules: nextState.molecules,
+          rounds: nextState.dmtaRounds,
+        });
 
     const updatedRun = phase3EngineStore.markAutoLabRunIngested(
       runId,
@@ -2890,14 +3247,20 @@ async function startServer() {
     const audit = knowledgeGateway.ingestAsset({
       spaceId: existingRun.projectId,
       category: 'DMTA 决策快照',
-      title: `自主实验室金标准回流 ${existingRun.runId} → Tier-1 数据集`,
-      content: `批次 ${existingRun.runId}（${existingRun.plateBarcode}，Z'=${existingRun.plateZPrime}）共 ${passedWells.length} 个 QC 通过候选物已回流同步湿实验 IC50，并向 Tier-1 金标准数据集追加 +${Math.max(1, passedWells.length * 4)} 条高置信样本。`,
+      title: isSimulatedRun
+        ? `[沙箱模拟] 自主实验室演练回流 ${existingRun.runId} → Tier-2 模拟集（已隔离 Tier-1 金标准）`
+        : `自主实验室金标准回流 ${existingRun.runId} → Tier-1 数据集`,
+      content: isSimulatedRun
+        ? `沙箱演练批次 ${existingRun.runId}（provenance=simulated，${existingRun.plateBarcode}）共 ${passedWells.length} 个候选物已标记为 simulated 回流，未计入 Tier-1 湿实验金标准，且受 IND 申报硬门控拦截。`
+        : `实测批次 ${existingRun.runId}（${existingRun.plateBarcode}，Z'=${existingRun.plateZPrime}）共 ${passedWells.length} 个 QC 通过候选物已回流同步湿实验 IC50，并向 Tier-1 金标准数据集追加 +${Math.max(1, passedWells.length * 4)} 条高置信样本。`,
       moleculeIds: passedWells.map((w) => w.moleculeId),
       snapshotRef: existingRun.runId,
       actor,
       role,
       traceId,
-      signatureMeaning: '自主实验室高通量湿实验结果回流至 Tier-1 金标准与 DMTA 模型确认',
+      signatureMeaning: isSimulatedRun
+        ? '自主实验室沙箱演练模拟回流记录（非实测，不可用于 IND 放行）'
+        : '自主实验室高通量湿实验结果回流至 Tier-1 金标准与 DMTA 模型确认',
     });
 
     res.json({
@@ -3064,6 +3427,27 @@ async function startServer() {
     );
     if (!project || !molecule) {
       res.status(404).json({ error: 'DOSSIER_TARGET_NOT_FOUND', message: '未找到对应候选分子。' });
+      return;
+    }
+
+    // Hard Scientific Integrity Gate: block IND 'approved' signoff whenever simulated data or missing measured wet-lab data is detected
+    const preCheckAudit = knowledgeGateway.listAuditEvents(project.id);
+    const preCheckDossier = phase3EngineStore.buildTranslationalIndDossier({
+      project,
+      molecule,
+      compoundBatches: state.compoundBatches,
+      electronicSignatures: state.electronicSignatures,
+      autoLabRuns: phase3EngineStore.listAutoLabRuns(project.id),
+      auditEventCount: preCheckAudit.events.length,
+    });
+    if (decisionRaw === 'approved' && preCheckDossier.indSubmissionBlocked) {
+      res.status(422).json({
+        ok: false,
+        error: 'SIMULATED_DATA_BLOCKED_FOR_IND',
+        message: `IND 申报硬门控拦截：候选物 ${molecule.id} 含模拟/未实测数据，禁止签核通过。请先导入真实 CRO/LIMS 实测数据，或选择「退回补齐缺口」。`,
+        blockReasons: preCheckDossier.indBlockReasons ?? [],
+        dossier: preCheckDossier,
+      });
       return;
     }
 
@@ -3909,6 +4293,7 @@ async function startServer() {
       res.json({ projects: workbenchStore.getState().projects });
     });
     app.put(`${prefix}/state`, handlePutWorkbenchState);
+    app.post(`${prefix}/signatures`, handleCreatePrimarySignature);
     app.post(`${prefix}/signatures/:sigId/cosign`, handleCoSignSignature);
     app.post(`${prefix}/state/reset`, handleResetWorkbenchState);
   }
@@ -5006,6 +5391,12 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createNexPharmaApp();
+
   if (!IS_PROD) {
     app.use(express.static(path.resolve(__dirname, 'public')));
     const vite = await createViteServer({
@@ -5027,7 +5418,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start NexPharma server:', err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer().catch((err) => {
+    console.error('Failed to start NexPharma server:', err);
+    process.exit(1);
+  });
+}

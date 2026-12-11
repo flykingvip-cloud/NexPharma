@@ -213,6 +213,17 @@ export const AutoLabOrchestratorPanel: React.FC<AutoLabOrchestratorPanelProps> =
 
   return (
     <div className="space-y-6">
+      {/* Scientific Provenance & LIMS Execution Mode Notice */}
+      <div className="px-4 py-3 rounded-lg border border-amber-200 bg-amber-50/80 text-xs text-amber-950 flex items-start gap-2.5">
+        <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+        <div className="leading-relaxed">
+          <strong className="font-semibold">数据出处声明：</strong>
+          未接入真实 LIMS / 自动化工作站回调前，派发批次运行于
+          <span className="font-mono font-semibold mx-1">local_sandbox_sim (simulated)</span>
+          演练模式——回流结果仅写入 Tier-2 模拟训练池，不计入 Tier-1 湿实验金标准，且将被后端 IND 申报门禁自动拦截（HTTP 422）。
+        </div>
+      </div>
+
       {/* KPI Telemetry Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
@@ -503,12 +514,23 @@ export const AutoLabOrchestratorPanel: React.FC<AutoLabOrchestratorPanelProps> =
             <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
                 <div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono">
                     <span>{activeRun.runId}</span>
                     <span aria-hidden="true">·</span>
                     <span>{activeRun.plateBarcode}</span>
                     <span aria-hidden="true">·</span>
                     <span>QC 通过率 {activeRun.qcPassRatePct}%</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-semibold border ${
+                        activeRun.provenance === 'measured'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      {activeRun.provenance === 'measured'
+                        ? 'LIMS 实测 (measured)'
+                        : '沙箱演练模拟 (simulated · 禁止用于 IND)'}
+                    </span>
                   </div>
                   <h4 className="text-sm font-semibold text-slate-900 mt-0.5">
                     微孔板梯度质控矩阵与湿实验回流详情
@@ -518,7 +540,11 @@ export const AutoLabOrchestratorPanel: React.FC<AutoLabOrchestratorPanelProps> =
                 {activeRun.status === 'ingested' ? (
                   <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 whitespace-nowrap">
                     <CheckCircle2 className="w-4 h-4" />
-                    已回流至 {activeRun.ingestedToDatasetId || 'Tier-1 金标准'} ({activeRun.ingestedAt})
+                    已回流至{' '}
+                    {activeRun.provenance === 'measured'
+                      ? activeRun.ingestedToDatasetId || 'Tier-1 金标准'
+                      : 'Tier-2 模拟演练池'}{' '}
+                    ({activeRun.ingestedAt})
                   </div>
                 ) : (
                   <button
@@ -529,8 +555,10 @@ export const AutoLabOrchestratorPanel: React.FC<AutoLabOrchestratorPanelProps> =
                   >
                     <Database className="w-3.5 h-3.5" />
                     {ingestingRunId === activeRun.runId
-                      ? '正在写入 Tier-1 金标准...'
-                      : '一键回流至 Tier-1 金标准与 DMTA 模型'}
+                      ? '正在同步回流...'
+                      : activeRun.provenance === 'measured'
+                        ? '一键回流至 Tier-1 金标准与 DMTA 模型'
+                        : '回流至演练看板（标记 simulated · 不入 Tier-1）'}
                   </button>
                 )}
               </div>

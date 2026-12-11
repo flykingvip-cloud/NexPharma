@@ -190,6 +190,28 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
         />
       ) : (
         <>
+      {/* IND Hard Gate Banner when Simulated or Unmeasured Wet-Lab Data Exists */}
+      {dossier.indSubmissionBlocked && (
+        <div className="p-3.5 rounded-lg border border-rose-300 bg-rose-50 text-xs text-rose-950 space-y-1.5">
+          <div className="font-semibold flex items-center gap-2 text-rose-900">
+            <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+            <span>
+              IND 正式申报放行已阻断（HTTP 422 后端硬门禁 · 存在模拟/未实测数据）
+            </span>
+          </div>
+          {Array.isArray(dossier.indBlockReasons) && dossier.indBlockReasons.length > 0 && (
+            <ul className="list-disc pl-5 space-y-0.5 text-[11px] text-rose-900">
+              {dossier.indBlockReasons.map((reason, idx) => (
+                <li key={idx}>{reason}</li>
+              ))}
+            </ul>
+          )}
+          <p className="text-[11px] text-rose-800">
+            须导入真实湿实验测定结果（provenance=measured）并完成非临床毒理/PK 标定后，方可提交「准予纳入申报包」签核；当前仍可提交「退回补齐实验」。
+          </p>
+        </div>
+      )}
+
       {/* FIH Translational PK/PD Strip */}
       <section className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/70">
@@ -211,8 +233,8 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
             {dossier.projectedFihStartDoseMg} → {dossier.projectedEfficaciousDoseMg}{' '}
             <span className="text-[11px] font-normal text-slate-500">{doseUnit}</span>
           </div>
-          <div className="text-[11px] text-slate-500 mt-0.5">
-            基于 MABEL 与异速缩放外推
+          <div className="text-[11px] text-amber-800 mt-0.5">
+            早期启发式估算 ({dossier.pkProvenance ?? 'simulated'}) · 须非临床 PK/MABEL 实测标定
           </div>
         </div>
 
@@ -394,10 +416,18 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
             <div className="md:col-span-3">
               <button
                 type="submit"
-                disabled={submitting || comment.trim().length < 4}
+                disabled={
+                  submitting ||
+                  comment.trim().length < 4 ||
+                  (dossier.indSubmissionBlocked && decision === 'approved')
+                }
                 className="w-full px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md disabled:opacity-40 transition-colors whitespace-nowrap"
               >
-                {submitting ? '正在签核存证...' : '确认签核并入链'}
+                {submitting
+                  ? '正在签核存证...'
+                  : dossier.indSubmissionBlocked && decision === 'approved'
+                    ? '含模拟数据 · 禁止批准放行'
+                    : '确认签核并入链'}
               </button>
             </div>
           </div>

@@ -9,7 +9,7 @@ import {
   Send,
   Inbox,
 } from 'lucide-react';
-import type { OpenBotIdentity } from '../services/knowledgeClient';
+import { buildAuthHeaders, type OpenBotIdentity } from '../services/knowledgeClient';
 
 interface CroSenderIdentity {
   botId: string;
@@ -72,10 +72,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
   const loadConfig = useCallback(async () => {
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/config', {
-        headers: {
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
       });
       if (!res.ok) return;
       const data = (await res.json()) as {
@@ -106,11 +103,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/sender-identity', {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: JSON.stringify({
           authorizedSenderEmail: senderEmailInput.trim(),
           senderDisplayName: senderNameInput.trim(),
@@ -150,11 +143,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/whitelist', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: JSON.stringify({
           projectId: selectedProjectId,
           email: newEmail.trim(),
@@ -186,11 +175,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/whitelist', {
         method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: JSON.stringify({ projectId, email }),
       });
       if (res.ok) {
@@ -209,11 +194,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/send-email', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: JSON.stringify({ projectId: selectedProjectId }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -245,11 +226,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
     try {
       const res = await fetch('/api/integration/openbot/cro-comm/poll-inbox', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-KB-Actor': encodeURIComponent(identity.actor),
-          'X-OpenBot-Role': encodeURIComponent(identity.role),
-        },
+        headers: await buildAuthHeaders(identity),
         body: '{}',
       });
       const body = (await res.json().catch(() => ({}))) as {

@@ -72,7 +72,8 @@ interface MoleculeEvidenceProps {
     status: CandidateStatus,
     note: string,
     rejectionReason?: string,
-  ) => Promise<void> | void;
+    reauthPasscode?: string,
+  ) => Promise<boolean | void> | void;
   onToggleSiteLock: (moleculeId: string, siteId: string) => Promise<void> | void;
   onToggleRiskCheck: (moleculeId: string, riskId: string, riskTitle: string) => Promise<void> | void;
   onQuickSyncWetLab: (moleculeId: string) => Promise<void> | void;
@@ -80,7 +81,11 @@ interface MoleculeEvidenceProps {
   onRegisterBatch: (
     payload: Omit<CompoundBatch, 'lotId' | 'registeredAt'>,
   ) => Promise<boolean> | boolean;
-  onCoSignSignature: (sigId: string, coSignNote: string) => Promise<boolean> | boolean;
+  onCoSignSignature: (
+    sigId: string,
+    coSignNote: string,
+    reauthPasscode?: string,
+  ) => Promise<boolean> | boolean;
   onOpenDispatch: (moleculeIds: string[], draft?: DispatchDraftPayload) => void;
   onOpenAuditDrawer: () => void;
   onOpenDmta: (moleculeId: string) => void;
@@ -189,10 +194,13 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
   const [showEliminateModal, setShowEliminateModal] = useState<boolean>(false);
   const [rejectPreset, setRejectPreset] = useState<string>(REJECTION_PRESETS[0]);
   const [rejectNote, setRejectNote] = useState<string>('');
+  const [rejectPasscode, setRejectPasscode] = useState<string>('');
   const [showLockModal, setShowLockModal] = useState<boolean>(false);
   const [lockNote, setLockNote] = useState<string>('多维干湿证据达标，锁定母核推进至下阶段验证');
+  const [lockPasscode, setLockPasscode] = useState<string>('');
   const [lockAttested, setLockAttested] = useState<boolean>(true);
   const [coSignNotes, setCoSignNotes] = useState<Record<string, string>>({});
+  const [coSignPasscodes, setCoSignPasscodes] = useState<Record<string, string>>({});
   const [coSigningId, setCoSigningId] = useState<string | null>(null);
   const [copiedSmiles, setCopiedSmiles] = useState<boolean>(false);
 
@@ -1803,7 +1811,10 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                           </div>
                           <p className="text-[11px] text-slate-600 leading-relaxed">{sig.rationale}</p>
                           <div className="font-mono text-[10px] text-slate-500 truncate">
-                            sig: sha256:{sig.signatureHash.slice(0, 20)}…
+                            sig:{' '}
+                            {sig.signatureHash.startsWith('preview-id:')
+                              ? sig.signatureHash
+                              : `${sig.digestType === 'hmac_sha256' ? 'hmac-sha256:' : 'sha256:'}${sig.signatureHash.slice(0, 20)}…`}
                           </div>
 
                           {sig.status === 'dual_approved' && sig.coSignerActor ? (
@@ -1817,7 +1828,10 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                               )}
                               {sig.coSignHash && (
                                 <div className="font-mono text-[10px] text-emerald-700 truncate">
-                                  cosign: sha256:{sig.coSignHash.slice(0, 20)}…
+                                  cosign:{' '}
+                                  {sig.coSignHash.startsWith('preview-id:')
+                                    ? sig.coSignHash
+                                    : `${sig.digestType === 'hmac_sha256' ? 'hmac-sha256:' : 'sha256:'}${sig.coSignHash.slice(0, 20)}…`}
                                 </div>
                               )}
                             </div>
@@ -1833,6 +1847,20 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                                 placeholder="填写二审复核核查意见..."
                                 className="w-full px-2.5 py-1.5 text-[11px] border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:border-sky-600"
                               />
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                aria-label="21 CFR Part 11 二审二次认证口令"
+                                value={coSignPasscodes[sig.id] ?? ''}
+                                onChange={(e) =>
+                                  setCoSignPasscodes((prev) => ({
+                                    ...prev,
+                                    [sig.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="21 CFR Part 11 二次认证口令 (≥6位)..."
+                                className="w-full px-2.5 py-1.5 text-[11px] border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:border-sky-600"
+                              />
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-[10px] text-slate-500">
                                   {isSameActor
@@ -1845,7 +1873,14 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                                   onClick={async () => {
                                     setCoSigningId(sig.id);
                                     try {
-                                      await onCoSignSignature(sig.id, draftNote);
+                                      const ok = await onCoSignSignature(
+                                        sig.id,
+                                        draftNote,
+                                        (coSignPasscodes[sig.id] ?? '').trim(),
+                                      );
+                                      if (ok) {
+                                        setCoSignPasscodes((prev) => ({ ...prev, [sig.id]: '' }));
+                                      }
                                     } finally {
                                       setCoSigningId(null);
                                     }
@@ -1992,6 +2027,21 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
               />
             </div>
 
+            <div className="space-y-1">
+              <label htmlFor="reject-reauth-passcode" className="block text-xs font-medium text-slate-700">
+                21 CFR Part 11 二次认证口令（必填，≥6位）
+              </label>
+              <input
+                id="reject-reauth-passcode"
+                type="password"
+                autoComplete="off"
+                value={rejectPasscode}
+                onChange={(e) => setRejectPasscode(e.target.value)}
+                placeholder="输入电子签章二次认证口令以生成不可篡改归档签章..."
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-rose-600"
+              />
+            </div>
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button
                 type="button"
@@ -2002,14 +2052,24 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
               </button>
               <button
                 type="button"
+                disabled={rejectPasscode.trim().length < 6}
                 onClick={async () => {
                   const fullReason = rejectNote.trim()
                     ? `${rejectPreset}（${rejectNote.trim()}）`
                     : rejectPreset;
-                  await onDecision(molecule.id, 'rejected', fullReason, fullReason);
-                  setShowEliminateModal(false);
+                  const ok = await onDecision(
+                    molecule.id,
+                    'rejected',
+                    fullReason,
+                    fullReason,
+                    rejectPasscode.trim(),
+                  );
+                  if (ok !== false) {
+                    setRejectPasscode('');
+                    setShowEliminateModal(false);
+                  }
                 }}
-                className="px-4 py-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md"
+                className="px-4 py-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-40 rounded-md"
               >
                 确认淘汰并归档负样本
               </button>
@@ -2098,6 +2158,21 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                 </span>
               </label>
 
+              <div className="space-y-1">
+                <label htmlFor="lock-reauth-passcode" className="block text-xs font-medium text-slate-700">
+                  21 CFR Part 11 二次认证口令（必填，≥6位）
+                </label>
+                <input
+                  id="lock-reauth-passcode"
+                  type="password"
+                  autoComplete="off"
+                  value={lockPasscode}
+                  onChange={(e) => setLockPasscode(e.target.value)}
+                  placeholder="输入电子签章二次认证口令以完成服务端 HMAC 签章..."
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-sky-600"
+                />
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -2108,15 +2183,24 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!lockAttested}
+                  disabled={!lockAttested || lockPasscode.trim().length < 6}
                   onClick={async () => {
                     const reason = lockNote.trim() || '多维干湿证据达标，锁定母核推进至下阶段验证';
                     const prefix =
                       unverifiedRisks.length > 0
                         ? `[含 ${unverifiedRisks.length} 项未复核风险例外放行] `
                         : '';
-                    await onDecision(molecule.id, 'locked', `${prefix}${reason}`);
-                    setShowLockModal(false);
+                    const ok = await onDecision(
+                      molecule.id,
+                      'locked',
+                      `${prefix}${reason}`,
+                      undefined,
+                      lockPasscode.trim(),
+                    );
+                    if (ok !== false) {
+                      setLockPasscode('');
+                      setShowLockModal(false);
+                    }
                   }}
                   className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 rounded-md"
                 >

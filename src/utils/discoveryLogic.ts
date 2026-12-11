@@ -1163,7 +1163,8 @@ export function runActiveLearningRetrain(
 }
 
 export function buildClientSignatureDigest(seed: string): string {
-  // Deterministic 64-hex preview digest (server computes cryptographic SHA-256 on co-sign & audit)
+  // Non-cryptographic UI preview reference only — never used as a cryptographic SHA-256 digest.
+  // Real 21 CFR Part 11 HMAC-SHA256 digests are exclusively computed on the server via POST /api/nexpharma/signatures.
   let h1 = 0xdeadbeef ^ seed.length;
   let h2 = 0x41c6ce57 ^ seed.length;
   for (let i = 0; i < seed.length; i++) {
@@ -1172,16 +1173,7 @@ export function buildClientSignatureDigest(seed: string): string {
     h2 = Math.imul(h2 ^ ch, 1597334677);
   }
   const part = (v: number) => (v >>> 0).toString(16).padStart(8, '0');
-  const raw =
-    part(h1) +
-    part(h2) +
-    part(h1 ^ 0x9e3779b9) +
-    part(h2 ^ 0x85ebca6b) +
-    part(Math.imul(h1, 0xc2b2ae35)) +
-    part(Math.imul(h2, 0x27d4eb2f)) +
-    part(h1 + h2) +
-    part(h1 ^ h2);
-  return raw.slice(0, 64);
+  return `preview-id:${part(h1)}${part(h2)}`;
 }
 
 /**

@@ -284,6 +284,7 @@ export interface Ai4sComputeJob {
   moleculeIds: string[];
   status: 'completed' | 'failed';
   executionMode: 'live_ai4s_gateway' | 'local_scientific_kernel';
+  provenance?: 'measured' | 'predicted' | 'simulated';
   requestedBy: string;
   requestedByBotId?: string;
   durationMs: number;
@@ -395,28 +396,96 @@ function generateTraceId(): string {
   return `trc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function buildIdentityHeaders(
+// Strictly in-memory session token cache (NEVER persisted to localStorage / sessionStorage)
+const inMemorySessionTokens = new Map<string, { token: string; expiresAtMs: number }>();
+const inFlightSessionRequests = new Map<string, Promise<string>>();
+let lastActiveIdentity: OpenBotIdentity = {
+  actor: '陈明远 博士',
+  role: '药物化学',
+  tenantId: 'tenant-nexpharma',
+  industryModule: 'pharma_rd',
+};
+
+function identityCacheKey(identity: OpenBotIdentity): string {
+  const pipes = identity.allowedPipelines ? [...identity.allowedPipelines].sort().join(',') : '*';
+  return `${identity.actor}|${identity.role}|${identity.croPartner || ''}|${pipes}`;
+}
+
+export function setActiveClientIdentity(identity: OpenBotIdentity): void {
+  lastActiveIdentity = identity;
+}
+
+export function clearInMemorySessionTokens(): void {
+  inMemorySessionTokens.clear();
+}
+
+export async function ensureSessionToken(
   identity: OpenBotIdentity,
+  passcode?: string,
+): Promise<string> {
+  lastActiveIdentity = identity;
+  const key = identityCacheKey(identity);
+  const cached = inMemorySessionTokens.get(key);
+  if (cached && cached.expiresAtMs - Date.now() > 60_000) {
+    return cached.token;
+  }
+  const existing = inFlightSessionRequests.get(key);
+  if (existing) return existing;
+
+  const reqPromise = (async () => {
+    const res = await fetch('/api/auth/session', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NexPharma-UI',
+      },
+      body: JSON.stringify({
+        actor: identity.actor,
+        role: identity.role,
+        allowedPipelines: identity.allowedPipelines ?? null,
+        croPartner: identity.croPartner ?? null,
+        ...(passcode ? { passcode } : {}),
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      claims?: { exp?: number };
+      message?: string;
+    };
+    if (!res.ok || !body.token) {
+      throw new Error(body.message || `身份会话签发失败 (HTTP ${res.status})`);
+    }
+    const expMs =
+      typeof body.claims?.exp === 'number'
+        ? body.claims.exp * 1000
+        : Date.now() + 11 * 60 * 60 * 1000;
+    inMemorySessionTokens.set(key, { token: body.token, expiresAtMs: expMs });
+    return body.token;
+  })().finally(() => {
+    inFlightSessionRequests.delete(key);
+  });
+
+  inFlightSessionRequests.set(key, reqPromise);
+  return reqPromise;
+}
+
+export async function buildAuthHeaders(
+  identity?: OpenBotIdentity,
   extra?: {
     actorType?: ActorType;
     signatureMeaning?: string;
     idempotencyKey?: string;
     pipelineId?: string;
   },
-): Record<string, string> {
+): Promise<Record<string, string>> {
+  const effective = identity ?? lastActiveIdentity;
+  const token = await ensureSessionToken(effective);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'NexPharma-UI',
-    'X-KB-Actor': encodeURIComponent(identity.actor),
-    'X-OpenBot-Role': encodeURIComponent(identity.role),
+    Authorization: `Bearer ${token}`,
     'X-Trace-Id': generateTraceId(),
   };
-  if (identity.allowedPipelines && identity.allowedPipelines.length > 0) {
-    headers['X-OpenBot-Allowed-Pipelines'] = encodeURIComponent(identity.allowedPipelines.join(','));
-  }
-  if (identity.croPartner) {
-    headers['X-OpenBot-Cro-Partner'] = encodeURIComponent(identity.croPartner);
-  }
   if (extra?.actorType) headers['X-Actor-Type'] = extra.actorType;
   if (extra?.signatureMeaning) {
     headers['X-Signature-Meaning'] = encodeURIComponent(extra.signatureMeaning);
@@ -427,16 +496,31 @@ function buildIdentityHeaders(
 }
 
 export const knowledgeClient = {
+  async getAuthPolicy(): Promise<{
+    ok: boolean;
+    tokenScheme: string;
+    strictAuth: boolean;
+    adminPasscode: { configured: boolean; source: 'env' | 'claimed' | 'unclaimed' };
+    signaturePasscode: { configured: boolean; source: 'env' | 'claimed' | 'unclaimed' };
+  }> {
+    const res = await fetch('/api/auth/policy');
+    if (!res.ok) throw new Error('无法获取身份认证策略');
+    return res.json();
+  },
+
   async getStatus(): Promise<GatewayStatusResponse> {
     const res = await fetch('/api/knowledge/status');
     if (!res.ok) throw new Error('无法获取 KnowledgeOS 网关状态');
     return res.json();
   },
 
-  async setMode(mode: GatewayMode): Promise<{ ok: boolean; mode: GatewayMode; message: string }> {
+  async setMode(
+    mode: GatewayMode,
+    identity?: OpenBotIdentity,
+  ): Promise<{ ok: boolean; mode: GatewayMode; message: string }> {
     const res = await fetch('/api/knowledge/mode', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'NexPharma-UI' },
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify({ mode }),
     });
     return res.json();
@@ -445,19 +529,21 @@ export const knowledgeClient = {
   async probeIntegration(identity: OpenBotIdentity): Promise<IntegrationProbeResult> {
     const res = await fetch('/api/integration/probe', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('执行联调探针失败');
     return res.json();
   },
 
-  async getOutboxStatus(): Promise<OutboxStatusResponse> {
-    const res = await fetch('/api/integration/outbox');
+  async getOutboxStatus(identity?: OpenBotIdentity): Promise<OutboxStatusResponse> {
+    const res = await fetch('/api/integration/outbox', {
+      headers: await buildAuthHeaders(identity),
+    });
     if (!res.ok) throw new Error('加载 Outbox 状态失败');
     return res.json();
   },
 
-  async replayOutbox(): Promise<{
+  async replayOutbox(identity?: OpenBotIdentity): Promise<{
     attempted: number;
     delivered: number;
     failed: number;
@@ -466,7 +552,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/integration/outbox/replay', {
       method: 'POST',
-      headers: { 'X-Requested-With': 'NexPharma-UI' },
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('重放 Outbox 失败');
     return res.json();
@@ -478,7 +564,7 @@ export const knowledgeClient = {
   ): Promise<CroHandoffListResponse> {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/integration/openbot/cro-handoffs${query}`, {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载 OpenBot 外协跟进机器人队列失败');
     return res.json();
@@ -503,7 +589,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; status: number; handoff?: OpenBotCroHandoff; message?: string }> {
     const res = await fetch('/api/integration/openbot/cro-handoffs', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: 'HUMAN_CONFIRMED_AGENT',
         signatureMeaning: '科学家确认派单并委托 OpenBot CRO 机器人跟进邮件',
       }),
@@ -534,7 +620,7 @@ export const knowledgeClient = {
       `/api/integration/openbot/cro-handoffs/${encodeURIComponent(handoffId)}/followup`,
       {
         method: 'POST',
-        headers: buildIdentityHeaders(identity, {
+        headers: await buildAuthHeaders(identity, {
           actorType: action === 'cro_ack' ? 'HUMAN' : 'HUMAN_CONFIRMED_AGENT',
         }),
         body: JSON.stringify({ action, note }),
@@ -561,7 +647,7 @@ export const knowledgeClient = {
   ): Promise<{ summary: AutomationSummary; proposals: AgentProposalRecord[] }> {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/integration/openbot/proposals${query}`, {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载数字人待审提案失败');
     return res.json();
@@ -577,7 +663,7 @@ export const knowledgeClient = {
       `/api/integration/openbot/proposals/${encodeURIComponent(proposalId)}/review`,
       {
         method: 'POST',
-        headers: buildIdentityHeaders(identity, {
+        headers: await buildAuthHeaders(identity, {
           actorType: decision === 'approve' ? 'HUMAN_CONFIRMED_AGENT' : 'HUMAN',
           signatureMeaning: decision === 'approve' ? '科学家复核批准数字人提案执行' : '科学家驳回数字人提案',
         }),
@@ -597,7 +683,7 @@ export const knowledgeClient = {
   ): Promise<{ summary: AutomationSummary; jobs: Ai4sComputeJob[] }> {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/ai4s/jobs${query}`, {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载 AI4S 科学模型作业失败');
     return res.json();
@@ -614,7 +700,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; status: number; job?: Ai4sComputeJob; event?: NexPharmaDomainEvent; message?: string }> {
     const res = await fetch('/api/ai4s/jobs', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify(params),
     });
     const body = await res.json().catch(() => ({}));
@@ -630,7 +716,7 @@ export const knowledgeClient = {
   ): Promise<{ summary: AutomationSummary; events: NexPharmaDomainEvent[] }> {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/integration/openbot/events${query}`, {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载 OpenBot 事件总线失败');
     return res.json();
@@ -654,7 +740,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; status: number; event?: NexPharmaDomainEvent; message?: string }> {
     const res = await fetch('/api/integration/openbot/events/emit', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify(params),
     });
     const body = await res.json().catch(() => ({}));
@@ -677,7 +763,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/integration/openbot/autonomous-cycle', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify({ projectId }),
     });
     const body = await res.json().catch(() => ({}));
@@ -693,7 +779,7 @@ export const knowledgeClient = {
   ): Promise<{ spaceId: string; pipelineCode: string; total: number; hits: KnowledgeAssetHit[] }> {
     const res = await fetch('/api/knowledge/v2/retrieval/search', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify(params),
     });
     if (!res.ok) {
@@ -709,7 +795,7 @@ export const knowledgeClient = {
   ): Promise<CitationVerifyResult> {
     const res = await fetch('/api/knowledge/v2/citations/verify', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
       body: JSON.stringify(params),
     });
     if (!res.ok) {
@@ -737,7 +823,7 @@ export const knowledgeClient = {
   ): Promise<IngestResult> {
     const res = await fetch('/api/knowledge/v2/assets', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: params.actorType ?? 'HUMAN',
         signatureMeaning: params.signatureMeaning,
         idempotencyKey: `idem_${params.spaceId}_${params.snapshotRef}_${Date.now().toString(36)}`,
@@ -792,7 +878,7 @@ export const knowledgeClient = {
 
   async listAssets(spaceId: string, identity?: OpenBotIdentity): Promise<{ assets: KnowledgeAssetHit[] }> {
     const res = await fetch(`/api/knowledge/v2/assets?spaceId=${encodeURIComponent(spaceId)}`, {
-      headers: identity ? buildIdentityHeaders(identity) : undefined,
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -809,7 +895,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; space?: PipelineSpaceState; audit?: HashChainedAuditEvent; message?: string }> {
     const res = await fetch(`/api/knowledge/v2/spaces/${encodeURIComponent(spaceId)}/freeze`, {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: 'HUMAN',
         signatureMeaning: signatureMeaning || '申报期合规只读冻结审批',
       }),
@@ -827,7 +913,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; space?: PipelineSpaceState; audit?: HashChainedAuditEvent; message?: string }> {
     const res = await fetch(`/api/knowledge/v2/spaces/${encodeURIComponent(spaceId)}/unfreeze`, {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: 'HUMAN',
         signatureMeaning: 'QA 合规审批解除冻结',
       }),
@@ -844,7 +930,7 @@ export const knowledgeClient = {
   ): Promise<{ chainValid: boolean; totalCount: number; events: HashChainedAuditEvent[] }> {
     const q = spaceId ? `?spaceId=${encodeURIComponent(spaceId)}` : '';
     const res = await fetch(`/api/knowledge/v2/audit/events${q}`, {
-      headers: identity ? buildIdentityHeaders(identity) : undefined,
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -868,7 +954,7 @@ export const knowledgeClient = {
   ): Promise<{ toolName: string; spaceId: string; result: Record<string, unknown>; auditEventId: string }> {
     const res = await fetch('/api/mcp/invoke', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, { actorType: 'HUMAN_CONFIRMED_AGENT' }),
+      headers: await buildAuthHeaders(identity, { actorType: 'HUMAN_CONFIRMED_AGENT' }),
       body: JSON.stringify({ toolName, args }),
     });
     if (!res.ok) {
@@ -923,7 +1009,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/copilot/chat', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: 'HUMAN_CONFIRMED_AGENT',
         pipelineId: params.projectId,
       }),
@@ -947,7 +1033,7 @@ export const knowledgeClient = {
   async exportComplianceBundle(spaceId?: string, identity?: OpenBotIdentity): Promise<ComplianceAuditBundle> {
     const q = spaceId ? `?spaceId=${encodeURIComponent(spaceId)}` : '';
     const res = await fetch(`/api/knowledge/v2/audit/export${q}`, {
-      headers: identity ? buildIdentityHeaders(identity) : undefined,
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('导出 GxP 合规核查包失败');
     return res.json();
@@ -955,7 +1041,7 @@ export const knowledgeClient = {
 
   async getWorkbenchState<T>(identity?: OpenBotIdentity): Promise<T> {
     const res = await fetch('/api/nexpharma/state', {
-      headers: identity ? buildIdentityHeaders(identity) : undefined,
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载持久化工作台状态失败');
     return res.json();
@@ -968,7 +1054,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; status: number; message?: string }> {
     const res = await fetch('/api/nexpharma/state', {
       method: 'PUT',
-      headers: buildIdentityHeaders(identity, { pipelineId }),
+      headers: await buildAuthHeaders(identity, { pipelineId }),
       body: JSON.stringify(patch),
     });
     if (!res.ok) {
@@ -978,10 +1064,56 @@ export const knowledgeClient = {
     return { ok: true, status: res.status };
   },
 
+  async createPrimarySignature<T>(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      moleculeId: string;
+      actionType: 'pcc_lock' | 'negative_archive' | 'risk_waiver';
+      rationale: string;
+      reauthPasscode: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    signature?: T;
+    audit?: HashChainedAuditEvent;
+    error?: string;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/signatures', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        actorType: 'HUMAN',
+        pipelineId: payload.projectId,
+        signatureMeaning:
+          payload.actionType === 'negative_archive' ? '淘汰归档确认' : '发起审定',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: body.error || 'PRIMARY_SIGN_FAILED',
+        message: body.message || '一审电子签章写入失败',
+        audit: body.audit,
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      signature: body.signature,
+      audit: body.audit,
+    };
+  },
+
   async coSignElectronicSignature<T>(
     identity: OpenBotIdentity,
     sigId: string,
     coSignNote: string,
+    reauthPasscode?: string,
   ): Promise<{
     ok: boolean;
     status: number;
@@ -992,11 +1124,11 @@ export const knowledgeClient = {
   }> {
     const res = await fetch(`/api/nexpharma/signatures/${encodeURIComponent(sigId)}/cosign`, {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         actorType: 'HUMAN',
         signatureMeaning: '21 CFR Part 11 质量复核批准',
       }),
-      body: JSON.stringify({ coSignNote }),
+      body: JSON.stringify({ coSignNote, reauthPasscode }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -1016,12 +1148,19 @@ export const knowledgeClient = {
     };
   },
 
-  async resetDemoBaseline<T>(): Promise<{ state: T; gateway: GatewayStatusResponse }> {
+  async resetDemoBaseline<T>(
+    identity?: OpenBotIdentity,
+    reauthPasscode?: string,
+  ): Promise<{ state: T; gateway: GatewayStatusResponse }> {
     const res = await fetch('/api/nexpharma/state/reset', {
       method: 'POST',
-      headers: { 'X-Requested-With': 'NexPharma-UI' },
+      headers: await buildAuthHeaders(identity),
+      body: JSON.stringify({ confirmReset: true, reauthPasscode }),
     });
-    if (!res.ok) throw new Error('重置基线数据失败');
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '重置基线数据失败');
+    }
     return res.json();
   },
 
@@ -1031,7 +1170,7 @@ export const knowledgeClient = {
   ): Promise<import('../types/discovery').ExecutiveRoiSnapshot> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/roi-metrics${q}`, {
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: projectId && projectId !== 'ALL' ? projectId : undefined,
       }),
     });
@@ -1048,7 +1187,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; snapshots: import('../types/discovery').ScientificDatasetSnapshot[] }> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/datasets${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1075,7 +1214,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/datasets', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1100,7 +1239,7 @@ export const knowledgeClient = {
     identity: OpenBotIdentity,
   ): Promise<{ ok: boolean; targets: import('../types/discovery').TargetScoutCandidate[] }> {
     const res = await fetch('/api/nexpharma/targets', {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1125,7 +1264,7 @@ export const knowledgeClient = {
       `/api/nexpharma/targets/${encodeURIComponent(targetId)}/initiate-pipeline`,
       {
         method: 'POST',
-        headers: buildIdentityHeaders(identity, { actorType: 'HUMAN' }),
+        headers: await buildAuthHeaders(identity, { actorType: 'HUMAN' }),
       },
     );
     const body = await res.json().catch(() => ({}));
@@ -1152,7 +1291,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; batches: import('../types/discovery').PhysicsSyntheticBatch[] }> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/synthetic-data${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1179,7 +1318,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/synthetic-data/generate', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1207,7 +1346,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; jobs: import('../types/discovery').ExternalDataIngestionJob[] }> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/external-ingestion${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1232,7 +1371,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/external-ingestion/run', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1260,7 +1399,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; runs: import('../types/discovery').AutoLabRun[] }> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/autolab/runs${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1285,7 +1424,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/autolab/runs', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1318,7 +1457,7 @@ export const knowledgeClient = {
       `/api/nexpharma/autolab/runs/${encodeURIComponent(runId)}/ingest`,
       {
         method: 'POST',
-        headers: buildIdentityHeaders(identity, {
+        headers: await buildAuthHeaders(identity, {
           pipelineId: projectId,
           actorType: 'HUMAN',
         }),
@@ -1351,7 +1490,7 @@ export const knowledgeClient = {
   }> {
     const q = `?projectId=${encodeURIComponent(projectId)}&moleculeId=${encodeURIComponent(moleculeId)}`;
     const res = await fetch(`/api/nexpharma/translational/ind-dossier${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1378,7 +1517,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/translational/ind-dossier/signoff', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1406,7 +1545,7 @@ export const knowledgeClient = {
   ): Promise<{ ok: boolean; models: import('../types/discovery').ModelRegistryRecord[] }> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     const res = await fetch(`/api/nexpharma/models${q}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1430,7 +1569,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/models/evaluate', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1460,7 +1599,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch(`/api/nexpharma/models/${encodeURIComponent(modelId)}/promote`, {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: projectId,
         actorType: 'HUMAN',
       }),
@@ -1498,7 +1637,7 @@ export const knowledgeClient = {
     };
   }> {
     const res = await fetch(`/api/nexpharma/fto?projectId=${encodeURIComponent(projectId)}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1527,7 +1666,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/fto/screen', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1573,7 +1712,7 @@ export const knowledgeClient = {
       `/api/nexpharma/fto/${encodeURIComponent(payload.patentId)}/mitigate`,
       {
         method: 'POST',
-        headers: buildIdentityHeaders(identity, {
+        headers: await buildAuthHeaders(identity, {
           pipelineId: payload.projectId,
           actorType: 'HUMAN',
         }),
@@ -1618,7 +1757,7 @@ export const knowledgeClient = {
       qs.set('targetSampleSize', String(params.targetSampleSize));
     }
     const res = await fetch(`/api/nexpharma/clinical/protocol?${qs.toString()}`, {
-      headers: buildIdentityHeaders(identity, { pipelineId: params.projectId }),
+      headers: await buildAuthHeaders(identity, { pipelineId: params.projectId }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1644,7 +1783,7 @@ export const knowledgeClient = {
   }> {
     const res = await fetch('/api/nexpharma/clinical/protocol/freeze', {
       method: 'POST',
-      headers: buildIdentityHeaders(identity, {
+      headers: await buildAuthHeaders(identity, {
         pipelineId: payload.projectId,
         actorType: 'HUMAN',
       }),
@@ -1679,7 +1818,7 @@ export const knowledgeClient = {
     }>;
   }> {
     const res = await fetch('/api/nexpharma/connectors/status', {
-      headers: buildIdentityHeaders(identity),
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));

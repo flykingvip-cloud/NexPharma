@@ -9,6 +9,7 @@
  *    or by the frontend CRO Operations Assistant `agt-nexpharma-cro-lead` via MCP).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -146,7 +147,7 @@ export class CroCommGovernanceStore {
   private persist(next: PersistedCroCommState): void {
     if (!this.storagePath) return;
     fs.mkdirSync(path.dirname(this.storagePath), { recursive: true });
-    const tmp = `${this.storagePath}.tmp`;
+    const tmp = `${this.storagePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
     fs.renameSync(tmp, this.storagePath);
   }

@@ -43,7 +43,7 @@ interface AuditDrawerProps {
   onFreezeSpace: (reason: string) => Promise<void>;
   onUnfreezeSpace: (reason: string) => Promise<void>;
   onExportComplianceBundle: () => Promise<void>;
-  onResetBaseline: () => Promise<void>;
+  onResetBaseline: (reauthPasscode?: string) => Promise<void>;
   onProbeIntegration?: () => Promise<IntegrationProbeResult>;
 }
 
@@ -88,6 +88,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   );
   const [freezeErr, setFreezeErr] = useState<string>('');
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
+  const [resetPasscode, setResetPasscode] = useState<string>('');
   const [exporting, setExporting] = useState<boolean>(false);
   const [probing, setProbing] = useState<boolean>(false);
   const [probeResult, setProbeResult] = useState<IntegrationProbeResult | null>(null);
@@ -624,24 +625,38 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                     重置至初始演示基线
                   </button>
                 ) : (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await onResetBaseline();
-                        setConfirmReset(false);
-                      }}
-                      className="px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-white font-medium"
-                    >
-                      确认清空并恢复基线
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReset(false)}
-                      className="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700"
-                    >
-                      取消
-                    </button>
+                  <div className="space-y-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={resetPasscode}
+                      onChange={(e) => setResetPasscode(e.target.value)}
+                      placeholder="请输入 21 CFR Part 11 二次认证口令 (≥6位) 以确认重置..."
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-rose-600"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await onResetBaseline(resetPasscode.trim());
+                          setResetPasscode('');
+                          setConfirmReset(false);
+                        }}
+                        className="px-3 py-1.5 rounded-md bg-rose-700 hover:bg-rose-800 text-white font-medium"
+                      >
+                        确认清空并恢复基线
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetPasscode('');
+                          setConfirmReset(false);
+                        }}
+                        className="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700"
+                      >
+                        取消
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

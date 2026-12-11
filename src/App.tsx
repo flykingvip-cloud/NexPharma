@@ -38,7 +38,6 @@ import type {
 import {
   ACTIVE_LEARNING_POLICY_LABELS,
   applyCroAssayBatch,
-  buildClientSignatureDigest,
   reserveBatchInventory,
   runActiveLearningRetrain,
   STATUS_LABELS,
@@ -641,7 +640,7 @@ export default function App() {
         electronicSignatures?: ElectronicSignatureRecord[];
         dmtaRounds?: DmtaRoundStat[];
         projects?: ProjectInfo[];
-      }>()
+      }>(identity)
       .then((snap) => {
         if (!mounted) return;
         if (Array.isArray(snap.projects) && snap.projects.length > 0) {
@@ -677,7 +676,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [identity]);
 
   const persistWorkbench = useCallback(
     (
@@ -689,7 +688,6 @@ export default function App() {
         tppProfiles: Record<string, TppProfile>;
         assayQcHistory: AssayImportBatch[];
         compoundBatches: CompoundBatch[];
-        electronicSignatures: ElectronicSignatureRecord[];
         dmtaRounds: DmtaRoundStat[];
       }>,
     ) => {
@@ -767,7 +765,7 @@ export default function App() {
     }
   };
 
-  const handleResetBaseline = async () => {
+  const handleResetBaseline = async (reauthPasscode?: string) => {
     try {
       const res = await knowledgeClient.resetDemoBaseline<{
         molecules: MoleculeCandidate[];
@@ -779,7 +777,7 @@ export default function App() {
         compoundBatches?: CompoundBatch[];
         electronicSignatures?: ElectronicSignatureRecord[];
         dmtaRounds?: DmtaRoundStat[];
-      }>();
+      }>(identity, reauthPasscode);
       setMolecules(res.state.molecules);
       setTasks(res.state.tasks);
       setAnnotations(res.state.annotations);
@@ -791,8 +789,8 @@ export default function App() {
       setDmtaRounds(res.state.dmtaRounds ?? DMTA_ROUNDS);
       await refreshKnowledgeState();
       showNotice('已恢复 灵犀药枢-NexPharma 工作台与 KnowledgeOS 审计链至初始演示基线');
-    } catch {
-      showNotice('重置基线数据失败', 'error');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '重置基线数据失败', 'error');
     }
   };
 
@@ -961,10 +959,11 @@ export default function App() {
     status: CandidateStatus,
     note: string,
     rejectionReason?: string,
-  ) => {
+    reauthPasscode?: string,
+  ): Promise<boolean> => {
     const ts = nowTimestamp();
     const target = molecules.find((m) => m.id === moleculeId);
-    if (!target) return;
+    if (!target) return false;
 
     const sigMeaning =
       status === 'locked'
@@ -972,6 +971,29 @@ export default function App() {
         : status === 'rejected'
           ? `${identity.role}淘汰负样本归档确认`
           : `${identity.role}门控状态变更`;
+
+    // 21 CFR Part 11 append-only server signature ceremony BEFORE mutating state
+    if (status === 'locked' || status === 'rejected') {
+      const rationaleText = rejectionReason ?? note;
+      const sigRes = await knowledgeClient.createPrimarySignature<ElectronicSignatureRecord>(
+        identity,
+        {
+          projectId: target.projectId,
+          moleculeId,
+          actionType: status === 'locked' ? 'pcc_lock' : 'negative_archive',
+          rationale: rationaleText,
+          reauthPasscode: reauthPasscode?.trim() || '',
+        },
+      );
+      if (!sigRes.ok || !sigRes.signature) {
+        showNotice(
+          `HTTP ${sigRes.status} ${sigRes.error || 'PRIMARY_SIGN_BLOCKED'}：${sigRes.message || '电子签核二次认证失败'}`,
+          'error',
+        );
+        return false;
+      }
+      setElectronicSignatures((prev) => [sigRes.signature!, ...prev]);
+    }
 
     const ingestRes = await knowledgeClient.ingestAsset(identity, {
       spaceId: activeSpaceId,
@@ -987,7 +1009,7 @@ export default function App() {
       redactSmiles: true,
     });
 
-    if (await handleBlockedIngest(ingestRes)) return;
+    if (await handleBlockedIngest(ingestRes)) return false;
 
     const nextMolecules = molecules.map((m) =>
       m.id === moleculeId
@@ -1003,32 +1025,9 @@ export default function App() {
     );
     setMolecules(nextMolecules);
 
-    let nextSigs = electronicSignatures;
-    if (status === 'locked' || status === 'rejected') {
-      const sigId = `ESIG-2026-${String(electronicSignatures.length + 1).padStart(3, '0')}`;
-      const rationaleText = rejectionReason ?? note;
-      const newSig: ElectronicSignatureRecord = {
-        id: sigId,
-        projectId: target.projectId,
-        moleculeId,
-        actionType: status === 'locked' ? 'pcc_lock' : 'negative_archive',
-        meaning: status === 'locked' ? '发起审定' : '淘汰归档确认',
-        signerActor: identity.actor,
-        signerRole: identity.role,
-        rationale: rationaleText,
-        timestamp: ts,
-        signatureHash: buildClientSignatureDigest(
-          `${sigId}|${moleculeId}|${identity.actor}|${status}|${ts}|${rationaleText}`,
-        ),
-        status: 'pending_cosign',
-      };
-      nextSigs = [newSig, ...electronicSignatures];
-      setElectronicSignatures(nextSigs);
-    }
-
-    persistWorkbench({ molecules: nextMolecules, electronicSignatures: nextSigs });
+    persistWorkbench({ molecules: nextMolecules });
     showNotice(
-      `${moleculeId} 已更新为「${STATUS_LABELS[status]}」并生成电子签核记录 (${ingestRes.asset?.docId ?? 'OK'})`,
+      `${moleculeId} 已更新为「${STATUS_LABELS[status]}」并由服务端生成 HMAC-SHA256 电子签核记录 (${ingestRes.asset?.docId ?? 'OK'})`,
     );
     emitOpenBotEvent({
       eventType: 'DECISION_RECORDED',
@@ -1038,6 +1037,7 @@ export default function App() {
       traceId: ingestRes.audit?.v21Trace?.trace_id,
     });
     await refreshKnowledgeState();
+    return true;
   };
 
   // Site lock / unlock -> Persisted to KnowledgeOS audit & enforces 403/409
@@ -1570,11 +1570,16 @@ export default function App() {
   };
 
   // 21 CFR Part 11 Four-Eyes Electronic Co-Sign (server-enforced Four-Eyes 403 & Frozen 409)
-  const handleCoSignSignature = async (sigId: string, coSignNote: string): Promise<boolean> => {
+  const handleCoSignSignature = async (
+    sigId: string,
+    coSignNote: string,
+    reauthPasscode?: string,
+  ): Promise<boolean> => {
     const res = await knowledgeClient.coSignElectronicSignature<ElectronicSignatureRecord>(
       identity,
       sigId,
       coSignNote,
+      reauthPasscode,
     );
     if (!res.ok || !res.signature) {
       showNotice(
@@ -1587,7 +1592,7 @@ export default function App() {
     const updated = res.signature;
     setElectronicSignatures((prev) => prev.map((s) => (s.id === sigId ? updated : s)));
     showNotice(
-      `21 CFR Part 11 双人复核通过：${sigId} 已由 ${updated.coSignerActor} 签章批准（SHA-256: ${updated.coSignHash?.slice(0, 10)}…）`,
+      `21 CFR Part 11 双人复核通过：${sigId} 已由 ${updated.coSignerActor} 签章批准（HMAC-SHA256: ${updated.coSignHash?.slice(0, 10)}…）`,
     );
     emitOpenBotEvent({
       eventType: 'COMPLIANCE_COSIGN_APPROVED',
@@ -1839,26 +1844,23 @@ export default function App() {
         showNotice(`已批准执行提案 ${proposal.proposalId}（已同步沉淀至分子批注与知识库经验胶囊）`);
       } else if (proposal.proposalType === 'project_initiation') {
         try {
-          const stateRes = await fetch('/api/nexpharma/state');
-          if (stateRes.ok) {
-            const snap = (await stateRes.json()) as {
-              projects?: ProjectInfo[];
-              molecules?: MoleculeCandidate[];
-              tppProfiles?: Record<string, TppProfile>;
-              dmtaRounds?: DmtaRoundStat[];
-            };
-            if (Array.isArray(snap.projects) && snap.projects.length > 0) {
-              setProjects(snap.projects);
-            }
-            if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
-              setMolecules(snap.molecules);
-            }
-            if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
-              setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
-            }
-            if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
-              setDmtaRounds(snap.dmtaRounds);
-            }
+          const snap = await knowledgeClient.getWorkbenchState<{
+            projects?: ProjectInfo[];
+            molecules?: MoleculeCandidate[];
+            tppProfiles?: Record<string, TppProfile>;
+            dmtaRounds?: DmtaRoundStat[];
+          }>(identity);
+          if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+            setProjects(snap.projects);
+          }
+          if (Array.isArray(snap.molecules) && snap.molecules.length > 0) {
+            setMolecules(snap.molecules);
+          }
+          if (snap.tppProfiles && typeof snap.tppProfiles === 'object') {
+            setTppProfiles({ ...INITIAL_TPP_PROFILES, ...snap.tppProfiles });
+          }
+          if (Array.isArray(snap.dmtaRounds) && snap.dmtaRounds.length > 0) {
+            setDmtaRounds(snap.dmtaRounds);
           }
         } catch {
           // Non-blocking refresh
