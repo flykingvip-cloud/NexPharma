@@ -15,6 +15,7 @@ import path from 'node:path';
 import type {
   DataBiasDiagnostic,
   DataBiasIssue,
+  DatasetEvidenceRow,
   DatasetSourceBreakdown,
   DmtaRoundStat,
   ModelBenchmarkReport,
@@ -366,6 +367,8 @@ export class DatasetRegistryStore {
     notes?: string;
     includeSyntheticTier?: boolean;
     includeExternalTier?: boolean;
+    physicsIngestedCount?: number;
+    externalIngestedCount?: number;
     createdBy: string;
     molecules: MoleculeCandidate[];
     rounds: DmtaRoundStat[];
@@ -379,16 +382,14 @@ export class DatasetRegistryStore {
     const projMols = params.molecules.filter((m) => m.projectId === params.projectId);
     const projRounds = params.rounds.filter((r) => r.projectId === params.projectId);
     const latestRound = projRounds[projRounds.length - 1];
-    const wetAddedFromMols = projMols.filter((m) => m.ic50WetNm !== null).length * 4;
-    const wetGold = Math.max(
-      24,
-      (latestRound?.newSamplesIngested ?? 20) + Math.max(6, wetAddedFromMols),
+    const measuredMols = projMols.filter(
+      (m) => m.ic50WetNm !== null && m.ic50WetProvenance === 'measured',
     );
+    const wetGold = measuredMols.length;
     const includeSynthetic = params.includeSyntheticTier !== false;
     const includeExternal = params.includeExternalTier !== false;
-
-    const physicsSynthetic = includeSynthetic ? Math.round(wetGold * 1.55) : 0;
-    const externalCurated = includeExternal ? Math.round(wetGold * 0.95) : 0;
+    const physicsSynthetic = includeSynthetic ? Math.max(0, params.physicsIngestedCount ?? 0) : 0;
+    const externalCurated = includeExternal ? Math.max(0, params.externalIngestedCount ?? 0) : 0;
     const rejectedNegative = Math.max(
       6,
       projMols.filter((m) => m.status === 'rejected' || m.lineageOutcome === 'rejected').length * 5 + 5,
@@ -427,12 +428,21 @@ export class DatasetRegistryStore {
       sourceBreakdown,
       notes:
         params.notes?.trim().slice(0, 400) ||
-        `已冻结三层来源科学数据集（湿实验金标 ${wetGold} / 物理模拟 ${physicsSynthetic} / 外部清洗 ${externalCurated}），用于下一轮 Scaffold-Split 评测与主动学习重训。`,
+        `已冻结现有记录（实测 ${wetGold} / 已回传物理结果 ${physicsSynthetic} / 已回传外部记录 ${externalCurated}）。未返回的作业不计入条数。`,
     };
+    const rows: DatasetEvidenceRow[] = measuredMols.map((mol) => ({
+      rowId: `${datasetId}:${mol.id}`,
+      moleculeOrCompoundId: mol.id,
+      structure: mol.smilesOrSeq,
+      label: `${mol.ic50WetNm} nM`,
+      source: 'measured',
+      sourceRef: mol.id,
+    }));
 
     const snapshot: ScientificDatasetSnapshot = {
       ...core,
-      sha256: sha256Hex(core),
+      rows,
+      sha256: sha256Hex({ ...core, rows }),
       benchmark,
       biasDiagnostic,
     };

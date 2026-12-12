@@ -2470,6 +2470,14 @@ export function createNexPharmaApp(): express.Express {
       notes: typeof req.body?.notes === 'string' ? req.body.notes.trim() : undefined,
       includeSyntheticTier: req.body?.includeSyntheticTier !== false,
       includeExternalTier: req.body?.includeExternalTier !== false,
+      physicsIngestedCount: scienceEngineStore
+        .listSyntheticBatches(projectId)
+        .filter((batch) => batch.status === 'ingested')
+        .reduce((sum, batch) => sum + batch.passedQcCount, 0),
+      externalIngestedCount: scienceEngineStore
+        .listExternalJobs(projectId)
+        .filter((job) => job.status === 'ingested')
+        .reduce((sum, job) => sum + job.qualityPassedCount, 0),
       createdBy: actor,
       molecules: state.molecules,
       rounds: state.dmtaRounds,
@@ -2701,7 +2709,7 @@ export function createNexPharmaApp(): express.Express {
     res.json({ ok: true, batches: scienceEngineStore.listSyntheticBatches(projectId) });
   });
 
-  app.post('/api/nexpharma/synthetic-data/generate', (req, res) => {
+  app.post('/api/nexpharma/synthetic-data/generate', async (req, res) => {
     const role = getRole(req);
     const actor = getActor(req);
     const traceId = getTraceId(req);
@@ -2779,7 +2787,7 @@ export function createNexPharmaApp(): express.Express {
       molecules: state.molecules,
       rounds: state.dmtaRounds,
     });
-    const batch = scienceEngineStore.generateSyntheticBatch({
+    let batch = scienceEngineStore.generateSyntheticBatch({
       projectId,
       method: methodRaw as keyof typeof PHYSICS_METHOD_META,
       targetBiasGap,
@@ -2788,19 +2796,58 @@ export function createNexPharmaApp(): express.Express {
       createdBy: actor,
       linkedDatasetId: existingDatasets[0]?.datasetId ?? null,
     });
-
-    const updatedDataset = datasetRegistryStore.augmentTierCounts({
-      projectId,
-      syntheticDelta: batch.passedQcCount,
-      molecules: state.molecules,
-      rounds: state.dmtaRounds,
-    });
+    const computeGateway = process.env.AI4S_MODEL_GATEWAY_URL?.trim();
+    if (computeGateway) {
+      try {
+        const molecules = state.molecules
+          .filter((mol) => mol.projectId === projectId)
+          .slice(0, batch.requestedCount);
+        const gatewayRes = await fetch(`${computeGateway}/jobs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Trace-Id': traceId ?? '' },
+          body: JSON.stringify({
+            jobId: batch.batchId,
+            projectId,
+            taskType: methodRaw,
+            moleculeIds: molecules.map((mol) => mol.id),
+            smilesList: molecules.map((mol) => ({ id: mol.id, smiles: mol.smilesOrSeq })),
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (gatewayRes.ok) {
+          const payload = (await gatewayRes.json().catch(() => ({}))) as {
+            records?: Array<{ moleculeId: string; deltaG: number; rmsdAngstrom: number; confidence: number }>;
+          };
+          if (Array.isArray(payload.records)) {
+            const ingested = scienceEngineStore.ingestSyntheticRecords({
+              batchId: batch.batchId,
+              records: payload.records,
+            });
+            if (ingested) batch = ingested;
+          }
+        }
+      } catch {
+        // Stay queued. Do not invent RMSD or ΔG.
+      }
+    }
+    const updatedDataset =
+      batch.status === 'ingested' && batch.passedQcCount > 0
+        ? datasetRegistryStore.augmentTierCounts({
+            projectId,
+            syntheticDelta: batch.passedQcCount,
+            molecules: state.molecules,
+            rounds: state.dmtaRounds,
+          })
+        : null;
 
     const audit = knowledgeGateway.ingestAsset({
       spaceId: projectId,
       category: 'DMTA 决策快照',
-      title: `物理合成数据入库 ${batch.batchId} · ${batch.methodLabel}`,
-      content: `${batch.notes} 目标缺口：${batch.targetBiasGap}。平均 ΔG=${batch.meanDeltaG} kcal/mol，通过率 ${batch.passRatePct}%。`,
+      title:
+        batch.status === 'ingested'
+          ? `物理计算结果入库 ${batch.batchId} · ${batch.methodLabel}`
+          : `物理计算作业排队 ${batch.batchId} · ${batch.methodLabel}`,
+      content: batch.notes,
       moleculeIds: state.molecules
         .filter((m) => m.projectId === projectId)
         .slice(0, 6)
@@ -2809,10 +2856,18 @@ export function createNexPharmaApp(): express.Express {
       actor,
       role,
       traceId,
-      signatureMeaning: '物理合成数据置信度门控通过并入库',
+      signatureMeaning:
+        batch.status === 'ingested'
+          ? '物理计算逐分子结果通过置信度门控并入库'
+          : '物理计算作业已排队，尚无逐分子结果',
     });
 
-    res.status(201).json({ ok: true, batch, updatedDataset, audit: audit.body });
+    res.status(batch.status === 'ingested' ? 201 : 202).json({
+      ok: true,
+      batch,
+      updatedDataset,
+      audit: audit.body,
+    });
   });
 
   app.get('/api/nexpharma/external-ingestion', (req, res) => {
@@ -2856,7 +2911,7 @@ export function createNexPharmaApp(): express.Express {
     res.json({ ok: true, jobs: scienceEngineStore.listExternalJobs(projectId) });
   });
 
-  app.post('/api/nexpharma/external-ingestion/run', (req, res) => {
+  app.post('/api/nexpharma/external-ingestion/run', async (req, res) => {
     const role = getRole(req);
     const actor = getActor(req);
     const traceId = getTraceId(req);
@@ -2931,26 +2986,67 @@ export function createNexPharmaApp(): express.Express {
       molecules: state.molecules,
       rounds: state.dmtaRounds,
     });
-    const job = scienceEngineStore.runExternalIngestion({
+    let job = scienceEngineStore.runExternalIngestion({
       projectId,
       source: sourceRaw as keyof typeof EXTERNAL_SOURCE_META,
       queryTopic,
       createdBy: actor,
       linkedDatasetId: existingDatasets[0]?.datasetId ?? null,
     });
-
-    const updatedDataset = datasetRegistryStore.augmentTierCounts({
-      projectId,
-      externalDelta: job.qualityPassedCount,
-      molecules: state.molecules,
-      rounds: state.dmtaRounds,
-    });
+    const externalGateway = process.env.EXTERNAL_DATA_GATEWAY_URL?.trim();
+    if (externalGateway) {
+      try {
+        const gatewayRes = await fetch(`${externalGateway}/queries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Trace-Id': traceId ?? '' },
+          body: JSON.stringify({
+            jobId: job.jobId,
+            projectId,
+            source: sourceRaw,
+            queryTopic,
+            limit: 200,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (gatewayRes.ok) {
+          const payload = (await gatewayRes.json().catch(() => ({}))) as {
+            records?: Array<{
+              compoundId: string;
+              smiles?: string;
+              activityNm?: number;
+              sourceRecordId: string;
+            }>;
+          };
+          if (Array.isArray(payload.records)) {
+            const ingested = scienceEngineStore.ingestExternalRecords({
+              jobId: job.jobId,
+              records: payload.records,
+            });
+            if (ingested) job = ingested;
+          }
+        }
+      } catch {
+        // Stay queued. Do not invent fetch counts.
+      }
+    }
+    const updatedDataset =
+      job.status === 'ingested' && job.qualityPassedCount > 0
+        ? datasetRegistryStore.augmentTierCounts({
+            projectId,
+            externalDelta: job.qualityPassedCount,
+            molecules: state.molecules,
+            rounds: state.dmtaRounds,
+          })
+        : null;
 
     const audit = knowledgeGateway.ingestAsset({
       spaceId: projectId,
       category: '专利 FTO',
-      title: `外部科学数据清洗入库 ${job.jobId} · ${job.sourceLabel}`,
-      content: `主题「${job.queryTopic}」共抽取 ${job.rawFetchedCount} 条，去重标准化 ${job.deduplicatedCount} 条，质控通过 ${job.qualityPassedCount} 条（均分 ${job.avgQualityScore}）已自动并入 Tier-3 外部清洗集。`,
+      title:
+        job.status === 'ingested'
+          ? `外部科学数据入库 ${job.jobId} · ${job.sourceLabel}`
+          : `外部数据作业排队 ${job.jobId} · ${job.sourceLabel}`,
+      content: job.highlights.join(' '),
       moleculeIds: state.molecules
         .filter((m) => m.projectId === projectId)
         .slice(0, 6)
@@ -2959,10 +3055,18 @@ export function createNexPharmaApp(): express.Express {
       actor,
       role,
       traceId,
-      signatureMeaning: '外部公开数据清洗去重与标准化入库确认',
+      signatureMeaning:
+        job.status === 'ingested'
+          ? '外部数据网关记录已去重并入库'
+          : '外部数据作业已排队，尚无化合物记录',
     });
 
-    res.status(201).json({ ok: true, job, updatedDataset, audit: audit.body });
+    res.status(job.status === 'ingested' ? 201 : 202).json({
+      ok: true,
+      job,
+      updatedDataset,
+      audit: audit.body,
+    });
   });
 
   // ==================== Phase 3: Self-Driving Lab (SDL) & Preclinical Translational / IND CTD ====================

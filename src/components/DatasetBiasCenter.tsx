@@ -193,7 +193,9 @@ export const DatasetBiasCenter: React.FC<DatasetBiasCenterProps> = ({
         onDatasetFrozen?.(res.updatedDataset);
       }
       onNotify?.(
-        `物理合成批次 ${res.batch.batchId} 完成：${res.batch.passedQcCount}/${res.batch.requestedCount} 条通过置信度门控并自动并入 Tier-2 训练集`,
+        res.batch.status === 'ingested'
+          ? `物理计算批次 ${res.batch.batchId} 已入库：${res.batch.passedQcCount}/${res.batch.generatedCount} 条通过置信度门控`
+          : `物理计算批次 ${res.batch.batchId} 已排队。网关未返回逐分子结果，未写入 Tier-2。`,
       );
     } finally {
       setRunningSim(false);
@@ -224,7 +226,9 @@ export const DatasetBiasCenter: React.FC<DatasetBiasCenterProps> = ({
         onDatasetFrozen?.(res.updatedDataset);
       }
       onNotify?.(
-        `外部清洗任务 ${res.job.jobId} 完成：去重标准化后 ${res.job.qualityPassedCount} 条高质量记录已并入 Tier-3 外部对照集`,
+        res.job.status === 'ingested'
+          ? `外部数据任务 ${res.job.jobId} 已入库：去重后 ${res.job.qualityPassedCount} 条带活性记录`
+          : `外部数据任务 ${res.job.jobId} 已排队。网关未返回化合物记录，未写入 Tier-3。`,
       );
     } finally {
       setRunningExt(false);
@@ -790,8 +794,10 @@ export const DatasetBiasCenter: React.FC<DatasetBiasCenterProps> = ({
                           <div className="text-[11px] text-slate-500">{b.passRatePct}% 放行</div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                          <div>{b.meanRmsdAngstrom} Å</div>
-                          <div className="text-[11px] text-slate-500">{b.meanDeltaG} kcal/mol</div>
+                          <div>{b.meanRmsdAngstrom === null ? '—' : `${b.meanRmsdAngstrom} Å`}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {b.meanDeltaG === null ? '排队中' : `${b.meanDeltaG} kcal/mol`}
+                          </div>
                         </td>
                         <td className="py-3 px-4 font-mono tabular-nums text-slate-700">
                           ≥ {b.confidenceThreshold}
