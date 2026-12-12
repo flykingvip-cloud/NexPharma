@@ -139,14 +139,18 @@ export function PlatformDirectory(props: { onClose: () => void }) {
 
         {tab === 'workers' && (
           <ul className="mt-5 divide-y divide-slate-200">
-            {(data?.digitalWorkers ?? []).map((worker) => {
+            {(data?.digitalWorkers ?? []).map((worker, index) => {
               const editing = editingWorkerId === worker.id;
+              const code = String(index + 1).padStart(2, '0');
               return (
                 <li key={worker.id} className="py-4">
                   <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold">{worker.name}</h3>
-                      <p className="mt-1 text-sm text-slate-600">{worker.duty}</p>
+                    <div className="flex min-w-0 gap-3">
+                      <span className="w-6 shrink-0 text-sm text-slate-400 tabular-nums">{code}</span>
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-semibold">{worker.name}</h3>
+                        <p className="mt-1 text-sm text-slate-600">{worker.duty}</p>
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -166,14 +170,14 @@ export function PlatformDirectory(props: { onClose: () => void }) {
                       aria-label={`${worker.name} 提示词`}
                       value={drafts[worker.id] ?? worker.activePrompt}
                       onChange={(event) => setDrafts((current) => ({ ...current, [worker.id]: event.target.value }))}
-                      className="mt-3 w-full min-h-20 rounded border border-slate-300 bg-white px-3 py-2 text-sm"
+                      className="mt-3 ml-9 w-[calc(100%-2.25rem)] min-h-20 rounded border border-slate-300 bg-white px-3 py-2 text-sm"
                     />
                   ) : (
-                    <p className="mt-3 text-sm leading-6 text-slate-700">{drafts[worker.id] ?? worker.activePrompt}</p>
+                    <p className="mt-3 ml-9 text-sm leading-6 text-slate-700">{drafts[worker.id] ?? worker.activePrompt}</p>
                   )}
                   <button
                     type="button"
-                    className="mt-2 rounded bg-slate-900 px-3 py-1.5 text-sm text-white"
+                    className="mt-2 ml-9 rounded bg-slate-900 px-3 py-1.5 text-sm text-white"
                     onClick={() => {
                       if (!editing) {
                         setEditingWorkerId(worker.id);
