@@ -409,10 +409,17 @@ export default function App() {
       verifiedParentOriginRef.current = parsedMsg.origin;
 
       if (parsedMsg.type === 'OPENBOT_IDENTITY_SYNC') {
-        const nextIdentity = parsedMsg.identity;
+        const synced = parsedMsg.identity;
+        const listed = OPENBOT_PROFILES.find(
+          (p) => p.actor === synced.actor && p.role === synced.role,
+        );
+        const nextIdentity =
+          listed ??
+          OPENBOT_PROFILES.find((p) => p.role === synced.role) ??
+          synced;
         setIdentity(nextIdentity);
-        if (!OPENBOT_PROFILES.some((p) => p.actor === nextIdentity.actor)) {
-          setSsoExternalProfile(nextIdentity);
+        if (!listed) {
+          setSsoExternalProfile(synced);
         }
 
         let resolvedProjectId = activeProjectIdRef.current;
