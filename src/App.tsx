@@ -39,7 +39,6 @@ import {
   ACTIVE_LEARNING_POLICY_LABELS,
   applyCroAssayBatch,
   reserveBatchInventory,
-  runActiveLearningRetrain,
   STATUS_LABELS,
   syncMoleculeWetLabData,
   type CandidateSortKey,
@@ -1604,46 +1603,19 @@ export default function App() {
     return true;
   };
 
-  // Active Learning Retraining Loop (audited, enforces 403/409)
-  const handleTriggerRetrain = async (policy: ActiveLearningPolicy): Promise<boolean> => {
-    const ts = nowTimestamp();
-    const simulated = runActiveLearningRetrain(
-      molecules,
-      dmtaRounds,
-      activeProject.id,
-      policy,
-      identity.actor,
-      ts,
-    );
-
-    const ingestRes = await knowledgeClient.ingestAsset(identity, {
-      spaceId: activeSpaceId,
-      category: 'DMTA 决策快照',
-      title: `主动学习模型重训发布：${activeProject.code} ${simulated.newRound.modelVersion}`,
-      content: `${simulated.newRound.triggerReason} 策略：${ACTIVE_LEARNING_POLICY_LABELS[policy]}，活性 RMSE ${simulated.newRound.potencyRmse} log，ADMET MAE ${simulated.newRound.admetMae}，命中率 ${simulated.newRound.hitRatePct}%。`,
-      moleculeIds: [],
-      snapshotRef: `${activeProject.code} · ${simulated.newRound.modelVersion}`,
-      eventType: 'DECISION_RECORDED',
-    });
-
-    if (await handleBlockedIngest(ingestRes)) return false;
-
-    setMolecules(simulated.nextMolecules);
-    setDmtaRounds(simulated.nextRounds);
-    persistWorkbench({
-      molecules: simulated.nextMolecules,
-      dmtaRounds: simulated.nextRounds,
-    });
-    showNotice(
-      `主动学习重训完成：已发布 ${simulated.newRound.modelVersion}（RMSE 收敛至 ${simulated.newRound.potencyRmse} log，管线不确定度同步更新）`,
-    );
+  // Queues a potency-model retrain. Does not publish a version or rewrite RMSE locally.
+  const handleTriggerRetrain = async (_policy: ActiveLearningPolicy): Promise<boolean> => {
+    const res = await knowledgeClient.queuePotencyRetrain(identity, activeProject.id);
+    if (!res.ok) {
+      showNotice(`HTTP ${res.status}：${res.message || '不能发布新模型'}`, 'error');
+      return false;
+    }
+    showNotice(res.message || '重训作业已排队');
     emitOpenBotEvent({
       eventType: 'ACTIVE_LEARNING_RETRAINED',
-      summary: `主动学习重训发布 ${simulated.newRound.modelVersion}（RMSE ${simulated.newRound.potencyRmse} log）`,
+      summary: res.message || `已提交 ${activeProject.code} 活性模型重训作业`,
       projectId: activeProject.id,
-      traceId: ingestRes.audit?.v21Trace?.trace_id,
     });
-    await refreshKnowledgeState();
     return true;
   };
 

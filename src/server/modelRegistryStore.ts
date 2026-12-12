@@ -248,6 +248,56 @@ export class ModelRegistryStore {
     return this.state.models.find((m) => m.modelId === modelId) ?? null;
   }
 
+  /**
+   * Registers a Challenger from holdout metrics supplied by the potency gateway.
+   * Metrics are not derived from sample counts.
+   */
+  public registerHoldoutChallenger(params: {
+    projectId: string;
+    name: string;
+    taskDomain: ModelTaskDomain;
+    datasetId: string;
+    datasetSha256: string;
+    sampleCount: number;
+    metrics: ModelEvalMetrics;
+    createdBy: string;
+  }): ModelRegistryRecord {
+    const meta = MODEL_TASK_META[params.taskDomain];
+    const projectModels = this.state.models.filter((m) => m.projectId === params.projectId);
+    const currentChampion =
+      projectModels.find(
+        (m) => m.stage === 'champion_prod' && m.taskDomain === params.taskDomain,
+      ) ?? null;
+    const gate = evaluateReleaseGate(params.metrics, currentChampion);
+    const seq = projectModels.length + 1;
+    const shortPrj = params.projectId.replace(/^PRJ-/, '').slice(0, 6).toUpperCase();
+    const core = {
+      modelId: `MDL-${shortPrj}-H${String(seq).padStart(2, '0')}`,
+      projectId: params.projectId,
+      name: params.name.trim().slice(0, 96),
+      version: `v1.${seq + 3}-Shadow`,
+      taskDomain: params.taskDomain,
+      taskDomainLabel: meta.label,
+      modalityScope: 'small_molecule' as const,
+      stage: 'challenger_shadow' as const,
+      trainingDatasetId: params.datasetId,
+      trainingDatasetSha256: params.datasetSha256.slice(0, 32),
+      sampleCount: params.sampleCount,
+      evalMetrics: params.metrics,
+      driftStatus: 'nominal' as const,
+      gatePassed: gate.passed,
+      gateSummary: gate.summary,
+      promotedBy: null,
+      promotedAt: null,
+      createdAt: nowIso(),
+      createdBy: params.createdBy,
+    };
+    const record: ModelRegistryRecord = { ...core, sha256: sha256Hex(core) };
+    this.state.models.unshift(record);
+    this.persist();
+    return record;
+  }
+
   public registerAndEvaluateModel(params: {
     projectId: string;
     name: string;

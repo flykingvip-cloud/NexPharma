@@ -689,6 +689,24 @@ export const knowledgeClient = {
     return res.json();
   },
 
+  async queuePotencyRetrain(
+    identity: OpenBotIdentity,
+    projectId: string,
+  ): Promise<{ ok: boolean; status: number; message?: string; action?: string }> {
+    const res = await fetch('/api/nexpharma/potency/retrain', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity),
+      body: JSON.stringify({ projectId }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { message?: string; action?: string };
+    return {
+      ok: res.ok,
+      status: res.status,
+      message: body.message,
+      action: body.action,
+    };
+  },
+
   async submitAi4sJob(
     identity: OpenBotIdentity,
     params: {

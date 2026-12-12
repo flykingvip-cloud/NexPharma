@@ -570,6 +570,7 @@ export class Phase3EngineStore {
     const simulatedDataCount =
       simulatedMetricCount + (isSimulatedIc50 ? 1 : 0) + (hasSimulatedAutoRun ? 1 : 0);
 
+    const wetIsMeasured = molecule.ic50WetProvenance === 'measured';
     const indBlockReasons: string[] = [];
     if (isSimulatedIc50 || simulatedMetricCount > 0) {
       indBlockReasons.push(
@@ -578,14 +579,23 @@ export class Phase3EngineStore {
     }
     if (molecule.ic50WetNm === null) {
       indBlockReasons.push('尚无实测湿实验 IC50 数据（当前仅含 AI4S 预测值），无法锁定 FIH 起始剂量。');
+    } else if (!wetIsMeasured) {
+      indBlockReasons.push(
+        '湿实验 IC50 没有 measured 出处。种子值或未标注来源的数字不能签成湿实验实测确认。',
+      );
     }
+    indBlockReasons.push(
+      '人体 PK / FIH 剂量仍是 simulated 启发式外推，不能签核为正式 IND 批准。',
+    );
     const indSubmissionBlocked = indBlockReasons.length > 0;
     const ic50ProvenanceLabel =
       molecule.ic50WetNm === null
         ? 'AI4S 预测值 (predicted)'
         : isSimulatedIc50
           ? '沙箱演练模拟值 (simulated · 不可申报)'
-          : '湿实验实测确认 (measured)';
+          : wetIsMeasured
+            ? '湿实验实测确认 (measured)'
+            : '未标注出处，不能视为实测';
 
     const modules: IndCtdModuleItem[] = [
       {

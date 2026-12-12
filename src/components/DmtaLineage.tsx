@@ -298,7 +298,7 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div>
             <div className="text-xs text-slate-500 font-mono">
-              {project.code} · 当前轮次 {activeRound.label} · 模型版本 {activeRound.modelVersion}
+              {project.code} · 当前轮次 {activeRound.label} · 轮次版本 {activeRound.modelVersion}（不是注册表 Champion）
             </div>
             <h1 className="text-lg font-semibold text-slate-900 mt-0.5">
               DMTA 闭环进度与分子 SAR 演化溯源
@@ -306,21 +306,21 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
           </div>
           <div className="flex items-center gap-6 text-xs font-mono tabular-nums">
             <div>
-              <span className="text-slate-500 font-sans block">累计入库实测样本</span>
+              <span className="text-slate-500 font-sans block">本轮记录 · 入库条数</span>
               <span className="text-base font-semibold text-slate-900">
                 {activeRound.newSamplesIngested} 条
               </span>
             </div>
             <div className="h-7 w-px bg-slate-200" />
             <div>
-              <span className="text-slate-500 font-sans block">活性预测 RMSE</span>
+              <span className="text-slate-500 font-sans block">本轮记录 · RMSE</span>
               <span className="text-base font-semibold text-emerald-700">
                 {activeRound.potencyRmse.toFixed(2)} log
               </span>
             </div>
             <div className="h-7 w-px bg-slate-200" />
             <div>
-              <span className="text-slate-500 font-sans block">本轮命中转化率</span>
+              <span className="text-slate-500 font-sans block">本轮记录 · 命中率</span>
               <span className="text-base font-semibold text-sky-700">
                 {activeRound.hitRatePct.toFixed(1)}%
               </span>
@@ -353,7 +353,12 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
               {
                 key: 'analysis',
                 title: '4. 分析与模型迭代 Analyze',
-                stat: `计划发布下一代微调权重`,
+                stat:
+                  activeRound.phaseProgress.analysis === 'done'
+                    ? '本轮分析已归档'
+                    : activeRound.phaseProgress.analysis === 'active'
+                      ? '分析进行中，未达发布门槛前不能发新模型'
+                      : '尚未进入分析',
                 state: activeRound.phaseProgress.analysis,
               },
             ] as const
@@ -660,7 +665,7 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] font-sans text-slate-500">校准 R²</div>
+                  <div className="text-[10px] font-sans text-slate-500">本轮成对样本 R²</div>
                   <div className="font-semibold text-sky-800 mt-0.5">
                     {alReadiness.rSquared.toFixed(2)}
                   </div>
@@ -697,7 +702,11 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
 
               <button
                 type="button"
-                disabled={retraining || alReadiness.wetMeasuredCount === 0}
+                disabled={
+                  retraining ||
+                  alReadiness.wetMeasuredCount < 8 ||
+                  alReadiness.rSquared < 0.6
+                }
                 onClick={async () => {
                   setRetraining(true);
                   try {
@@ -710,8 +719,10 @@ export const DmtaLineage: React.FC<DmtaLineageProps> = ({
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${retraining ? 'animate-spin' : ''}`} />
                 {retraining
-                  ? '正在执行增量重训与快照归档...'
-                  : `启动增量重训（发布 ${alReadiness.nextModelVersion}）`}
+                  ? '正在提交重训作业...'
+                  : alReadiness.wetMeasuredCount < 8 || alReadiness.rSquared < 0.6
+                    ? `补测，不能发布（成对 ${alReadiness.wetMeasuredCount} 条，R² ${alReadiness.rSquared.toFixed(2)}）`
+                    : '提交活性模型重训作业'}
               </button>
             </section>
           )}
