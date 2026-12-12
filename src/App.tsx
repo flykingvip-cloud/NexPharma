@@ -55,7 +55,11 @@ import {
   VALID_NEXPHARMA_VIEWS,
 } from './utils/openBotBridge';
 import {
+  clearInMemorySessionTokens,
+  clearStoredLogin,
   knowledgeClient,
+  readStoredLogin,
+  rememberSessionToken,
   type AgentProposalRecord,
   type Ai4sComputeJob,
   type Ai4sModelTaskType,
@@ -69,6 +73,8 @@ import {
   type PipelineSpaceState,
   type WorkbenchStatePayload,
 } from './services/knowledgeClient';
+import { LoginGate } from './components/LoginGate';
+import { PlatformDirectory } from './components/PlatformDirectory';
 import { PipelineOverview } from './components/PipelineOverview';
 import { CandidateWorkbench } from './components/CandidateWorkbench';
 import { MoleculeEvidence } from './components/MoleculeEvidence';
@@ -233,19 +239,27 @@ export default function App() {
   const [dmtaRounds, setDmtaRounds] = useState<DmtaRoundStat[]>(DMTA_ROUNDS);
 
   // OpenBot SSO Identity & KnowledgeOS v2 Gateway State
+  const [restoredLogin] = useState(() => {
+    const saved = readStoredLogin();
+    if (saved) rememberSessionToken(saved.identity, saved.token, saved.expiresAtMs);
+    return saved;
+  });
+  const [signedIn, setSignedIn] = useState(Boolean(restoredLogin));
+  const [croAdminOpen, setCroAdminOpen] = useState(false);
+  const [loginPrefill, setLoginPrefill] = useState<{
+    audience: 'internal' | 'cro';
+    username: string;
+  }>(() => ({
+    audience: initNav.ssoIdentity?.role === '外部 CRO' ? 'cro' : 'internal',
+    username: initNav.ssoIdentity?.actor ?? '',
+  }));
   const [identity, setIdentity] = useState<OpenBotIdentity>(
-    initNav.ssoIdentity ?? OPENBOT_PROFILES[0],
+    restoredLogin?.identity ?? initNav.ssoIdentity ?? OPENBOT_PROFILES[0],
   );
   const [qaDeskMode, setQaDeskMode] = useState<boolean>(() => {
     const startProfile = initNav.ssoIdentity ?? OPENBOT_PROFILES[0];
     return Boolean(startProfile.readOnlyQa || startProfile.role === 'QA 合规官');
   });
-  const [ssoExternalProfile, setSsoExternalProfile] = useState<OpenBotIdentity | null>(
-    initNav.ssoIdentity &&
-      !OPENBOT_PROFILES.some((p) => p.actor === initNav.ssoIdentity?.actor)
-      ? initNav.ssoIdentity
-      : null,
-  );
   const [isEmbeddedMode] = useState<boolean>(initNav.embedded);
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('simulation');
   const [liveConfigured, setLiveConfigured] = useState<boolean>(false);
@@ -410,16 +424,18 @@ export default function App() {
 
       if (parsedMsg.type === 'OPENBOT_IDENTITY_SYNC') {
         const synced = parsedMsg.identity;
-        const listed = OPENBOT_PROFILES.find(
-          (p) => p.actor === synced.actor && p.role === synced.role,
-        );
-        const nextIdentity =
-          listed ??
-          OPENBOT_PROFILES.find((p) => p.role === synced.role) ??
-          synced;
-        setIdentity(nextIdentity);
-        if (!listed) {
-          setSsoExternalProfile(synced);
+        setLoginPrefill({
+          audience: synced.role === '外部 CRO' ? 'cro' : 'internal',
+          username: synced.actor,
+        });
+        if (!signedIn) {
+          showNotice(
+            `已带入 OpenBot 用户名「${synced.actor}」。请使用同一用户名登录，无需另行注册。`,
+          );
+          return;
+        }
+        if (synced.actor !== identity.actor) {
+          showNotice(`OpenBot 当前用户是「${synced.actor}」。若要切换，请先退出后再登录。`);
         }
 
         let resolvedProjectId = activeProjectIdRef.current;
@@ -450,7 +466,6 @@ export default function App() {
           },
           parsedMsg.origin,
         );
-        showNotice(`已同步 OpenBot SSO 身份：${nextIdentity.actor} (${nextIdentity.role})`);
         return;
       }
 
@@ -512,7 +527,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, showNotice]);
+  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, identity.actor, showNotice, signedIn]);
 
   const refreshKnowledgeState = useCallback(
     async (targetSpaceId?: string) => {
@@ -574,8 +589,9 @@ export default function App() {
   }, [refreshKnowledgeState]);
 
   useEffect(() => {
+    if (!signedIn) return;
     refreshKnowledgeState(activeSpaceId);
-  }, [activeSpaceId, refreshKnowledgeState]);
+  }, [signedIn, activeSpaceId, refreshKnowledgeState]);
 
   // Notify OpenBot parent window whenever scientist switches pipeline, molecule, or view
   useEffect(() => {
@@ -633,6 +649,7 @@ export default function App() {
 
   // Hydrate persisted workbench snapshot from server store on initial mount
   useEffect(() => {
+    if (!signedIn) return;
     let mounted = true;
     knowledgeClient
       .getWorkbenchState<{
@@ -682,7 +699,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [identity]);
+  }, [signedIn, identity]);
 
   const persistWorkbench = useCallback(
     (
@@ -1925,25 +1942,30 @@ export default function App() {
   const isCroRole = identity.role === '外部 CRO';
   const isFrozen = Boolean(activeSpace?.frozen);
 
-  const handleSelectProfile = (actorValue: string) => {
-    const allProfiles = ssoExternalProfile
-      ? [ssoExternalProfile, ...OPENBOT_PROFILES]
-      : OPENBOT_PROFILES;
-    const found = allProfiles.find((p) => p.actor === actorValue);
-    if (!found) return;
-    setIdentity(found);
-    if (found.readOnlyQa || found.role === 'QA 合规官') {
-      setQaDeskMode(true);
-    } else {
-      setQaDeskMode(false);
-      if (found.role !== '外部 CRO') {
-        setActiveView(getDefaultViewForRole(found.role));
-      }
-    }
+  const handleLogout = () => {
+    clearStoredLogin();
+    clearInMemorySessionTokens();
+    setSignedIn(false);
   };
+
+  if (!signedIn) {
+    return (
+      <LoginGate
+        key={`${loginPrefill.audience}:${loginPrefill.username}`}
+        prefillAudience={loginPrefill.audience}
+        prefillUsername={loginPrefill.username}
+        onSuccess={(session) => {
+          setIdentity(session.identity);
+          setQaDeskMode(Boolean(session.identity.readOnlyQa || session.identity.role === 'QA 合规官'));
+          setSignedIn(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      {croAdminOpen && <PlatformDirectory onClose={() => setCroAdminOpen(false)} />}
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
         <div className="max-w-[1440px] mx-auto px-6 h-14 flex items-center justify-between gap-8">
@@ -2040,7 +2062,7 @@ export default function App() {
                     onChange={(e) => handleProjectChange(e.target.value)}
                     className="font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-sky-600"
                   >
-                    {projects.map((prj) => (
+                    {projects.filter((prj) => !identity.allowedPipelines?.length || identity.allowedPipelines.includes(prj.id)).map((prj) => (
                       <option key={prj.id} value={prj.id}>
                         {prj.code} · {prj.name}
                       </option>
@@ -2098,26 +2120,26 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="openbot-actor-select" className="sr-only">
-              切换评审身份
-            </label>
-            <select
-              id="openbot-actor-select"
-              value={identity.actor}
-              onChange={(e) => handleSelectProfile(e.target.value)}
-              className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2 py-1 focus:outline-none focus:border-sky-600"
+            <span className="text-xs text-slate-700">
+              {identity.actor}
+              <span className="text-slate-400"> · {identity.role}</span>
+            </span>
+            {identity.role === '项目负责人' && (
+              <button
+                type="button"
+                onClick={() => setCroAdminOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md"
+              >
+                平台名录
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="text-xs text-slate-600 hover:text-slate-900"
             >
-              {ssoExternalProfile && (
-                <option key={ssoExternalProfile.actor} value={ssoExternalProfile.actor}>
-                  [SSO] {ssoExternalProfile.actor} ({ssoExternalProfile.role})
-                </option>
-              )}
-              {OPENBOT_PROFILES.map((p) => (
-                <option key={p.actor} value={p.actor}>
-                  {p.actor} ({p.role})
-                </option>
-              ))}
-            </select>
+              退出
+            </button>
             {isEmbeddedMode && (
               <span className="font-mono text-[11px] text-sky-800 px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200">
                 OpenBot 嵌入模式

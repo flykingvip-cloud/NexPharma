@@ -419,6 +419,235 @@ export function clearInMemorySessionTokens(): void {
   inMemorySessionTokens.clear();
 }
 
+export function rememberSessionToken(
+  identity: OpenBotIdentity,
+  token: string,
+  expiresAtMs: number,
+): void {
+  lastActiveIdentity = identity;
+  inMemorySessionTokens.set(identityCacheKey(identity), { token, expiresAtMs });
+}
+
+const LOGIN_STORAGE_KEY = 'nexpharma.login';
+
+export interface StoredLogin {
+  identity: OpenBotIdentity;
+  token: string;
+  expiresAtMs: number;
+}
+
+export function readStoredLogin(): StoredLogin | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(LOGIN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredLogin;
+    if (!parsed?.identity?.actor || !parsed.token || parsed.expiresAtMs <= Date.now() + 60_000) {
+      sessionStorage.removeItem(LOGIN_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredLogin(value: StoredLogin): void {
+  if (typeof sessionStorage === 'undefined') return;
+  sessionStorage.setItem(LOGIN_STORAGE_KEY, JSON.stringify(value));
+}
+
+export function clearStoredLogin(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  sessionStorage.removeItem(LOGIN_STORAGE_KEY);
+}
+
+export interface DirectorySnapshot {
+  personnel: Array<{
+    email: string;
+    displayName: string;
+    status: string;
+    role: OpenBotIdentity['role'];
+    roleSource: 'assigned' | 'default';
+    allPipelines: boolean;
+    pipelines: string[];
+  }>;
+  digitalWorkers: Array<{
+    id: string;
+    name: string;
+    tier: 'enterprise_public' | 'personal_copilot';
+    duty: string;
+    allowedTools: string[];
+    humanGate: string;
+    readOnly: boolean;
+    enabled: boolean;
+    activePrompt: string;
+    baselinePrompt: string;
+    versions: Array<{ version: number; prompt: string; savedAt: string; savedBy: string }>;
+  }>;
+  croAccounts: Array<{
+    username: string;
+    displayName: string;
+    phone: string;
+    email: string;
+    croPartner: string;
+    createdAt: string;
+    createdBy: string;
+    disabled: boolean;
+    pipelines: string[];
+  }>;
+  pipelines: Array<{ id: string; name: string }>;
+}
+
+export async function loadPlatformDirectory(): Promise<DirectorySnapshot> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/directory', { headers });
+  const body = (await res.json().catch(() => ({}))) as DirectorySnapshot & { message?: string };
+  if (!res.ok || !body.personnel || !body.digitalWorkers || !body.croAccounts || !body.pipelines) {
+    throw new Error(body.message || '无法读取平台名录');
+  }
+  return body;
+}
+
+export async function assignDirectoryRole(
+  email: string,
+  role: string,
+  pipelines: string[] | null,
+): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/directory/personnel-role', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ email, role, allPipelines: pipelines === null, pipelines: pipelines ?? [] }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { message?: string };
+  if (!res.ok) throw new Error(body.message || '角色没有保存');
+}
+
+export async function saveWorkerPrompt(workerId: string, prompt: string): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/directory/digital-worker-prompt', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ workerId, prompt }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { message?: string };
+  if (!res.ok) throw new Error(body.message || '提示词没有保存');
+}
+
+export async function setWorkerEnabled(workerId: string, enabled: boolean): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/directory/digital-worker-enabled', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ workerId, enabled }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { message?: string };
+  if (!res.ok) throw new Error(body.message || '启用状态没有保存');
+}
+
+export async function listCroAccounts(): Promise<
+  Array<{ username: string; croPartner: string; createdAt: string; createdBy: string; disabled: boolean }>
+> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/cro-accounts', { headers });
+  const body = (await res.json().catch(() => ({}))) as {
+    accounts?: Array<{ username: string; croPartner: string; createdAt: string; createdBy: string; disabled: boolean }>;
+    message?: string;
+  };
+  if (!res.ok || !body.accounts) throw new Error(body.message || '无法读取外部 CRO 账号');
+  return body.accounts;
+}
+
+export async function createCroAccount(input: {
+  username: string;
+  displayName: string;
+  phone: string;
+  email: string;
+  croPartner: string;
+  passcode: string;
+  pipelines: string[];
+}): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/cro-accounts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+  });
+  const body = (await res.json().catch(() => ({}))) as { message?: string };
+  if (!res.ok) throw new Error(body.message || '分配失败');
+}
+
+export async function disableCroAccount(username: string): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/nexpharma/cro-accounts/disable', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ username }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { message?: string };
+  if (!res.ok) throw new Error(body.message || '停用失败');
+}
+
+export async function loginWithDirectory(input: {
+  audience: 'internal' | 'cro';
+  username: string;
+  passcode: string;
+}): Promise<StoredLogin> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'NexPharma-UI',
+    },
+    body: JSON.stringify(input),
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    token?: string;
+    message?: string;
+    claims?: {
+      actor?: string;
+      role?: OpenBotIdentity['role'];
+      exp?: number;
+      croPartner?: string | null;
+      allowedPipelines?: string[] | null;
+    };
+  };
+  const allowedRoles = new Set<OpenBotIdentity['role']>([
+    '药物化学',
+    '计算化学',
+    '药理',
+    '毒理',
+    '项目负责人',
+    'QA 合规官',
+    '外部 CRO',
+  ]);
+  if (
+    !res.ok ||
+    !body.token ||
+    !body.claims?.actor ||
+    !body.claims.role ||
+    !allowedRoles.has(body.claims.role)
+  ) {
+    throw new Error(body.message || `登录失败 (HTTP ${res.status})`);
+  }
+  const identity: OpenBotIdentity = {
+    actor: body.claims.actor,
+    role: body.claims.role,
+    tenantId: 'pharma-demo-tenant',
+    industryModule: 'pharma_rd',
+    readOnlyQa: body.claims.role === 'QA 合规官',
+    ...(body.claims.croPartner ? { croPartner: body.claims.croPartner } : {}),
+    ...(body.claims.allowedPipelines?.length ? { allowedPipelines: body.claims.allowedPipelines } : {}),
+  };
+  const expiresAtMs =
+    typeof body.claims.exp === 'number' ? body.claims.exp * 1000 : Date.now() + 11 * 60 * 60 * 1000;
+  const stored = { identity, token: body.token, expiresAtMs };
+  rememberSessionToken(identity, body.token, expiresAtMs);
+  writeStoredLogin(stored);
+  return stored;
+}
+
 export async function ensureSessionToken(
   identity: OpenBotIdentity,
   passcode?: string,

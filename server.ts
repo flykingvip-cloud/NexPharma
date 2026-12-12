@@ -80,6 +80,17 @@ import {
   verifySessionToken,
   type VerifiedSessionClaims,
 } from './src/server/authSession.ts';
+import { verifyOpenBotEmployeeLogin } from './src/server/openbotEmployeeLogin.ts';
+import { croAccountStore } from './src/server/croAccountStore.ts';
+import {
+  assignPersonnelRole,
+  listDigitalWorkers,
+  isOpenBotPlatformAdmin,
+  listOpenBotPersonnel,
+  normalizePipelineIds,
+  saveDigitalWorkerPrompt,
+  setDigitalWorkerEnabled,
+} from './src/server/platformDirectory.ts';
 
 interface AuthenticatedRequest extends express.Request {
   verifiedSession?: VerifiedSessionClaims;
@@ -410,6 +421,173 @@ export function createNexPharmaApp(): express.Express {
     });
   });
 
+  app.post('/api/auth/login', async (req, res) => {
+    const audience = req.body?.audience === 'cro' ? 'cro' : req.body?.audience === 'internal' ? 'internal' : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (audience !== 'internal' && audience !== 'cro') {
+      res.status(400).json({
+        error: 'INVALID_AUDIENCE',
+        message: '请选择内部员工或外部 CRO。',
+      });
+      return;
+    }
+    if (audience === 'internal') {
+      const checked = await verifyOpenBotEmployeeLogin({ email: username, password: passcode });
+      if (!checked.ok) {
+        res.status(checked.status).json({ error: checked.error, message: checked.message });
+        return;
+      }
+      const assigned = listOpenBotPersonnel().find((person) => person.email === checked.email);
+      const platformAdmin = isOpenBotPlatformAdmin(checked.email);
+      const explicit = assigned?.roleSource === 'assigned' ? assigned : null;
+      const seesAllPipelines = explicit ? explicit.pipelines === null : platformAdmin;
+      const issued = signSessionToken({
+        actor: checked.email,
+        role: explicit?.role ?? (platformAdmin ? '项目负责人' : checked.role),
+        allowedPipelines: seesAllPipelines ? null : explicit?.pipelines?.length ? explicit.pipelines : ['__none__'],
+      });
+      res.status(201).json({ ok: true, token: issued.token, claims: issued.claims });
+      return;
+    }
+    const account = croAccountStore.verify(username, passcode);
+    if (!account) {
+      res.status(401).json({
+        error: 'CRO_CREDENTIALS_REJECTED',
+        message: '外部 CRO 用户名或口令不正确。请使用管理员分配的账号。',
+      });
+      return;
+    }
+    if ((account.pipelines ?? []).length === 0) {
+      res.status(403).json({
+        error: 'CRO_PIPELINE_REQUIRED',
+        message: '这个外部 CRO 账号还没有分配管线，请让项目负责人先指定。',
+      });
+      return;
+    }
+    const issued = signSessionToken({
+      actor: account.username,
+      role: '外部 CRO',
+      croPartner: account.croPartner,
+      allowedPipelines: account.pipelines,
+    });
+    res.status(201).json({ ok: true, token: issued.token, claims: issued.claims });
+  });
+
+  const requireProjectLead = (req: express.Request, res: express.Response) => {
+    const verified = verifySessionToken(extractBearerToken(req.header('Authorization')));
+    if (!verified.ok) {
+      res.status(401).json({ error: verified.error, message: '请先以内部员工登录。' });
+      return null;
+    }
+    if (verified.claims.role !== '项目负责人') {
+      res.status(403).json({ error: 'CRO_ADMIN_FORBIDDEN', message: '只有项目负责人可以分配外部 CRO 账号。' });
+      return null;
+    }
+    return verified.claims;
+  };
+
+  app.get('/api/nexpharma/cro-accounts', (req, res) => {
+    if (!requireProjectLead(req, res)) return;
+    res.json({ ok: true, accounts: croAccountStore.list() });
+  });
+
+  app.post('/api/nexpharma/cro-accounts', (req, res) => {
+    const claims = requireProjectLead(req, res);
+    if (!claims) return;
+    const knownIds = workbenchStore.getState().projects.map((project) => project.id);
+    const pipelines = normalizePipelineIds(req.body?.pipelines, knownIds);
+    if ('error' in pipelines) {
+      res.status(pipelines.status).json({ error: pipelines.error, message: pipelines.message });
+      return;
+    }
+    const created = croAccountStore.create({
+      username: typeof req.body?.username === 'string' ? req.body.username : '',
+      displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : '',
+      phone: typeof req.body?.phone === 'string' ? req.body.phone : '',
+      email: typeof req.body?.email === 'string' ? req.body.email : '',
+      croPartner: typeof req.body?.croPartner === 'string' ? req.body.croPartner : '',
+      passcode: typeof req.body?.passcode === 'string' ? req.body.passcode : '',
+      createdBy: claims.actor,
+      pipelines,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error, message: created.message });
+      return;
+    }
+    res.status(201).json({ ok: true, account: created.account });
+  });
+
+  app.get('/api/nexpharma/directory', (req, res) => {
+    if (!requireProjectLead(req, res)) return;
+    res.json({
+      ok: true,
+      personnel: listOpenBotPersonnel(),
+      digitalWorkers: listDigitalWorkers(),
+      croAccounts: croAccountStore.list(),
+      pipelines: workbenchStore.getState().projects.map((project) => ({ id: project.id, name: project.name })),
+    });
+  });
+
+  app.post('/api/nexpharma/directory/personnel-role', (req, res) => {
+    if (!requireProjectLead(req, res)) return;
+    const knownIds = workbenchStore.getState().projects.map((project) => project.id);
+    const allPipelines = req.body?.allPipelines === true;
+    const pipelines = allPipelines ? null : normalizePipelineIds(req.body?.pipelines, knownIds);
+    if (pipelines && 'error' in pipelines) {
+      res.status(pipelines.status).json({ error: pipelines.error, message: pipelines.message });
+      return;
+    }
+    const result = assignPersonnelRole(
+      typeof req.body?.email === 'string' ? req.body.email : '',
+      typeof req.body?.role === 'string' ? req.body.role : '',
+      pipelines,
+    );
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json({ ok: true, person: result });
+  });
+
+  app.post('/api/nexpharma/directory/digital-worker-prompt', (req, res) => {
+    const claims = requireProjectLead(req, res);
+    if (!claims) return;
+    const result = saveDigitalWorkerPrompt({
+      workerId: typeof req.body?.workerId === 'string' ? req.body.workerId : '',
+      prompt: typeof req.body?.prompt === 'string' ? req.body.prompt : '',
+      savedBy: claims.actor,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json({ ok: true, worker: result });
+  });
+
+  app.post('/api/nexpharma/directory/digital-worker-enabled', (req, res) => {
+    if (!requireProjectLead(req, res)) return;
+    const result = setDigitalWorkerEnabled(
+      typeof req.body?.workerId === 'string' ? req.body.workerId : '',
+      req.body?.enabled === true,
+    );
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json({ ok: true, worker: result });
+  });
+
+  app.post('/api/nexpharma/cro-accounts/disable', (req, res) => {
+    if (!requireProjectLead(req, res)) return;
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    if (!croAccountStore.disable(username)) {
+      res.status(404).json({ error: 'CRO_ACCOUNT_NOT_FOUND', message: '没有这个可停用的外部 CRO 账号。' });
+      return;
+    }
+    res.json({ ok: true, accounts: croAccountStore.list() });
+  });
+
   app.post('/api/auth/claim-passcode', (_req, res) => {
     res.status(403).json({
       error: 'PASSCODE_CLAIM_DISABLED',
@@ -485,7 +663,8 @@ export function createNexPharmaApp(): express.Express {
     const p = req.path;
     const isPublicEndpoint =
       (req.method === 'GET' && (p === '/health' || p === '/auth/policy' || p === '/knowledge/status')) ||
-      (req.method === 'POST' && (p === '/auth/session' || p === '/auth/claim-passcode'));
+      (req.method === 'POST' &&
+        (p === '/auth/session' || p === '/auth/login' || p === '/auth/claim-passcode'));
 
     if (p.startsWith('/mcp/') && OPENBOT_MCP_TOKEN) {
       const mcpAuth = verifyMcpCallerAuth(req, { allowSameOriginUi: false });
@@ -5683,8 +5862,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith(`${path.sep}index.html`)) {
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Clear-Site-Data', '"cache"');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Clear-Site-Data', '"cache"');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
