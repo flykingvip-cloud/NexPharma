@@ -317,6 +317,16 @@ export class AuthPolicyStore {
     return constantTimeStringMatch(provided, envPass);
   }
 
+  public verifyCroPasscode(
+    passcode: string | undefined | null,
+  ): { configured: boolean; ok: boolean } {
+    const envPass = process.env.NEXPHARMA_CRO_PASSCODE?.trim();
+    if (!envPass) return { configured: false, ok: false };
+    const provided = typeof passcode === 'string' ? passcode.trim() : '';
+    if (!provided) return { configured: true, ok: false };
+    return { configured: true, ok: constantTimeStringMatch(provided, envPass) };
+  }
+
   public verifyAdminPasscode(passcode: string | undefined | null): boolean {
     const provided = typeof passcode === 'string' ? passcode.trim() : '';
     if (!provided) return false;
