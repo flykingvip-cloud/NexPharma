@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HoldoutMetrics, MoleculeScore } from './potencyRetrain.ts';
@@ -54,11 +55,13 @@ export class PotencyJobStore {
   private persist(): void {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(
-        this.filePath,
+        tmp,
         JSON.stringify({ jobs: this.jobs, pending: this.pending }, null, 2),
         'utf8',
       );
+      fs.renameSync(tmp, this.filePath);
     } catch {
       // ignore read-only test environments
     }

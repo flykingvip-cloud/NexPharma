@@ -66,6 +66,9 @@ export interface WorkerLiveStatusCard {
     elapsedSec: number;
     stageLabel: string;
     proposalId?: string;
+    handoffId?: string;
+    taskId?: string;
+    handoffStatus?: string;
   } | null;
   metrics: {
     totalRuns: number;
@@ -120,6 +123,37 @@ export interface WorkerTelemetrySnapshot {
   };
   workers: WorkerLiveStatusCard[];
   topologyEdges: WorkerTopologyEdge[];
+}
+
+interface OpenBotBridgeStatus {
+  ok: boolean;
+  gatewayBaseUrl: string;
+  liveGatewayOnline: boolean;
+  gatewayLatencyMs: number | null;
+  bridgeMode: 'live_openbot_connected' | 'embedded_mcp_postmessage_bridge';
+  mcpEndpoints: {
+    jsonRpc: string;
+    restTools: string;
+    restInvoke: string;
+    toolCount: number;
+    tools: string[];
+  };
+  postMessageProtocol: {
+    inbound: string[];
+    outbound: string[];
+  };
+  croMailChannel: {
+    senderAuthorized: boolean;
+    senderEmail: string;
+    activeHandoffsCount: number;
+    closedOrAckedHandoffsCount: number;
+  };
+  delegationEnabledCount: number;
+  frontendRobots: Array<{
+    botId: string;
+    name: string;
+    capabilities: string[];
+  }>;
 }
 
 interface DigitalWorkerCommandCenterProps {
@@ -223,8 +257,13 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_medchem_designer');
   const [retryingBotId, setRetryingBotId] = useState<string | null>(null);
   const [resettingBotId, setResettingBotId] = useState<string | null>(null);
+  const [pollingCroHandoffId, setPollingCroHandoffId] = useState<string | null>(null);
+  const [bridgeStatus, setBridgeStatus] = useState<OpenBotBridgeStatus | null>(null);
+  const [runningBridgeAction, setRunningBridgeAction] = useState<string | null>(null);
+  const [bridgeActionFeedback, setBridgeActionFeedback] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const detailSectionRef = useRef<HTMLDivElement | null>(null);
+  const croMailSectionRef = useRef<HTMLDivElement | null>(null);
 
   const handleRetryErrorWorker = async (worker: WorkerLiveStatusCard) => {
     const targetProject = worker.currentTask?.projectId || activeProjectId;
@@ -305,12 +344,13 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
     try {
       const scopeParam = scopeMode === 'ALL' ? 'ALL' : activeProjectId;
       const headers = await buildAuthHeaders(identity);
-      const [res, polRes] = await Promise.all([
+      const [res, polRes, bridgeRes] = await Promise.all([
         fetch(
           `/api/integration/openbot/worker-telemetry?projectId=${encodeURIComponent(scopeParam)}`,
           { headers },
         ),
         fetch('/api/integration/openbot/delegation-policies', { headers }),
+        fetch('/api/integration/openbot/bridge-status', { headers }),
       ]);
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
@@ -325,6 +365,12 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
           setDelegationPolicies(polData.policies);
         }
       }
+      if (bridgeRes.ok) {
+        const bridgeData = (await bridgeRes.json()) as OpenBotBridgeStatus;
+        if (bridgeData.ok) {
+          setBridgeStatus(bridgeData);
+        }
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '遥测服务连接失败');
@@ -332,6 +378,84 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       setLoading(false);
     }
   }, [scopeMode, activeProjectId, identity.actor, identity.role]);
+
+  const handleQuickPollCroMail = async (handoffId: string) => {
+    setPollingCroHandoffId(handoffId);
+    setSyncMessage(null);
+    try {
+      const res = await fetch('/api/integration/openbot/cro-comm/poll-inbox', {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity),
+        body: '{}',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        checkedCount?: number;
+        matchedCount?: number;
+        message?: string;
+      };
+      if (!res.ok) {
+        setError(body.message || `查收 CRO 回信失败 (HTTP ${res.status})`);
+      } else {
+        setSyncMessage(
+          `CRO 邮件巡检完成（核查 ${body.checkedCount ?? 0} 封，新推进 ${body.matchedCount ?? 0} 条）。若需直接接入 CRO 回信，请在下方双向邮件台账操作。`,
+        );
+        await fetchTelemetry();
+      }
+    } catch {
+      setError('查收 CRO 回信失败：网络不可达');
+    } finally {
+      setPollingCroHandoffId(null);
+    }
+  };
+
+  const handleRunFrontendBotAction = async (
+    botId: string,
+    action: string,
+    label: string,
+    payload: Record<string, unknown> = {},
+  ) => {
+    const key = `${botId}:${action}`;
+    setRunningBridgeAction(key);
+    setBridgeActionFeedback(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/integration/openbot/frontend-bot/participate', {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity),
+        body: JSON.stringify({
+          botId,
+          action,
+          projectId: activeProjectId,
+          payload,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        traceId?: string;
+        message?: string;
+        result?: Record<string, unknown>;
+      };
+      if (!res.ok || body.ok === false) {
+        setError(body.message || `前端机器人执行「${label}」被拦截 (HTTP ${res.status})`);
+        return;
+      }
+      const proposalObj = body.result?.proposal as { proposalId?: string } | undefined;
+      const handoffObj = body.result?.handoff as { taskId?: string; status?: string } | undefined;
+      const extras = [
+        proposalObj?.proposalId ? `提案 ${proposalObj.proposalId}` : '',
+        handoffObj?.taskId ? `工单 ${handoffObj.taskId} (${handoffObj.status})` : '',
+        body.traceId ? `trace ${body.traceId}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      setBridgeActionFeedback(`前端机器人已协同完成「${label}」（管线 ${activeProjectId}${extras ? ` · ${extras}` : ''}）。`);
+      await fetchTelemetry();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `触发前端机器人「${label}」失败`);
+    } finally {
+      setRunningBridgeAction(null);
+    }
+  };
 
   const handleSyncPendingToOpenBot = async (proposalId?: string) => {
     setSyncingPending(true);
@@ -1065,6 +1189,41 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                               <ArrowRight className="w-3 h-3" />
                             </button>
                           )}
+                          {worker.currentTask.handoffId &&
+                            (worker.currentTask.handoffStatus === 'email_sent' ||
+                              worker.currentTask.handoffStatus === 'followup_sent' ||
+                              worker.currentTask.handoffStatus === 'queued_for_bot') &&
+                            identity.role !== 'QA 合规官' &&
+                            identity.role !== '外部 CRO' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={pollingCroHandoffId === worker.currentTask.handoffId}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleQuickPollCroMail(worker.currentTask!.handoffId!);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white font-semibold text-[10px] disabled:opacity-50"
+                                >
+                                  {pollingCroHandoffId === worker.currentTask.handoffId
+                                    ? '查收中...'
+                                    : '查收 CRO 回信'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    croMailSectionRef.current?.scrollIntoView({
+                                      behavior: 'smooth',
+                                      block: 'start',
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-medium text-[10px]"
+                                >
+                                  回信闭环台账
+                                </button>
+                              </>
+                            )}
                           {worker.state === 'error' &&
                             identity.role !== 'QA 合规官' &&
                             identity.role !== '外部 CRO' && (
@@ -1287,11 +1446,131 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
         </div>
       )}
 
-      <CroCommGovernancePanel
-        activeProjectId={activeProjectId}
-        identity={identity}
-        bigScreen={bigScreen}
-      />
+      {/* OpenBot Seamless Bridge & Frontend Robot Participation Console */}
+      {bridgeStatus && (
+        <div className={`${cardClass} p-5 space-y-4`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className={`text-sm font-semibold flex items-center gap-2 ${titleTextClass}`}>
+                <Bot className="w-4 h-4 text-sky-600" />
+                OpenBot 无缝联调桥与前端机器人协同任务台
+              </h2>
+              <div className={`mt-1 flex flex-wrap items-center gap-2 text-xs font-mono ${subTextClass}`}>
+                <span className={bridgeStatus.liveGatewayOnline ? 'text-emerald-600' : 'text-sky-600'}>
+                  {bridgeStatus.liveGatewayOnline
+                    ? `● OpenBot 实时网关在线 (${bridgeStatus.gatewayLatencyMs ?? 0}ms)`
+                    : '● 灵犀内置 MCP + PostMessage 无缝协同桥就绪'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>MCP JSON-RPC ({bridgeStatus.mcpEndpoints.jsonRpc}) {bridgeStatus.mcpEndpoints.toolCount} 工具</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  PostMessage 双向协议 ({bridgeStatus.postMessageProtocol.inbound.join(' / ')})
+                </span>
+              </div>
+            </div>
+            <div className={`text-xs font-mono tabular-nums ${subTextClass}`}>
+              待闭环外协 {bridgeStatus.croMailChannel.activeHandoffsCount} · 已接单/闭环{' '}
+              {bridgeStatus.croMailChannel.closedOrAckedHandoffsCount}
+            </div>
+          </div>
+
+          {bridgeActionFeedback && (
+            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 text-xs">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{bridgeActionFeedback}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {[
+              {
+                botId: 'daibai-steward',
+                action: 'inspect_project_progress',
+                label: '大白管家 · 管线全景进度巡检',
+                desc: '读取当前管线分子阶段、BYOM、平台资产、注册看板与邮件闭环指标',
+                readOnly: true,
+              },
+              {
+                botId: 'bot_medchem_designer',
+                action: 'run_ai4s_and_propose',
+                label: 'DMTA 数字人 · 触发 AI4S 并提报提案',
+                desc: '通过前端机器人下发 3D 对接/ADMET 算力作业并自动挂起审核提案',
+                readOnly: false,
+              },
+              {
+                botId: 'openbot-cro-coordinator',
+                action: 'cro_dispatch_and_email',
+                label: 'CRO 外协数字人 · 脱敏发单并发信',
+                desc: '校验白名单与 0 字节 SMILES 脱敏后外发盲样邮件并写入双向台账',
+                readOnly: false,
+              },
+              {
+                botId: 'openbot-cro-coordinator',
+                action: 'cro_receive_and_review',
+                label: 'CRO 外协数字人 · 查收结果并初审',
+                desc: '扫描外部回信/审计信箱，自动解析 IC50/Z\' 并推进工单至待核准',
+                readOnly: false,
+              },
+              {
+                botId: 'bot_fto_analyst',
+                action: 'verify_fto_and_sop',
+                label: 'FTO 核查数字人 · 专利与 SOP 校验',
+                desc: '检索 KnowledgeOS 空间核心专利 FTO 与测定 SOP 放行基线',
+                readOnly: true,
+              },
+              {
+                botId: 'bot_pcc_writer',
+                action: 'draft_pcc_readiness',
+                label: 'PCC 编撰数字人 · 起草申报就绪包',
+                desc: '汇总湿实验指标与 CMC/注册进度，生成 PCC 候选物就绪提案',
+                readOnly: false,
+              },
+            ].map((item) => {
+              const actionKey = `${item.botId}:${item.action}`;
+              const busy = runningBridgeAction === actionKey;
+              const disabled =
+                busy ||
+                identity.role === '外部 CRO' ||
+                (identity.role === 'QA 合规官' && !item.readOnly);
+              return (
+                <div
+                  key={actionKey}
+                  className={`p-3 rounded-lg border flex flex-col justify-between gap-2.5 text-xs ${
+                    bigScreen ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50/70 border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className={`font-semibold ${titleTextClass}`}>{item.label}</div>
+                    <div className={`text-[11px] leading-relaxed ${subClass}`}>{item.desc}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() =>
+                      void handleRunFrontendBotAction(item.botId, item.action, item.label)
+                    }
+                    className="w-full py-1.5 px-3 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {busy ? '前端机器人协同执行中...' : `联动执行 (${activeProjectId})`}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div ref={croMailSectionRef}>
+        <CroCommGovernancePanel
+          activeProjectId={activeProjectId}
+          identity={identity}
+          bigScreen={bigScreen}
+          onMailStateChanged={() => {
+            void fetchTelemetry();
+          }}
+        />
+      </div>
 
       {loading && !snapshot && (
         <div className={`${cardClass} p-8 text-center text-xs ${subTextClass}`}>

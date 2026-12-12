@@ -98,6 +98,9 @@ export interface WorkerLiveStatusCard {
     elapsedSec: number;
     stageLabel: string;
     proposalId?: string;
+    handoffId?: string;
+    taskId?: string;
+    handoffStatus?: string;
   } | null;
   metrics: {
     totalRuns: number;
@@ -372,6 +375,9 @@ export class WorkerTelemetryRegistry {
           startedAtMs: startedMs,
           elapsedSec: Math.max(0, Math.floor((now - startedMs) / 1000)),
           stageLabel: `CRO 外协跟进中 (${activeCro.status})`,
+          handoffId: activeCro.handoffId,
+          taskId: activeCro.taskId,
+          handoffStatus: activeCro.status,
         };
       } else if (recentErrorRun) {
         state = 'error';
@@ -560,7 +566,12 @@ export class WorkerTelemetryRegistry {
           completedTasks:
             botProposals.filter((p) => p.status === 'approved').length +
             botJobs.length +
-            botHandoffs.filter((h) => h.status === 'cro_acked').length,
+            botHandoffs.filter(
+              (h) =>
+                h.status === 'cro_acked' ||
+                h.status === 'results_received' ||
+                h.status === 'closed',
+            ).length,
           pendingApprovals: pendingProps.length,
           avgDurationSec,
           auditedCalls: botAudits.length,

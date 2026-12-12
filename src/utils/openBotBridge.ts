@@ -44,6 +44,26 @@ export interface NexPharmaEventPayload {
   payload?: Record<string, unknown>;
 }
 
+export interface OpenBotTaskDispatchPayload {
+  requestId?: string;
+  botId: string;
+  action: string;
+  projectId?: string;
+  payload?: Record<string, unknown>;
+  traceId?: string;
+}
+
+export interface NexPharmaTaskResultPayload {
+  requestId?: string;
+  botId: string;
+  action: string;
+  projectId?: string;
+  ok: boolean;
+  summary: string;
+  traceId?: string;
+  data?: Record<string, unknown>;
+}
+
 export type InboundOpenBotMessage =
   | {
       type: 'OPENBOT_IDENTITY_SYNC';
@@ -57,6 +77,11 @@ export type InboundOpenBotMessage =
       type: 'OPENBOT_NAVIGATE';
       origin: string;
       payload: OpenBotNavigatePayload;
+    }
+  | {
+      type: 'OPENBOT_TASK_DISPATCH';
+      origin: string;
+      payload: OpenBotTaskDispatchPayload;
     };
 
 export type OutboundNexPharmaMessage =
@@ -67,6 +92,10 @@ export type OutboundNexPharmaMessage =
   | {
       type: 'NEXPHARMA_EVENT';
       payload: NexPharmaEventPayload;
+    }
+  | {
+      type: 'NEXPHARMA_TASK_RESULT';
+      payload: NexPharmaTaskResultPayload;
     };
 
 function cleanToken(val: unknown, maxLen = 96): string | undefined {
@@ -259,6 +288,31 @@ export function parseOpenBotInboundMessage(
     };
   }
 
+  if (msg.type === 'OPENBOT_TASK_DISPATCH') {
+    const botId = cleanToken(rawPayload.botId ?? msg.botId, 80);
+    const action = cleanToken(rawPayload.action ?? msg.action, 80);
+    if (!botId || !action) return null;
+    const requestId = cleanToken(rawPayload.requestId ?? msg.requestId, 96);
+    const projectId = cleanToken(rawPayload.projectId ?? msg.projectId, 64);
+    const traceId = cleanToken(rawPayload.traceId ?? msg.traceId, 128);
+    const taskPayload =
+      rawPayload.payload && typeof rawPayload.payload === 'object' && !Array.isArray(rawPayload.payload)
+        ? (rawPayload.payload as Record<string, unknown>)
+        : undefined;
+    return {
+      type: 'OPENBOT_TASK_DISPATCH',
+      origin: eventOrigin,
+      payload: {
+        ...(requestId ? { requestId } : {}),
+        botId,
+        action,
+        ...(projectId ? { projectId } : {}),
+        ...(traceId ? { traceId } : {}),
+        ...(taskPayload ? { payload: taskPayload } : {}),
+      },
+    };
+  }
+
   return null;
 }
 
@@ -287,6 +341,24 @@ export function buildNexPharmaEventMessage(
       ...(payload.moleculeId ? { moleculeId: cleanToken(payload.moleculeId, 64) } : {}),
       ...(payload.traceId ? { traceId: cleanToken(payload.traceId, 128) } : {}),
       ...(payload.payload ? { payload: payload.payload } : {}),
+    },
+  };
+}
+
+export function buildNexPharmaTaskResultMessage(
+  payload: NexPharmaTaskResultPayload,
+): OutboundNexPharmaMessage {
+  return {
+    type: 'NEXPHARMA_TASK_RESULT',
+    payload: {
+      ...(payload.requestId ? { requestId: cleanToken(payload.requestId, 96) } : {}),
+      botId: cleanToken(payload.botId, 80) ?? 'openbot-agent',
+      action: cleanToken(payload.action, 80) ?? 'unknown',
+      ...(payload.projectId ? { projectId: cleanToken(payload.projectId, 64) } : {}),
+      ok: Boolean(payload.ok),
+      summary: cleanToken(payload.summary, 300) ?? '',
+      ...(payload.traceId ? { traceId: cleanToken(payload.traceId, 128) } : {}),
+      ...(payload.data ? { data: payload.data } : {}),
     },
   };
 }

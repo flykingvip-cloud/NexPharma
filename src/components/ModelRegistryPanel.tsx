@@ -16,6 +16,7 @@ import {
   knowledgeClient,
   type OpenBotIdentity,
 } from '../services/knowledgeClient';
+import { ByomRegistryTab } from './ByomRegistryTab';
 
 interface ModelRegistryPanelProps {
   project: ProjectInfo;
@@ -69,6 +70,7 @@ export const ModelRegistryPanel: React.FC<ModelRegistryPanelProps> = ({
   onModelPromoted,
   onNotify,
 }) => {
+  const [registryTab, setRegistryTab] = useState<'registry' | 'byom'>('registry');
   const [models, setModels] = useState<ModelRegistryRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [evaluating, setEvaluating] = useState<boolean>(false);
@@ -173,6 +175,59 @@ export const ModelRegistryPanel: React.FC<ModelRegistryPanelProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Model Registry vs Phase 2 BYOM Private Model Onboarding Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg"
+          role="tablist"
+          aria-label="AI4S 模型治理视图"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={registryTab === 'registry'}
+            onClick={() => setRegistryTab('registry')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              registryTab === 'registry'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            模型盲测与灰度晋升 (Champion / Challenger)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={registryTab === 'byom'}
+            onClick={() => setRegistryTab('byom')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              registryTab === 'byom'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            BYOM 私有模型纳管
+          </button>
+        </div>
+        <span className="text-xs text-slate-500">
+          支持自研私有推理端点安全接入、契约探测与统一盲测准入
+        </span>
+      </div>
+
+      {registryTab === 'byom' ? (
+        <ByomRegistryTab
+          project={project}
+          identity={identity}
+          isQaReadOnly={isQaReadOnly}
+          isFrozen={isFrozen}
+          onUpdated={() => {
+            void loadModels();
+            onModelPromoted?.();
+          }}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
       {/* Champion vs Challenger Clinical Comparison Strip */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
@@ -503,6 +558,8 @@ export const ModelRegistryPanel: React.FC<ModelRegistryPanelProps> = ({
           )}
         </section>
       </div>
+        </>
+      )}
     </div>
   );
 };

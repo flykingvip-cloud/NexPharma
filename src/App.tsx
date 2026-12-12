@@ -47,6 +47,7 @@ import {
 import {
   buildContextChangedMessage,
   buildNexPharmaEventMessage,
+  buildNexPharmaTaskResultMessage,
   parseAllowedPostMessageOrigins,
   parseOpenBotInboundMessage,
   postToVerifiedOpenBotParent,
@@ -55,6 +56,7 @@ import {
   VALID_NEXPHARMA_VIEWS,
 } from './utils/openBotBridge';
 import {
+  buildAuthHeaders,
   clearInMemorySessionTokens,
   clearStoredLogin,
   knowledgeClient,
@@ -341,12 +343,16 @@ export default function App() {
     }),
   );
   const lastSentContextKeyRef = useRef<string>('');
+  const projectsRef = useRef<ProjectInfo[]>(projects);
   const moleculesRef = useRef<MoleculeCandidate[]>(molecules);
   const activeProjectIdRef = useRef<string>(activeProjectId);
   const activeMoleculeIdRef = useRef<string>(activeMolecule?.id ?? activeMoleculeId);
   const activeViewRef = useRef<ViewId>(activeView);
   const refreshKnowledgeStateRef = useRef<(targetSpaceId?: string) => Promise<void>>(async () => {});
 
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
   useEffect(() => {
     moleculesRef.current = molecules;
   }, [molecules]);
@@ -439,7 +445,8 @@ export default function App() {
         }
 
         let resolvedProjectId = activeProjectIdRef.current;
-        if (parsedMsg.projectId && PROJECTS.some((p) => p.id === parsedMsg.projectId)) {
+        const knownProjects = projectsRef.current;
+        if (parsedMsg.projectId && knownProjects.some((p) => p.id === parsedMsg.projectId)) {
           resolvedProjectId = parsedMsg.projectId;
           setActiveProjectId(resolvedProjectId);
         }
@@ -472,14 +479,15 @@ export default function App() {
       if (parsedMsg.type === 'OPENBOT_NAVIGATE') {
         const nav = parsedMsg.payload;
         const allMols = moleculesRef.current;
+        const knownProjects = projectsRef.current;
         const matchedMol = nav.moleculeId
           ? allMols.find((m) => m.id === nav.moleculeId)
           : undefined;
 
         let targetProjectId = activeProjectIdRef.current;
-        if (nav.projectId && PROJECTS.some((p) => p.id === nav.projectId)) {
+        if (nav.projectId && knownProjects.some((p) => p.id === nav.projectId)) {
           targetProjectId = nav.projectId;
-        } else if (matchedMol && PROJECTS.some((p) => p.id === matchedMol.projectId)) {
+        } else if (matchedMol && knownProjects.some((p) => p.id === matchedMol.projectId)) {
           targetProjectId = matchedMol.projectId;
         }
 
@@ -506,7 +514,7 @@ export default function App() {
           setActiveView(nav.view);
         }
 
-        const targetProject = PROJECTS.find((p) => p.id === targetProjectId) ?? PROJECTS[0];
+        const targetProject = knownProjects.find((p) => p.id === targetProjectId) ?? knownProjects[0] ?? PROJECTS[0];
         const targetSpaceId = `SPC-${targetProject.code.replace(/^PRJ-/, '')}`;
         void refreshKnowledgeStateRef.current(targetSpaceId);
 
@@ -523,11 +531,87 @@ export default function App() {
         showNotice(
           `OpenBot 已协同切换至 ${targetProject.code}${targetMoleculeId ? ` / ${targetMoleculeId}` : ''}（${viewLabel}）${navTags ? ` · ${navTags}` : ''}`,
         );
+        return;
+      }
+
+      if (parsedMsg.type === 'OPENBOT_TASK_DISPATCH') {
+        const dispatch = parsedMsg.payload;
+        const targetProjectId = dispatch.projectId || activeProjectIdRef.current;
+        if (!signedIn) {
+          postToVerifiedOpenBotParent({
+            message: buildNexPharmaTaskResultMessage({
+              requestId: dispatch.requestId,
+              botId: dispatch.botId,
+              action: dispatch.action,
+              projectId: targetProjectId,
+              ok: false,
+              summary: '灵犀药枢当前尚未登录，请先完成身份认证。',
+              traceId: dispatch.traceId,
+            }),
+            allowedOrigins: allowedPostMessageOrigins,
+            verifiedParentOrigin: parsedMsg.origin,
+            envRaw: openBotOriginsEnv,
+          });
+          return;
+        }
+        void (async () => {
+          try {
+            const headers = await buildAuthHeaders(identity);
+            const res = await fetch('/api/integration/openbot/frontend-bot/participate', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                botId: dispatch.botId,
+                action: dispatch.action,
+                projectId: targetProjectId,
+                payload: dispatch.payload ?? {},
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+            const ok = res.ok && data.ok !== false;
+            postToVerifiedOpenBotParent({
+              message: buildNexPharmaTaskResultMessage({
+                requestId: dispatch.requestId,
+                botId: dispatch.botId,
+                action: dispatch.action,
+                projectId: targetProjectId,
+                ok,
+                summary: ok
+                  ? `OpenBot 前端机器人 ${dispatch.botId} 已无缝完成 ${dispatch.action}`
+                  : String(data.message || `HTTP ${res.status}`),
+                traceId: typeof data.traceId === 'string' ? data.traceId : dispatch.traceId,
+                data,
+              }),
+              allowedOrigins: allowedPostMessageOrigins,
+              verifiedParentOrigin: parsedMsg.origin,
+              envRaw: openBotOriginsEnv,
+            });
+            if (ok) {
+              void refreshKnowledgeStateRef.current();
+              showNotice(`OpenBot 前端机器人 (${dispatch.botId}) 已无缝执行：${dispatch.action}`);
+            }
+          } catch (err) {
+            postToVerifiedOpenBotParent({
+              message: buildNexPharmaTaskResultMessage({
+                requestId: dispatch.requestId,
+                botId: dispatch.botId,
+                action: dispatch.action,
+                projectId: targetProjectId,
+                ok: false,
+                summary: err instanceof Error ? err.message : '执行失败',
+                traceId: dispatch.traceId,
+              }),
+              allowedOrigins: allowedPostMessageOrigins,
+              verifiedParentOrigin: parsedMsg.origin,
+              envRaw: openBotOriginsEnv,
+            });
+          }
+        })();
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, identity.actor, showNotice, signedIn]);
+  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, identity, openBotOriginsEnv, showNotice, signedIn]);
 
   const refreshKnowledgeState = useCallback(
     async (targetSpaceId?: string) => {

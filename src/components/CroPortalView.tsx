@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { CompoundBatch, ExperimentTask, MoleculeCandidate } from '../types/discovery';
 import {
+  buildAuthHeaders,
   knowledgeClient,
   type OpenBotCroHandoff,
   type OpenBotIdentity,
@@ -242,6 +243,9 @@ export const CroPortalView: React.FC<CroPortalViewProps> = ({
   const [boundaryResult, setBoundaryResult] = useState<string | null>(null);
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [csvValidation, setCsvValidation] = useState<CsvValidationResult | null>(null);
+  const [croSenderEmail, setCroSenderEmail] = useState('pm-assay@wuxiapptec.com');
+  const [submittingCsv, setSubmittingCsv] = useState(false);
+  const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
 
   const partner = identity.croPartner || '药明康德';
   const assignedTasks = tasks.filter(
@@ -349,7 +353,60 @@ export const CroPortalView: React.FC<CroPortalViewProps> = ({
     ].join('\n');
     const result = validateCroCsvContent('demo-cro-masked-return.csv', sampleLines);
     setCsvValidation(result);
+    setSubmittedNotice(null);
     onNotify('已运行示例盲样回传表本地 QC 预校验');
+  };
+
+  const handleSubmitValidatedResults = async () => {
+    if (!csvValidation || !csvValidation.readyForSubmission || !croSenderEmail.trim()) return;
+    setSubmittingCsv(true);
+    setSubmittedNotice(null);
+    try {
+      const firstTaskId = csvValidation.previewRows[0]?.taskId || assignedTasks[0]?.id || 'EXP-2026-041';
+      const matchedHandoff = croHandoffs.find((h) => h.taskId === firstTaskId) || croHandoffs[0];
+      const projectId = matchedHandoff?.projectId || 'PRJ-KRAS-G12D';
+      const parsedMetrics = csvValidation.previewRows
+        .filter((r) => r.status !== 'error')
+        .map((r) => ({
+          lotMaskedId: r.lotMaskedId,
+          ic50Nm: Number(r.ic50Nm),
+          zPrime: Number(r.zPrime),
+        }))
+        .filter((m) => Number.isFinite(m.ic50Nm));
+      const bodyLines = parsedMetrics.map(
+        (m) => `${m.lotMaskedId}: IC50 = ${m.ic50Nm} nM, Z' = ${m.zPrime}`,
+      );
+      const res = await fetch('/api/integration/openbot/cro-comm/inbound-reply', {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity),
+        body: JSON.stringify({
+          projectId,
+          taskId: firstTaskId,
+          handoffId: matchedHandoff?.handoffId,
+          from: croSenderEmail.trim(),
+          subject: `Re: [${projectId}] CRO 盲样工单 ${firstTaskId} QC 测定结果回传`,
+          bodyText: `外部 CRO 门户回传已通过本地 QC 预检（平均 Z'=${csvValidation.meanZPrime ?? '-'}）：\n${bodyLines.join('\n')}`,
+          parsedMetrics,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        handoff?: { taskId?: string; status?: string } | null;
+        proposal?: { proposalId?: string } | null;
+      };
+      if (!res.ok) {
+        onNotify(data.message || `结果回传被拦截 (HTTP ${res.status})`, 'error');
+        return;
+      }
+      const summary = `已通过白名单核验回传工单 ${data.handoff?.taskId || firstTaskId}（状态：${data.handoff?.status || 'results_received'}${data.proposal?.proposalId ? `，自动生成待审提案 ${data.proposal.proposalId}` : ''}）`;
+      setSubmittedNotice(summary);
+      onNotify(summary);
+      onAuditChanged();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '回传 QC 测定结果失败', 'error');
+    } finally {
+      setSubmittingCsv(false);
+    }
   };
 
   return (
@@ -602,6 +659,36 @@ export const CroPortalView: React.FC<CroPortalViewProps> = ({
                       ))}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {csvValidation.readyForSubmission && (
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-md bg-emerald-50/70 border border-emerald-200">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-medium text-slate-700">白名单回传邮箱：</span>
+                    <input
+                      type="email"
+                      value={croSenderEmail}
+                      onChange={(e) => setCroSenderEmail(e.target.value)}
+                      placeholder="pm-assay@wuxiapptec.com"
+                      className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-900 font-mono text-xs"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submittingCsv || !croSenderEmail.trim()}
+                    onClick={() => void handleSubmitValidatedResults()}
+                    className="px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {submittingCsv
+                      ? '回传并触发数字人初审中...'
+                      : '提交合规 QC 结果至灵犀药枢（自动闭环）'}
+                  </button>
+                </div>
+              )}
+              {submittedNotice && (
+                <div className="p-3 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                  ● {submittedNotice}
                 </div>
               )}
             </div>

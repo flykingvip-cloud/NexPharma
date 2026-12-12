@@ -587,3 +587,219 @@ test('seed MF-108 without measured provenance cannot be IND-approved', async () 
   assert.equal(body.error, 'SIMULATED_DATA_BLOCKED_FOR_IND');
   assert.ok((body.blockReasons ?? []).some((reason) => reason.includes('没有 measured') || reason.includes('simulated')));
 });
+
+test('Audit regression: Copilot ignores spoofed role headers/body and enforces pipeline ACL on projectId', async () => {
+  const croToken = await issueToken({
+    actor: '王强 (CRO 协调员)',
+    role: '外部 CRO',
+    croPartner: '药明康德',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+  const croCopilot = await fetch(`${baseUrl}/api/copilot/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${croToken}`,
+      'X-OpenBot-Role': encodeURIComponent('药物化学'),
+      'X-KB-Actor': encodeURIComponent('陈明远 博士'),
+    },
+    body: JSON.stringify({
+      projectId: 'PRJ-KRAS-G12D',
+      moleculeId: 'MF-108',
+      role: '药物化学',
+      actor: '陈明远 博士',
+      prompt: '总结 MF-108 的骨架和 SAR',
+    }),
+  });
+  assert.equal(croCopilot.status, 403);
+
+  const scopedInternal = await issueToken({
+    actor: '陈明远 博士',
+    role: '药物化学',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+  const crossPipeCopilot = await fetch(`${baseUrl}/api/copilot/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${scopedInternal}`,
+    },
+    body: JSON.stringify({
+      projectId: 'PRJ-KRAS-G12D',
+      prompt: '读取未授权管线的背景信息',
+    }),
+  });
+  assert.equal(crossPipeCopilot.status, 403);
+});
+
+test('Audit regression: CRO pipeline scoping, projects list isolation, and potency/kickoff RBAC', async () => {
+  const croScoped = await issueToken({
+    actor: '王强 (CRO 协调员)',
+    role: '外部 CRO',
+    croPartner: '药明康德',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+
+  // CRO state projection must only include tasks/molecules from allowedPipelines
+  const croStateRes = await fetch(`${baseUrl}/api/nexpharma/state`, {
+    headers: { Authorization: `Bearer ${croScoped}` },
+  });
+  assert.equal(croStateRes.status, 200);
+  const croState = (await croStateRes.json()) as {
+    tasks: Array<{ projectId: string }>;
+    molecules: Array<{ projectId: string }>;
+  };
+  for (const t of croState.tasks) {
+    assert.equal(t.projectId, 'PRJ-TYK2-JH2');
+  }
+  for (const m of croState.molecules) {
+    assert.equal(m.projectId, 'PRJ-TYK2-JH2');
+  }
+
+  // CRO cannot enumerate internal pipelines via /projects
+  const croProjects = await fetch(`${baseUrl}/api/nexpharma/projects`, {
+    headers: { Authorization: `Bearer ${croScoped}` },
+  });
+  assert.equal(croProjects.status, 403);
+
+  // Scoped internal user only sees allowed pipelines via /api/workbench/projects
+  const scopedInternal = await issueToken({
+    actor: '陈明远 博士',
+    role: '药物化学',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+  const scopedProjectsRes = await fetch(`${baseUrl}/api/workbench/projects`, {
+    headers: { Authorization: `Bearer ${scopedInternal}` },
+  });
+  assert.equal(scopedProjectsRes.status, 200);
+  const scopedProjects = (await scopedProjectsRes.json()) as {
+    projects: Array<{ id: string }>;
+  };
+  assert.ok(scopedProjects.projects.length > 0);
+  assert.ok(scopedProjects.projects.every((p) => p.id === 'PRJ-TYK2-JH2'));
+
+  // Scoped internal user cannot submit potency retrain or kickoff on unauthorized pipeline
+  const crossRetrain = await fetch(`${baseUrl}/api/nexpharma/potency/retrain`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${scopedInternal}` },
+    body: JSON.stringify({ projectId: 'PRJ-KRAS-G12D' }),
+  });
+  assert.equal(crossRetrain.status, 403);
+
+  const croKickoff = await fetch(`${baseUrl}/api/workbench/projects/PRJ-KRAS-G12D/kickoff-round1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${croScoped}` },
+  });
+  assert.equal(croKickoff.status, 403);
+
+  const qaToken = await issueToken({ actor: '周安琪 QA', role: 'QA 合规官' });
+  const qaKickoff = await fetch(`${baseUrl}/api/workbench/projects/PRJ-KRAS-G12D/kickoff-round1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${qaToken}` },
+  });
+  assert.equal(qaKickoff.status, 403);
+});
+
+test('Roadmap Phase 2-4 Security E2E: unauth 401, CRO 403, QA SoD 403, pipeline ACL 403, and BYOM SSRF 400', async () => {
+  // Unauthenticated access -> 401
+  assert.equal((await fetch(`${baseUrl}/api/nexpharma/byom/models`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/nexpharma/platform-assets`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/nexpharma/phase4/overview?projectId=PRJ-KRAS-G12D`)).status, 401);
+
+  const croToken = await issueToken({
+    actor: '王强 (CRO 协调员)',
+    role: '外部 CRO',
+    croPartner: '药明康德',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+  const qaToken = await issueToken({ actor: '周安琪 QA', role: 'QA 合规官' });
+  const scopedChem = await issueToken({
+    actor: '陈明远 博士',
+    role: '药物化学',
+    allowedPipelines: ['PRJ-TYK2-JH2'],
+  });
+  const fullChem = await issueToken({ actor: '陈明远 博士', role: '药物化学' });
+
+  // External CRO blocked across Phase 2/3/4 endpoints
+  assert.equal(
+    (await fetch(`${baseUrl}/api/nexpharma/byom/models`, { headers: { Authorization: `Bearer ${croToken}` } })).status,
+    403,
+  );
+  assert.equal(
+    (await fetch(`${baseUrl}/api/nexpharma/platform-assets`, { headers: { Authorization: `Bearer ${croToken}` } })).status,
+    403,
+  );
+  assert.equal(
+    (await fetch(`${baseUrl}/api/nexpharma/phase4/overview?projectId=PRJ-TYK2-JH2`, { headers: { Authorization: `Bearer ${croToken}` } })).status,
+    403,
+  );
+
+  // QA read-only SoD blocked on writes, allowed on reads
+  assert.equal(
+    (await fetch(`${baseUrl}/api/nexpharma/byom/models?projectId=PRJ-KRAS-G12D`, { headers: { Authorization: `Bearer ${qaToken}` } })).status,
+    200,
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/nexpharma/byom/models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${qaToken}` },
+        body: JSON.stringify({
+          projectId: 'PRJ-KRAS-G12D',
+          name: 'QA不应可写',
+          taskDomain: 'potency_selectivity',
+          endpointUrl: 'https://model.pharma.example.com/v1/predict',
+          authScheme: 'none',
+        }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/nexpharma/phase4/cogs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${qaToken}` },
+        body: JSON.stringify({ projectId: 'PRJ-KRAS-G12D', commercialBatchDoses: 100000 }),
+      })
+    ).status,
+    403,
+  );
+
+  // BYOM SSRF cloud metadata URL blocked with 400 BYOM_SSRF_BLOCKED
+  const ssrfRes = await fetch(`${baseUrl}/api/nexpharma/byom/models`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fullChem}` },
+    body: JSON.stringify({
+      projectId: 'PRJ-KRAS-G12D',
+      name: 'SSRF Metadata Probe',
+      taskDomain: 'potency_selectivity',
+      endpointUrl: 'https://169.254.169.254/latest/meta-data/',
+      authScheme: 'none',
+    }),
+  });
+  assert.equal(ssrfRes.status, 400);
+  assert.equal(((await ssrfRes.json()) as { error?: string }).error, 'BYOM_SSRF_BLOCKED');
+
+  // Cross-pipeline IDOR on Phase 4 regulatory track blocked with 403 even if body claims allowed projectId
+  const p4Res = await fetch(`${baseUrl}/api/nexpharma/phase4/overview?projectId=PRJ-KRAS-G12D`, {
+    headers: { Authorization: `Bearer ${fullChem}` },
+  });
+  assert.equal(p4Res.status, 200);
+  const p4Body = (await p4Res.json()) as {
+    regulatoryTracks: Array<{ trackId: string; items: Array<{ itemId: string }> }>;
+  };
+  const krasTrack = p4Body.regulatoryTracks[0];
+  assert.ok(krasTrack);
+
+  const crossReg = await fetch(
+    `${baseUrl}/api/nexpharma/phase4/regulatory/${encodeURIComponent(krasTrack.trackId)}/items/${encodeURIComponent(krasTrack.items[0].itemId)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${scopedChem}` },
+      body: JSON.stringify({ projectId: 'PRJ-TYK2-JH2', status: 'verified' }),
+    },
+  );
+  assert.equal(crossReg.status, 403);
+});
+

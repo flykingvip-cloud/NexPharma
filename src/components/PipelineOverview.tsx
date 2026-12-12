@@ -23,6 +23,8 @@ import type {
 import { ExecutiveRoiPanel } from './ExecutiveRoiPanel';
 import { TargetScoutingPanel } from './TargetScoutingPanel';
 import { IpCompetitivePanel } from './IpCompetitivePanel';
+import { PlatformAssetLibraryPanel } from './PlatformAssetLibraryPanel';
+import { CmcCogsRegulatoryPanel } from './CmcCogsRegulatoryPanel';
 import type {
   ExperimentTask,
   Modality,
@@ -116,7 +118,9 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
   onNotify,
   onReviewProposal,
 }) => {
-  const [overviewTab, setOverviewTab] = useState<'pipeline' | 'target_scouting' | 'ip_competitive'>('pipeline');
+  const [overviewTab, setOverviewTab] = useState<
+    'pipeline' | 'target_scouting' | 'ip_competitive' | 'platform_assets' | 'cmc_regulatory'
+  >('pipeline');
   const projectMolecules = useMemo(
     () =>
       molecules.filter(
@@ -262,9 +266,35 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
             >
               全球竞争格局与专利 FTO 防御
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={overviewTab === 'platform_assets'}
+              onClick={() => setOverviewTab('platform_assets')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                overviewTab === 'platform_assets'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              企业级平台资产库
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={overviewTab === 'cmc_regulatory'}
+              onClick={() => setOverviewTab('cmc_regulatory')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                overviewTab === 'cmc_regulatory'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              CMC 成本与多轨注册看板
+            </button>
           </div>
           <span className="text-xs text-slate-500">
-            覆盖小分子、大环多肽、ADC、单抗/双抗与 mRNA/LNP 全模态立项、专利 FTO 与 ROI 运营
+            覆盖全模态立项、专利 FTO、跨管线资产复用、CMC COGS 与 IIT/818/IND 多轨注册
           </span>
         </div>
       )}
@@ -292,6 +322,22 @@ export const PipelineOverview: React.FC<PipelineOverviewProps> = ({
           isQaReadOnly={!canApproveProposals}
           isFrozen={Boolean(spaceState?.frozen)}
           onInspectMolecule={onInspectMolecule}
+          onNotify={onNotify}
+        />
+      ) : overviewTab === 'platform_assets' && identity ? (
+        <PlatformAssetLibraryPanel
+          project={project}
+          identity={identity}
+          isQaReadOnly={!canApproveProposals}
+          isFrozen={Boolean(spaceState?.frozen)}
+          onNotify={onNotify}
+        />
+      ) : overviewTab === 'cmc_regulatory' && identity ? (
+        <CmcCogsRegulatoryPanel
+          project={project}
+          identity={identity}
+          isQaReadOnly={!canApproveProposals}
+          isFrozen={Boolean(spaceState?.frozen)}
           onNotify={onNotify}
         />
       ) : (

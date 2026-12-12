@@ -799,5 +799,218 @@ export interface ClinicalProtocolSimulation {
   sha256: string;
 }
 
+// --- Phase 2: BYOM (Bring Your Own Model) Private Model Onboarding ---
+
+export type ByomProtocol = 'rest_json' | 'triton_v2' | 'kserve_v2';
+
+export type ByomAuthScheme = 'none' | 'bearer_env' | 'api_key_header_env';
+
+export type ByomHealthStatus = 'registered' | 'healthy' | 'unreachable';
+
+export interface ByomPrivateModel {
+  byomId: string;
+  projectId: string;
+  name: string;
+  vendorOrTeam: string;
+  modalityScope: Modality | 'multi_modal';
+  taskDomain: ModelTaskDomain;
+  endpointUrl: string;
+  protocol: ByomProtocol;
+  authScheme: ByomAuthScheme;
+  authEnvKey: string | null;
+  authHeaderName: string | null;
+  authEnvConfigured: boolean;
+  inputFieldMap: {
+    smilesOrSeqField: string;
+    targetField: string;
+  };
+  outputFieldMap: {
+    predictionField: string;
+    uncertaintyField: string;
+  };
+  timeoutMs: number;
+  enabled: boolean;
+  healthStatus: ByomHealthStatus;
+  lastProbeAt: string | null;
+  lastProbeLatencyMs: number | null;
+  lastProbeSummary: string;
+  linkedChallengerModelId: string | null;
+  registeredBy: string;
+  createdAt: string;
+  updatedAt: string;
+  sha256: string;
+}
+
+// --- Phase 3: Enterprise Platform Asset Library & Population Coverage / Personalized Fast-Track ---
+
+export type PlatformAssetCategory =
+  | 'lnp_lipid'
+  | 'utr_element'
+  | 'linker_payload'
+  | 'privileged_scaffold'
+  | 'assay_sop'
+  | 'toxicophore_rule';
+
+export type PlatformAssetMaturity =
+  | 'validated_platform'
+  | 'pilot_verified'
+  | 'exploratory';
+
+export interface PlatformAssetAdoption {
+  projectId: string;
+  adoptedBy: string;
+  adoptedAt: string;
+  note: string;
+}
+
+export interface PlatformAssetRecord {
+  assetId: string;
+  name: string;
+  category: PlatformAssetCategory;
+  categoryLabel: string;
+  modalityScope: Modality | 'multi_modal';
+  maturityTier: PlatformAssetMaturity;
+  keySpec: string;
+  ipStatus: 'proprietary_filed' | 'fto_cleared' | 'open_reference';
+  sourceProjectId: string;
+  summary: string;
+  adoptions: PlatformAssetAdoption[];
+  owner: string;
+  createdAt: string;
+  updatedAt: string;
+  sha256: string;
+}
+
+export type PersonalizedTrackStage =
+  | 'ngs_sequencing'
+  | 'neoantigen_design'
+  | 'gmp_micro_batch'
+  | 'rapid_release_qc'
+  | 'patient_dosing';
+
+export interface PopulationSubgroupMarker {
+  markerId: string;
+  label: string;
+  region: 'CN' | 'Global';
+  prevalencePct: number;
+  included: boolean;
+}
+
+export interface PersonalizedStageLog {
+  stage: PersonalizedTrackStage;
+  completedAt: string;
+  actor: string;
+  note: string;
+}
+
+export interface PersonalizedTrackCase {
+  caseId: string;
+  projectId: string;
+  patientCohortCode: string;
+  indication: string;
+  hlaProfile: string;
+  neoantigenCount: number;
+  currentStage: PersonalizedTrackStage;
+  targetTurnaroundDays: number;
+  elapsedDays: number;
+  releaseStatus: 'in_progress' | 'qc_passed' | 'dosed';
+  stageHistory: PersonalizedStageLog[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  sha256: string;
+}
+
+// --- Phase 4: CMC Full-Lifecycle COGS, DMF & Inline IPC/PAT QC, Multi-Track Regulatory (IIT / 818 / IND) ---
+
+export type CmcScaleStage = 'lab_gram' | 'pilot_gmp' | 'commercial_scale';
+
+export interface CmcCostBreakdown {
+  rawMaterialUsd: number;
+  consumableEnzymeLipidUsd: number;
+  gmpFacilityLaborUsd: number;
+  qcReleaseTestingUsd: number;
+  fillFinishColdChainUsd: number;
+}
+
+export interface CmcScaleTierEstimate {
+  scale: CmcScaleStage;
+  scaleLabel: string;
+  batchDoses: number;
+  overallYieldPct: number;
+  batchTotalCostUsd: number;
+  unitCogsUsd: number;
+  reductionVsLabPct: number;
+  breakdown: CmcCostBreakdown;
+}
+
+export interface CmcCogsModelSnapshot {
+  projectId: string;
+  modality: Modality;
+  modelType: 'engineering_cost_model';
+  assumptionsNote: string;
+  targetCommercialPriceUsd: number;
+  tiers: CmcScaleTierEstimate[];
+  updatedBy: string;
+  updatedAt: string;
+  sha256: string;
+}
+
+export interface DmfFilingRecord {
+  dmfId: string;
+  projectId: string;
+  materialName: string;
+  materialRole: 'api' | 'lnp_lipid' | 'excipient' | 'linker_payload' | 'container_closure';
+  authority: 'NMPA_CDE' | 'FDA_DMF' | 'EMA_CEP';
+  filingNumber: string;
+  supplier: string;
+  status: 'drafting' | 'submitted' | 'under_review' | 'active_A';
+  loaReady: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface InProcessQcCheck {
+  qcId: string;
+  projectId: string;
+  batchRef: string;
+  stepName: string;
+  cqaParameter: string;
+  specLimit: string;
+  recordedValue: string;
+  patSensorMode: 'inline_pat' | 'atline_ipc' | 'offline_release';
+  provenance: 'measured' | 'pending';
+  status: 'pass' | 'deviation' | 'pending';
+  recordedBy: string;
+  recordedAt: string;
+}
+
+export type RegulatoryTrackType = 'IIT' | 'REG_818' | 'IND';
+
+export interface RegulatoryChecklistItem {
+  itemId: string;
+  title: string;
+  ownerRole: string;
+  required: boolean;
+  status: 'pending' | 'in_progress' | 'verified';
+  evidenceRef: string;
+  updatedBy: string | null;
+  updatedAt: string | null;
+}
+
+export interface RegulatoryTrackBoard {
+  trackId: string;
+  projectId: string;
+  trackType: RegulatoryTrackType;
+  trackLabel: string;
+  authorityScope: string;
+  targetTimelineWeeks: number;
+  strategicGoal: string;
+  readinessPct: number;
+  items: RegulatoryChecklistItem[];
+  updatedAt: string;
+  sha256: string;
+}
+
 
 

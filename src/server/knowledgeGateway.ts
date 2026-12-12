@@ -37,6 +37,8 @@ export type CroHandoffStatus =
   | 'email_sent'
   | 'followup_sent'
   | 'cro_acked'
+  | 'results_received'
+  | 'closed'
   | 'delivery_failed';
 
 export interface CroHandoffTimelineItem {
@@ -2085,6 +2087,26 @@ export class KnowledgeGateway {
       purpose: 'openbot_cro_bot_handoff',
     });
 
+    if (status === 'email_sent' || status === 'bot_accepted') {
+      const outboundRecipients =
+        whitelistedRecipients.length > 0
+          ? whitelistedRecipients.map((e) => e.email)
+          : [toHint];
+      croCommGovernanceStore.recordOutboundEmail({
+        projectId: space.projectId,
+        taskId: params.taskId,
+        handoffId,
+        from: senderIdentity.authorizedSenderEmail,
+        to: outboundRecipients,
+        subject,
+        bodyText: bodyPreview,
+        intent: 'blind_dispatch',
+        transportMode:
+          deliveryMode === 'live_webhook' ? 'openbot_live_gateway' : 'nexpharma_audit_mailbox',
+        traceId,
+      });
+    }
+
     this.persistToDisk();
     return {
       status: status === 'delivery_failed' ? 202 : 201,
@@ -2213,6 +2235,281 @@ export class KnowledgeGateway {
 
     this.persistToDisk();
     return { status: 200, body: { handoff, audit } };
+  }
+
+  public async ingestCroInboundEmailReply(params: {
+    projectId?: string;
+    taskId?: string;
+    handoffId?: string;
+    from: string;
+    subject: string;
+    bodyText: string;
+    messageId?: string;
+    inReplyToMessageId?: string;
+    transportMode?: 'openbot_live_gateway' | 'nexpharma_audit_mailbox' | 'cro_portal_sync';
+    actor?: string;
+    role?: string;
+    traceId?: string;
+    autoCloseOnResults?: boolean;
+    parsedMetricsOverride?: Array<{
+      lotMaskedId: string;
+      ic50Nm?: number;
+      zPrime?: number;
+      hergUm?: number;
+      purityPct?: number;
+      note?: string;
+    }>;
+  }): Promise<{
+    status: number;
+    body: Record<string, unknown>;
+  }> {
+    const traceId = params.traceId?.trim() || `trc_cro_in_${crypto.randomBytes(4).toString('hex')}`;
+    const actor = params.actor?.trim() || 'CRO 外协协调数字人';
+    const role = params.role?.trim() || 'OpenBot 数字人';
+
+    // 1. Resolve matching handoff first if projectId wasn't explicitly provided
+    const matchedHandoffInitial = this.croHandoffs.find(
+      (h) =>
+        (params.handoffId && h.handoffId === params.handoffId.trim()) ||
+        (params.taskId && h.taskId.toUpperCase() === params.taskId.trim().toUpperCase()),
+    );
+    const resolvedProjectId =
+      params.projectId?.trim() || matchedHandoffInitial?.projectId || '';
+
+    // 2. Record in bidirectional CRO mail ledger & verify sender against Fail-Closed whitelist
+    const recorded = croCommGovernanceStore.recordInboundReply({
+      messageId: params.messageId,
+      projectId: resolvedProjectId,
+      taskId: params.taskId,
+      handoffId: params.handoffId || matchedHandoffInitial?.handoffId,
+      from: params.from,
+      subject: params.subject,
+      bodyText: params.bodyText,
+      transportMode: params.transportMode ?? 'nexpharma_audit_mailbox',
+      inReplyToMessageId: params.inReplyToMessageId,
+      traceId,
+      markProcessed: false,
+      parsedMetricsOverride: params.parsedMetricsOverride,
+    });
+
+    if (recorded.quarantined) {
+      const audit = this.appendAudit({
+        spaceId: this.getSpaceByProjectOrSpaceId(recorded.message.projectId)?.spaceId ?? `SPC-${recorded.message.projectId.replace(/^PRJ-/, '')}`,
+        projectId: recorded.message.projectId,
+        actor: params.from,
+        role: '未授权外部发件人',
+        actorType: 'SYSTEM',
+        agent: this.croBotId,
+        eventType: 'CRO_INBOUND_MAIL_QUARANTINED',
+        httpStatus: 403,
+        targetId: recorded.message.messageId,
+        summary: `已隔离未在白名单内的外部回信：${params.from}（主题：${params.subject}），未触达研发工作台。`,
+        snapshotRef: `${recorded.message.taskId} · QUARANTINED`,
+        traceId,
+        purpose: 'cro_mail_whitelist_guard',
+        policyDecision: 'DENY_UNWHITELISTED_SENDER',
+        securityEvent: true,
+      });
+      this.persistToDisk();
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: 'CRO_SENDER_NOT_WHITELISTED',
+          message: `发件邮箱 ${params.from} 不在项目 ${recorded.message.projectId} 外部 CRO 白名单内，回信已自动隔离留痕。`,
+          mailMessage: recorded.message,
+          audit,
+        },
+      };
+    }
+
+    const msg = recorded.message;
+    const now = formatNow();
+    const space = this.getSpaceByProjectOrSpaceId(msg.projectId);
+    const spaceId = space?.spaceId ?? `SPC-${msg.projectId.replace(/^PRJ-/, '')}`;
+
+    // 3. Match handoff by handoffId -> taskId -> latest active handoff in same project
+    let handoff =
+      this.croHandoffs.find(
+        (h) =>
+          (msg.handoffId && h.handoffId === msg.handoffId) ||
+          (msg.taskId && h.taskId.toUpperCase() === msg.taskId.toUpperCase()),
+      ) ??
+      this.croHandoffs.find(
+        (h) =>
+          h.projectId === msg.projectId &&
+          (h.status === 'email_sent' ||
+            h.status === 'followup_sent' ||
+            h.status === 'bot_accepted' ||
+            h.status === 'queued_for_bot'),
+      );
+
+    let previousStatus: CroHandoffStatus | null = null;
+    if (handoff) {
+      previousStatus = handoff.status;
+      if (msg.estimatedDeliveryDate) {
+        handoff.dueDate = msg.estimatedDeliveryDate;
+      }
+      if (msg.intent === 'wet_lab_results') {
+        handoff.status = params.autoCloseOnResults ? 'closed' : 'results_received';
+      } else if (msg.intent === 'ack_receipt' || msg.intent === 'eta_update') {
+        if (handoff.status !== 'results_received' && handoff.status !== 'closed') {
+          handoff.status = 'cro_acked';
+        }
+      }
+      handoff.lastError = null;
+      handoff.updatedAt = now;
+      const metricsText =
+        msg.parsedMetrics && msg.parsedMetrics.length > 0
+          ? msg.parsedMetrics
+              .map(
+                (m) =>
+                  `${m.lotMaskedId}${m.ic50Nm !== undefined ? ` IC50=${m.ic50Nm} nM` : ''}${m.zPrime !== undefined ? ` Z'=${m.zPrime}` : ''}`,
+              )
+              .join('；')
+          : '';
+      handoff.timeline.unshift({
+        id: `EVT-${handoff.handoffId}-${handoff.timeline.length + 1}`,
+        timestamp: now,
+        actor: recorded.whitelistEntry
+          ? `${recorded.whitelistEntry.contactName} (${recorded.whitelistEntry.croPartner})`
+          : msg.from,
+        actorType: 'HUMAN',
+        agentId: this.croBotId,
+        action:
+          msg.intent === 'wet_lab_results'
+            ? '收到 CRO 湿实验结果回信（数字人已完成初审解析）'
+            : msg.intent === 'eta_update'
+              ? '收到 CRO 排期更新回信'
+              : msg.intent === 'clarification'
+                ? '收到 CRO 盲样澄清询问回信'
+                : '收到 CRO 接单与收样确认回信',
+        detail: [
+          `发件人：${msg.from} · 邮件号：${msg.messageId}`,
+          msg.estimatedDeliveryDate ? `预计交付：${msg.estimatedDeliveryDate}` : '',
+          metricsText ? `解析测定数据：${metricsText}` : msg.bodyText.slice(0, 180),
+        ]
+          .filter(Boolean)
+          .join(' | '),
+      });
+    }
+
+    // 4. For wet_lab_results or clarification, submit an actionable proposal to the Proposal Inbox
+    //    and emit CRO_ASSAY_RETURNED so DMTA & PM bots seamlessly continue the workflow!
+    let createdProposal: AgentProposalRecord | undefined;
+    let emittedEvent: NexPharmaDomainEvent | undefined;
+    if (msg.intent === 'wet_lab_results' || msg.intent === 'clarification') {
+      const derivedMolIds = (msg.parsedMetrics || [])
+        .map((m) => m.lotMaskedId.replace(/^LOT-MASKED-/i, ''))
+        .filter(Boolean);
+      const fallbackMolIds = (handoff?.maskedSampleCodes || []).map((c) =>
+        c.replace(/^LOT-MASKED-/i, ''),
+      );
+      const moleculeIds = derivedMolIds.length > 0 ? derivedMolIds : fallbackMolIds;
+      const metricsSummary =
+        msg.parsedMetrics && msg.parsedMetrics.length > 0
+          ? msg.parsedMetrics
+              .map(
+                (m) =>
+                  `${m.lotMaskedId}: ${[
+                    m.ic50Nm !== undefined ? `IC50=${m.ic50Nm} nM` : '',
+                    m.zPrime !== undefined ? `Z'=${m.zPrime}` : '',
+                    m.hergUm !== undefined ? `hERG=${m.hergUm} μM` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}`,
+              )
+              .join('；')
+          : msg.bodyText.slice(0, 160);
+
+      const propRes = this.submitAgentProposal({
+        projectId: msg.projectId,
+        proposalType: msg.intent === 'wet_lab_results' ? 'sar_modification' : 'cro_dispatch_draft',
+        botId: this.croBotId,
+        botName: 'CRO 外协协调数字人',
+        moleculeIds,
+        title:
+          msg.intent === 'wet_lab_results'
+            ? `CRO 湿实验回信入库复核：${msg.taskId}（${recorded.whitelistEntry?.croPartner || msg.from}）`
+            : `CRO 外协澄清处理建议：${msg.taskId}`,
+        rationale:
+          msg.intent === 'wet_lab_results'
+            ? `CRO 外协协调数字人已收信并校验白名单发件人 ${msg.from}，提取工单 ${msg.taskId} 测定结果：${metricsSummary}。核准放行后将闭环工单 ${handoff?.handoffId || msg.taskId} 并触发 DMTA 干湿偏差分析与主动学习迭代。`
+            : `收到白名单 CRO (${msg.from}) 关于工单 ${msg.taskId} 的补充询问：${msg.bodyText.slice(0, 200)}，请项目负责人确认回复方案。`,
+        confidenceScore: msg.parsedMetrics && msg.parsedMetrics.length > 0 ? 0.94 : 0.86,
+        citations: [msg.messageId, msg.taskId, ...(handoff ? [handoff.handoffId] : [])],
+        actionPayload: {
+          source: 'cro_inbound_email',
+          messageId: msg.messageId,
+          taskId: msg.taskId,
+          handoffId: handoff?.handoffId,
+          from: msg.from,
+          intent: msg.intent,
+          parsedMetrics: msg.parsedMetrics || [],
+        },
+        riskTier: 'gxp_human_gate',
+        traceId,
+      });
+      if (propRes.status === 201 && propRes.body.proposal) {
+        createdProposal = propRes.body.proposal as AgentProposalRecord;
+        await this.emitProposalSubmittedEvent(createdProposal).catch(() => undefined);
+      }
+
+      if (msg.intent === 'wet_lab_results') {
+        emittedEvent = await this.emitDomainEvent({
+          eventType: 'CRO_ASSAY_RETURNED',
+          projectId: msg.projectId,
+          targetId: handoff?.handoffId || msg.taskId,
+          summary: `CRO (${recorded.whitelistEntry?.croPartner || msg.from}) 已通过邮件回传工单 ${msg.taskId} 测定结果（${metricsSummary}），已自动生成待审提案 ${createdProposal?.proposalId || '—'} 并通知 DMTA 数字人。`,
+          payload: {
+            messageId: msg.messageId,
+            taskId: msg.taskId,
+            handoffId: handoff?.handoffId,
+            proposalId: createdProposal?.proposalId,
+            parsedMetrics: msg.parsedMetrics || [],
+          },
+          actor,
+          role,
+          traceId,
+        });
+      }
+    }
+
+    const updatedMsg = croCommGovernanceStore.markInboundMessageProcessed(msg.messageId, {
+      linkedProposalId: createdProposal?.proposalId,
+      handoffId: handoff?.handoffId,
+    });
+
+    const audit = this.appendAudit({
+      spaceId,
+      projectId: msg.projectId,
+      actor,
+      role,
+      actorType: 'HUMAN_CONFIRMED_AGENT',
+      agent: this.croBotId,
+      signatureMeaning: 'CRO 白名单回信自动收信、初审解析与工单状态推进',
+      eventType: 'CRO_INBOUND_MAIL_PROCESSED',
+      httpStatus: 200,
+      targetId: handoff?.handoffId || msg.messageId,
+      summary: `收信处理完成：${msg.from} → ${msg.taskId}（意图 ${msg.intent}，工单状态 ${previousStatus ?? '无'} → ${handoff?.status ?? '已记录'}）`,
+      snapshotRef: `${msg.taskId} · ${handoff?.status ?? msg.status}`,
+      traceId,
+      purpose: 'cro_mail_inbound_closed_loop',
+    });
+
+    this.persistToDisk();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        mailMessage: updatedMsg ?? msg,
+        handoff: handoff ?? null,
+        previousHandoffStatus: previousStatus,
+        proposal: createdProposal ?? null,
+        emittedEvent: emittedEvent ?? null,
+        audit,
+      },
+    };
   }
 
   // ==================== Unified OpenBot Event Bus ====================
@@ -2675,6 +2972,39 @@ export class KnowledgeGateway {
       traceId: params.traceId || proposal.traceId,
       purpose: 'human_in_the_loop_gate',
     });
+
+    // Close linked CRO handoff when an inbound CRO email review proposal is approved
+    if (params.decision === 'approve' && proposal.actionPayload) {
+      const linkedHandoffId =
+        typeof proposal.actionPayload.handoffId === 'string'
+          ? proposal.actionPayload.handoffId.trim()
+          : '';
+      const linkedTaskId =
+        typeof proposal.actionPayload.taskId === 'string'
+          ? proposal.actionPayload.taskId.trim()
+          : '';
+      if (linkedHandoffId || linkedTaskId) {
+        const linkedHandoff = this.croHandoffs.find(
+          (h) =>
+            (linkedHandoffId && h.handoffId === linkedHandoffId) ||
+            (linkedTaskId && h.taskId === linkedTaskId),
+        );
+        if (linkedHandoff && linkedHandoff.status !== 'closed') {
+          const closeTs = formatNow();
+          linkedHandoff.status = 'closed';
+          linkedHandoff.updatedAt = closeTs;
+          linkedHandoff.timeline.unshift({
+            id: `EVT-${linkedHandoff.handoffId}-${linkedHandoff.timeline.length + 1}`,
+            timestamp: closeTs,
+            actor: params.actor,
+            actorType: 'HUMAN',
+            agentId: linkedHandoff.assignedBotId,
+            action: '提案复核通过 · CRO 外协工单正式闭环归档',
+            detail: `负责人 ${params.actor} 已核准提案 ${proposal.proposalId}，工单 ${linkedHandoff.taskId} 湿实验数据已流转至 DMTA 主链并闭环。`,
+          });
+        }
+      }
+    }
 
     this.persistToDisk();
     return { status: 200, body: { proposal, audit } };
@@ -4158,6 +4488,40 @@ export class KnowledgeGateway {
           contactName: 'string?',
         },
       },
+      {
+        name: 'send_cro_blind_email',
+        source: 'OpenBot CRO Bot -> NexPharma CRO Mail Ledger',
+        description: '向已登记白名单的外部 CRO 邮箱发送脱敏盲样派单或催办邮件，自动写入双向邮件台账与审计链（零未公开 SMILES 外发）',
+        inputSchema: {
+          projectId: 'string',
+          taskId: 'string',
+          recipients: 'string[]?',
+          subject: 'string?',
+          bodyText: 'string?',
+        },
+      },
+      {
+        name: 'ingest_cro_email_reply',
+        source: 'OpenBot IMAP Poller / CRO Assistant -> NexPharma',
+        description: '接收并初审外部 CRO 回信（白名单 Fail-Closed 校验），自动提取接单确认、预计交付日期与 IC50/Z\' 湿实验结果，推进工单状态脱离 email_sent 并触发 DMTA 提案闭环',
+        inputSchema: {
+          projectId: 'string?',
+          taskId: 'string?',
+          handoffId: 'string?',
+          from: 'string',
+          subject: 'string',
+          bodyText: 'string',
+        },
+      },
+      {
+        name: 'get_cro_mail_status',
+        source: 'NexPharma CRO Mail Ledger -> OpenBot',
+        description: '查询 CRO 外协双向邮件收发台账、工单当前状态（email_sent / cro_acked / results_received / closed）与待处理回信统计',
+        inputSchema: {
+          projectId: 'string?',
+          taskId: 'string?',
+        },
+      },
     ];
   }
 
@@ -4395,6 +4759,49 @@ export class KnowledgeGateway {
           required: ['operation'],
         },
       },
+      {
+        name: 'send_cro_blind_email',
+        description: '由 CRO 外协协调数字人向项目白名单内的外部 CRO 邮箱发送脱敏盲样派单邮件，并记录双向邮件台账与工单状态',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '研发项目 ID，例如 PRJ-NLRP3-CNS' },
+            taskId: { type: 'string', description: '盲样实验工单 ID，例如 EXP-2026-NLRP3-01' },
+            recipients: { type: 'array', items: { type: 'string' }, description: '可选收件人邮箱列表（必须已在白名单内）' },
+            subject: { type: 'string', description: '可选邮件主题' },
+            bodyText: { type: 'string', description: '可选邮件正文（严禁含未公开 SMILES）' },
+          },
+          required: ['projectId', 'taskId'],
+        },
+      },
+      {
+        name: 'ingest_cro_email_reply',
+        description: '接收外部 CRO 回复邮件，执行白名单安全校验、解析接单确认或湿实验结果，自动将工单状态从 email_sent 推进至 cro_acked / results_received / closed 并提交复核提案',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选项目 ID' },
+            taskId: { type: 'string', description: '可选工单 ID（也可从主题/正文自动提取）' },
+            handoffId: { type: 'string', description: '可选移交单 ID' },
+            from: { type: 'string', description: '外部 CRO 发件人邮箱（须在项目白名单内）' },
+            subject: { type: 'string', description: '回信主题' },
+            bodyText: { type: 'string', description: '回信正文（支持自动提取预计交付日期及 LOT-MASKED-* IC50 / Z\' 数据）' },
+          },
+          required: ['from', 'subject', 'bodyText'],
+        },
+      },
+      {
+        name: 'get_cro_mail_status',
+        description: '查询 CRO 外协双向邮件收发记录、白名单配置与各盲样工单的实时跟进状态',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '可选项目 ID 过滤' },
+            taskId: { type: 'string', description: '可选工单 ID 过滤' },
+          },
+          required: [],
+        },
+      },
     ];
   }
 
@@ -4576,8 +4983,13 @@ export class KnowledgeGateway {
       case 'report_cro_bot_followup': {
         const handoffId = typeof args.handoffId === 'string' ? args.handoffId.trim() : '';
         const actionRaw = typeof args.action === 'string' ? args.action.trim() : 'send_reminder';
-        const allowedAction: 'send_email' | 'send_reminder' | 'cro_ack' =
-          actionRaw === 'send_email' || actionRaw === 'cro_ack' ? actionRaw : 'send_reminder';
+        const allowedAction: 'send_email' | 'send_reminder' | 'cro_ack' | 'results_received' | 'close' =
+          actionRaw === 'send_email' ||
+          actionRaw === 'cro_ack' ||
+          actionRaw === 'results_received' ||
+          actionRaw === 'close'
+            ? actionRaw
+            : 'send_reminder';
         const note = typeof args.note === 'string' ? args.note : undefined;
         const found = this.croHandoffs.find(
           (h) => h.handoffId === handoffId || h.taskId === handoffId,
@@ -4590,12 +5002,18 @@ export class KnowledgeGateway {
         }
         const now = formatNow();
         found.status =
-          allowedAction === 'cro_ack'
-            ? 'cro_acked'
-            : allowedAction === 'send_email'
-              ? 'email_sent'
-              : 'followup_sent';
-        if (allowedAction !== 'cro_ack') found.followUpCount += 1;
+          allowedAction === 'close'
+            ? 'closed'
+            : allowedAction === 'results_received'
+              ? 'results_received'
+              : allowedAction === 'cro_ack'
+                ? 'cro_acked'
+                : allowedAction === 'send_email'
+                  ? 'email_sent'
+                  : 'followup_sent';
+        if (allowedAction === 'send_email' || allowedAction === 'send_reminder') {
+          found.followUpCount += 1;
+        }
         found.updatedAt = now;
         found.timeline.unshift({
           id: `EVT-${found.handoffId}-${found.timeline.length + 1}`,
@@ -4604,11 +5022,15 @@ export class KnowledgeGateway {
           actorType: 'HUMAN_CONFIRMED_AGENT',
           agentId: found.assignedBotId,
           action:
-            allowedAction === 'cro_ack'
-              ? 'OpenBot 同步 CRO 接单回执'
-              : allowedAction === 'send_email'
-                ? 'OpenBot 机器人已外发脱敏派单邮件'
-                : `OpenBot 机器人已发送第 ${found.followUpCount} 次催办`,
+            allowedAction === 'close'
+              ? 'OpenBot 确认工单闭环归档'
+              : allowedAction === 'results_received'
+                ? 'OpenBot 已收悉 CRO 湿实验测定结果'
+                : allowedAction === 'cro_ack'
+                  ? 'OpenBot 同步 CRO 接单回执'
+                  : allowedAction === 'send_email'
+                    ? 'OpenBot 机器人已外发脱敏派单邮件'
+                    : `OpenBot 机器人已发送第 ${found.followUpCount} 次催办`,
           detail: note || `通过 MCP report_cro_bot_followup 自动回写 (${allowedAction})。`,
         });
         this.persistToDisk();
@@ -5008,6 +5430,203 @@ export class KnowledgeGateway {
             entries: croCommGovernanceStore.listProjectWhitelist(reqPid || undefined),
           };
         }
+        break;
+      }
+      case 'send_cro_blind_email': {
+        if (role === 'QA 合规官' || role === '外部 CRO') {
+          return {
+            status: 403,
+            body: { error: 'CRO_EMAIL_SEND_FORBIDDEN', message: `${role} 无权发送外部 CRO 盲样邮件。` },
+          };
+        }
+        const senderIdentity = croCommGovernanceStore.getSenderIdentity();
+        if (!senderIdentity.enabled) {
+          return {
+            status: 400,
+            body: { error: 'CRO_SENDER_NOT_AUTHORIZED', message: '请先授权并启用 CRO 外协协调数字人的对外联络邮箱。' },
+          };
+        }
+        const reqPid = requestedProjectId || 'PRJ-KRAS-G12D';
+        const taskId = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : `EXP-${Date.now().toString(36).toUpperCase()}`;
+        const requestedEmails = Array.isArray(args.recipients)
+          ? args.recipients.filter((e): e is string => typeof e === 'string')
+          : undefined;
+        const validation = croCommGovernanceStore.validateRecipientsForProject(reqPid, requestedEmails);
+        if (validation.blocked.length > 0) {
+          return {
+            status: 403,
+            body: {
+              error: 'CRO_RECIPIENT_NOT_WHITELISTED',
+              message: `收件人不在项目 ${reqPid} 白名单内，已拦截：${validation.blocked.join(', ')}`,
+            },
+          };
+        }
+        if (validation.allowed.length === 0) {
+          return {
+            status: 400,
+            body: { error: 'CRO_WHITELIST_EMPTY', message: `项目 ${reqPid} 暂无外部 CRO 白名单邮箱。` },
+          };
+        }
+        const subject =
+          typeof args.subject === 'string' && args.subject.trim()
+            ? args.subject.trim()
+            : `[灵犀药枢-NexPharma 盲样派单] ${taskId} · ${reqPid} 湿实验外协协同`;
+        const rawBody =
+          typeof args.bodyText === 'string' && args.bodyText.trim()
+            ? args.bodyText.trim()
+            : `您好，灵犀药枢项目 ${reqPid} 已由 CRO 外协协调数字人派发盲样工单 ${taskId}（未公开 SMILES 已按 CONFIDENTIAL_IP 脱敏），请直接回复确认收样与测定结果。`;
+        const safeBody = redactSensitiveSmiles(rawBody, [taskId]).redactedText;
+        const matchedHandoff = this.croHandoffs.find((h) => h.taskId === taskId);
+        const mailMessage = croCommGovernanceStore.recordOutboundEmail({
+          projectId: reqPid,
+          taskId,
+          handoffId: matchedHandoff?.handoffId,
+          from: senderIdentity.authorizedSenderEmail,
+          to: validation.allowed.map((e) => e.email),
+          subject,
+          bodyText: safeBody,
+          intent: matchedHandoff ? 'reminder' : 'blind_dispatch',
+          transportMode: 'nexpharma_audit_mailbox',
+          traceId: params.traceId,
+        });
+        if (matchedHandoff) {
+          matchedHandoff.followUpCount += 1;
+          matchedHandoff.updatedAt = formatNow();
+          this.persistToDisk();
+        }
+        result = {
+          ok: true,
+          mailMessage,
+          from: senderIdentity.authorizedSenderEmail,
+          sent: validation.allowed.map((e) => ({ to: e.email, messageId: mailMessage.messageId })),
+        };
+        break;
+      }
+      case 'ingest_cro_email_reply': {
+        const from = typeof args.from === 'string' ? args.from.trim() : '';
+        const subject = typeof args.subject === 'string' ? args.subject.trim() : '';
+        const bodyText = typeof args.bodyText === 'string' ? args.bodyText.trim() : '';
+        if (!from || !subject || !bodyText) {
+          return {
+            status: 400,
+            body: { error: 'INVALID_INBOUND_EMAIL', message: 'from、subject、bodyText 均为必填项。' },
+          };
+        }
+        const recorded = croCommGovernanceStore.recordInboundReply({
+          projectId: requestedProjectId || '',
+          taskId: typeof args.taskId === 'string' ? args.taskId.trim() : undefined,
+          handoffId: typeof args.handoffId === 'string' ? args.handoffId.trim() : undefined,
+          from,
+          subject,
+          bodyText,
+          transportMode: 'openbot_live_gateway',
+          traceId: params.traceId,
+          markProcessed: false,
+        });
+        if (recorded.quarantined) {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              error: 'CRO_SENDER_NOT_WHITELISTED',
+              message: `发件邮箱 ${from} 不在白名单内，已隔离。`,
+              mailMessage: recorded.message,
+            },
+          };
+        }
+        const msg = recorded.message;
+        const handoff =
+          this.croHandoffs.find(
+            (h) =>
+              (msg.handoffId && h.handoffId === msg.handoffId) ||
+              (msg.taskId && h.taskId.toUpperCase() === msg.taskId.toUpperCase()),
+          ) ??
+          this.croHandoffs.find(
+            (h) =>
+              h.projectId === msg.projectId &&
+              (h.status === 'email_sent' || h.status === 'followup_sent' || h.status === 'bot_accepted'),
+          );
+        const now = formatNow();
+        if (handoff) {
+          if (msg.estimatedDeliveryDate) handoff.dueDate = msg.estimatedDeliveryDate;
+          handoff.status = msg.intent === 'wet_lab_results' ? 'results_received' : 'cro_acked';
+          handoff.updatedAt = now;
+          handoff.timeline.unshift({
+            id: `EVT-${handoff.handoffId}-${handoff.timeline.length + 1}`,
+            timestamp: now,
+            actor: recorded.whitelistEntry?.contactName || msg.from,
+            actorType: 'HUMAN',
+            agentId: this.croBotId,
+            action:
+              msg.intent === 'wet_lab_results'
+                ? 'OpenBot MCP 回写 CRO 湿实验结果回信'
+                : 'OpenBot MCP 回写 CRO 接单确认回信',
+            detail: `${msg.from} · ${msg.subject}`,
+          });
+        }
+        let createdProposal: AgentProposalRecord | undefined;
+        if (msg.intent === 'wet_lab_results') {
+          const propRes = this.submitAgentProposal({
+            projectId: msg.projectId,
+            proposalType: 'sar_modification',
+            botId: this.croBotId,
+            botName: 'CRO 外协协调数字人',
+            moleculeIds: (msg.parsedMetrics || []).map((m) => m.lotMaskedId.replace(/^LOT-MASKED-/i, '')),
+            title: `CRO 湿实验回信入库复核：${msg.taskId}`,
+            rationale: `通过 MCP ingest_cro_email_reply 收到白名单 CRO (${msg.from}) 测定回信，请复核放行并闭环工单。`,
+            confidenceScore: 0.94,
+            citations: [msg.messageId, msg.taskId],
+            actionPayload: {
+              source: 'cro_inbound_email',
+              messageId: msg.messageId,
+              taskId: msg.taskId,
+              handoffId: handoff?.handoffId,
+              parsedMetrics: msg.parsedMetrics || [],
+            },
+            riskTier: 'gxp_human_gate',
+            traceId: params.traceId,
+          });
+          if (propRes.status === 201 && propRes.body.proposal) {
+            createdProposal = propRes.body.proposal as AgentProposalRecord;
+          }
+        }
+        const processedMsg = croCommGovernanceStore.markInboundMessageProcessed(msg.messageId, {
+          linkedProposalId: createdProposal?.proposalId,
+          handoffId: handoff?.handoffId,
+        });
+        this.persistToDisk();
+        result = {
+          ok: true,
+          mailMessage: processedMsg ?? msg,
+          handoff: handoff ?? null,
+          proposal: createdProposal ?? null,
+        };
+        break;
+      }
+      case 'get_cro_mail_status': {
+        const reqPid = requestedProjectId || undefined;
+        const reqTask = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined;
+        const snap = croCommGovernanceStore.getSnapshot();
+        const messages = croCommGovernanceStore.listMessages({ projectId: reqPid, taskId: reqTask });
+        const handoffs = this.listCroHandoffs({ projectId: reqPid }).filter(
+          (h) => !reqTask || h.taskId === reqTask,
+        );
+        result = {
+          ok: true,
+          senderIdentity: snap.senderIdentity,
+          mailStats: snap.mailStats,
+          handoffs: handoffs.map((h) => ({
+            handoffId: h.handoffId,
+            taskId: h.taskId,
+            projectId: h.projectId,
+            croPartner: h.croPartner,
+            status: h.status,
+            followUpCount: h.followUpCount,
+            dueDate: h.dueDate,
+            updatedAt: h.updatedAt,
+          })),
+          messages: messages.slice(0, 20),
+        };
         break;
       }
       case 'submit_ai4s_compute_job': {

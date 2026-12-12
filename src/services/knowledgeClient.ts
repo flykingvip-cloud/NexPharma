@@ -149,6 +149,8 @@ export type CroHandoffStatus =
   | 'email_sent'
   | 'followup_sent'
   | 'cro_acked'
+  | 'results_received'
+  | 'closed'
   | 'delivery_failed';
 
 export interface CroHandoffTimelineItem {
@@ -2077,6 +2079,502 @@ export const knowledgeClient = {
       throw new Error(body.message || '加载企业生产连接器状态失败');
     }
     return res.json();
+  },
+
+  // --- Phase 2: BYOM Private Model Onboarding ---
+
+  async listByomModels(
+    identity: OpenBotIdentity,
+    projectId?: string,
+  ): Promise<{ ok: boolean; models: import('../types/discovery').ByomPrivateModel[] }> {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    const res = await fetch(`/api/nexpharma/byom/models${q}`, {
+      headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载 BYOM 私有模型台账失败');
+    }
+    return res.json();
+  },
+
+  async registerByomModel(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      name: string;
+      vendorOrTeam?: string;
+      modalityScope?: import('../types/discovery').Modality | 'multi_modal';
+      taskDomain: import('../types/discovery').ModelTaskDomain;
+      endpointUrl: string;
+      protocol: import('../types/discovery').ByomProtocol;
+      authScheme: import('../types/discovery').ByomAuthScheme;
+      authEnvKey?: string;
+      authHeaderName?: string;
+      smilesOrSeqField?: string;
+      targetField?: string;
+      predictionField?: string;
+      uncertaintyField?: string;
+      timeoutMs?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    model?: import('../types/discovery').ByomPrivateModel;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/byom/models', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '登记私有模型端点失败',
+      };
+    }
+    return { ok: true, status: res.status, model: body.model };
+  },
+
+  async toggleByomModel(
+    identity: OpenBotIdentity,
+    payload: { byomId: string; projectId: string; enabled: boolean },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    model?: import('../types/discovery').ByomPrivateModel;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/byom/models/${encodeURIComponent(payload.byomId)}/toggle`,
+      {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({ enabled: payload.enabled }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '切换 BYOM 私有模型状态失败',
+      };
+    }
+    return { ok: true, status: res.status, model: body.model };
+  },
+
+  async probeByomModel(
+    identity: OpenBotIdentity,
+    payload: { byomId: string; projectId: string },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    reachable?: boolean;
+    model?: import('../types/discovery').ByomPrivateModel;
+    linkedChallenger?: import('../types/discovery').ModelRegistryRecord | null;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/byom/models/${encodeURIComponent(payload.byomId)}/probe`,
+      {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({ projectId: payload.projectId }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '探测私有模型连通性与契约失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      reachable: body.reachable,
+      model: body.model,
+      linkedChallenger: body.linkedChallenger ?? null,
+    };
+  },
+
+  // --- Phase 3A: Enterprise Platform Asset Library ---
+
+  async listPlatformAssets(
+    identity: OpenBotIdentity,
+    filter?: { category?: string; modality?: string; query?: string },
+  ): Promise<{ ok: boolean; assets: import('../types/discovery').PlatformAssetRecord[] }> {
+    const qs = new URLSearchParams();
+    if (filter?.category) qs.set('category', filter.category);
+    if (filter?.modality) qs.set('modality', filter.modality);
+    if (filter?.query) qs.set('query', filter.query);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await fetch(`/api/nexpharma/platform-assets${suffix}`, {
+      headers: await buildAuthHeaders(identity),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载企业级平台资产库失败');
+    }
+    return res.json();
+  },
+
+  async createPlatformAsset(
+    identity: OpenBotIdentity,
+    payload: {
+      name: string;
+      category: import('../types/discovery').PlatformAssetCategory;
+      modalityScope: import('../types/discovery').Modality | 'multi_modal';
+      maturityTier?: import('../types/discovery').PlatformAssetMaturity;
+      keySpec: string;
+      ipStatus?: import('../types/discovery').PlatformAssetRecord['ipStatus'];
+      sourceProjectId: string;
+      summary: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    asset?: import('../types/discovery').PlatformAssetRecord;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/platform-assets', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.sourceProjectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '沉淀企业级平台资产失败',
+      };
+    }
+    return { ok: true, status: res.status, asset: body.asset };
+  },
+
+  async adoptPlatformAsset(
+    identity: OpenBotIdentity,
+    payload: { assetId: string; projectId: string; note: string },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    asset?: import('../types/discovery').PlatformAssetRecord;
+    alreadyAdopted?: boolean;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/platform-assets/${encodeURIComponent(payload.assetId)}/adopt`,
+      {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({ projectId: payload.projectId, note: payload.note }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '跨管线复用平台资产失败',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      asset: body.asset,
+      alreadyAdopted: body.alreadyAdopted,
+    };
+  },
+
+  // --- Phase 3B: Population Coverage & Personalized Fast-Track ---
+
+  async listPersonalizedTracks(
+    identity: OpenBotIdentity,
+    projectId: string,
+  ): Promise<{
+    ok: boolean;
+    cases: import('../types/discovery').PersonalizedTrackCase[];
+    defaultMarkers: import('../types/discovery').PopulationSubgroupMarker[];
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/personalized-tracks?projectId=${encodeURIComponent(projectId)}`,
+      {
+        headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
+      },
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载人群覆盖率与个体化快轨数据失败');
+    }
+    return res.json();
+  },
+
+  async createPersonalizedTrackCase(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      patientCohortCode: string;
+      indication: string;
+      hlaProfile: string;
+      neoantigenCount: number;
+      targetTurnaroundDays?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    trackCase?: import('../types/discovery').PersonalizedTrackCase;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/personalized-tracks', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '新建个体化快轨案例失败',
+      };
+    }
+    return { ok: true, status: res.status, trackCase: body.trackCase };
+  },
+
+  async advancePersonalizedTrackCase(
+    identity: OpenBotIdentity,
+    payload: { caseId: string; projectId: string; note: string; daysDelta?: number },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    trackCase?: import('../types/discovery').PersonalizedTrackCase;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/personalized-tracks/${encodeURIComponent(payload.caseId)}/advance`,
+      {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({
+          projectId: payload.projectId,
+          note: payload.note,
+          daysDelta: payload.daysDelta,
+        }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '推进个体化快轨里程碑失败',
+      };
+    }
+    return { ok: true, status: res.status, trackCase: body.trackCase };
+  },
+
+  // --- Phase 4: CMC COGS, DMF & Inline IPC/PAT QC, Multi-Track Regulatory (IIT / 818 / IND) ---
+
+  async getPhase4CmcRegOverview(
+    identity: OpenBotIdentity,
+    projectId: string,
+  ): Promise<{
+    ok: boolean;
+    cogs: import('../types/discovery').CmcCogsModelSnapshot;
+    dmfRecords: import('../types/discovery').DmfFilingRecord[];
+    ipcQcChecks: import('../types/discovery').InProcessQcCheck[];
+    regulatoryTracks: import('../types/discovery').RegulatoryTrackBoard[];
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/phase4/overview?projectId=${encodeURIComponent(projectId)}`,
+      {
+        headers: await buildAuthHeaders(identity, { pipelineId: projectId }),
+      },
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.message || '加载 CMC 全周期 COGS 与多轨注册看板失败');
+    }
+    return res.json();
+  },
+
+  async recalculateCmcCogs(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      labBatchDoses?: number;
+      pilotBatchDoses?: number;
+      commercialBatchDoses?: number;
+      labYieldPct?: number;
+      pilotYieldPct?: number;
+      commercialYieldPct?: number;
+      targetCommercialPriceUsd?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    cogs?: import('../types/discovery').CmcCogsModelSnapshot;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/phase4/cogs', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '保存 CMC COGS 成本基线失败',
+      };
+    }
+    return { ok: true, status: res.status, cogs: body.cogs };
+  },
+
+  async addDmfFiling(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      materialName: string;
+      materialRole: import('../types/discovery').DmfFilingRecord['materialRole'];
+      authority: import('../types/discovery').DmfFilingRecord['authority'];
+      filingNumber: string;
+      supplier: string;
+      status: import('../types/discovery').DmfFilingRecord['status'];
+      loaReady: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    record?: import('../types/discovery').DmfFilingRecord;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/phase4/dmf', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '登记 DMF 备案失败',
+      };
+    }
+    return { ok: true, status: res.status, record: body.record };
+  },
+
+  async addIpcQcCheck(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      batchRef: string;
+      stepName: string;
+      cqaParameter: string;
+      specLimit: string;
+      recordedValue: string;
+      patSensorMode: import('../types/discovery').InProcessQcCheck['patSensorMode'];
+      status: import('../types/discovery').InProcessQcCheck['status'];
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    check?: import('../types/discovery').InProcessQcCheck;
+    message?: string;
+  }> {
+    const res = await fetch('/api/nexpharma/phase4/ipc-qc', {
+      method: 'POST',
+      headers: await buildAuthHeaders(identity, {
+        pipelineId: payload.projectId,
+        actorType: 'HUMAN',
+      }),
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '录入在线 QC (IPC/PAT) 记录失败',
+      };
+    }
+    return { ok: true, status: res.status, check: body.check };
+  },
+
+  async updateRegulatoryTrackItem(
+    identity: OpenBotIdentity,
+    payload: {
+      projectId: string;
+      trackId: string;
+      itemId: string;
+      status: import('../types/discovery').RegulatoryChecklistItem['status'];
+      evidenceRef?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    track?: import('../types/discovery').RegulatoryTrackBoard;
+    message?: string;
+  }> {
+    const res = await fetch(
+      `/api/nexpharma/phase4/regulatory/${encodeURIComponent(payload.trackId)}/items/${encodeURIComponent(payload.itemId)}`,
+      {
+        method: 'POST',
+        headers: await buildAuthHeaders(identity, {
+          pipelineId: payload.projectId,
+          actorType: 'HUMAN',
+        }),
+        body: JSON.stringify({
+          projectId: payload.projectId,
+          status: payload.status,
+          evidenceRef: payload.evidenceRef,
+        }),
+      },
+    );
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        message: body.message || '更新多轨注册核查项失败',
+      };
+    }
+    return { ok: true, status: res.status, track: body.track };
   },
 };
 

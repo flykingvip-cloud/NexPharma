@@ -65,7 +65,9 @@ export class CroAccountStore {
 
   private persist(): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    fs.writeFileSync(this.filePath, JSON.stringify({ accounts: this.accounts }, null, 2), 'utf8');
+    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ accounts: this.accounts }, null, 2), 'utf8');
+    fs.renameSync(tmp, this.filePath);
   }
 
   private toPublic(account: CroAccountRecord): CroAccountPublic {

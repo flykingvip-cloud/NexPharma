@@ -18,6 +18,7 @@ import {
   type OpenBotIdentity,
 } from '../services/knowledgeClient';
 import { ClinicalTrialSimulatorPanel } from './ClinicalTrialSimulatorPanel';
+import { PersonalizedTrackPanel } from './PersonalizedTrackPanel';
 
 interface IndTranslationalPanelProps {
   project: ProjectInfo;
@@ -49,7 +50,7 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
   onSignedOff,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<'ctd' | 'clinical_sim'>('ctd');
+  const [subTab, setSubTab] = useState<'ctd' | 'clinical_sim' | 'personalized_track'>('ctd');
   const [dossier, setDossier] = useState<TranslationalIndDossier | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [activeModule, setActiveModule] = useState<IndCtdModuleCode>(
@@ -172,6 +173,19 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
           >
             临床 I/II 期方案与患者分层模拟
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'personalized_track'}
+            onClick={() => setSubTab('personalized_track')}
+            className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+              subTab === 'personalized_track'
+                ? 'bg-white text-sky-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            人群覆盖率与个体化快轨
+          </button>
         </div>
         <span className="font-mono text-[11px] text-slate-500">
           {molecule.id} · FIH {dossier.projectedFihStartDoseMg} {doseUnit}
@@ -186,6 +200,15 @@ export const IndTranslationalPanel: React.FC<IndTranslationalPanelProps> = ({
           isQaReadOnly={isQaReadOnly}
           isFrozen={isFrozen}
           onProtocolFrozen={onSignedOff}
+          onNotify={onNotify}
+        />
+      ) : subTab === 'personalized_track' ? (
+        <PersonalizedTrackPanel
+          project={project}
+          identity={identity}
+          isQaReadOnly={isQaReadOnly}
+          isFrozen={isFrozen}
+          onUpdated={onSignedOff}
           onNotify={onNotify}
         />
       ) : (
