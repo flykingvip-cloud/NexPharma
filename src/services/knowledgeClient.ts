@@ -433,6 +433,11 @@ export async function ensureSessionToken(
   if (existing) return existing;
 
   const reqPromise = (async () => {
+    const configuredPasscode =
+      passcode ||
+      (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+        ?.VITE_NEXPHARMA_ADMIN_PASSCODE?.trim() ||
+      undefined;
     const res = await fetch('/api/auth/session', {
       method: 'POST',
       headers: {
@@ -444,7 +449,7 @@ export async function ensureSessionToken(
         role: identity.role,
         allowedPipelines: identity.allowedPipelines ?? null,
         croPartner: identity.croPartner ?? null,
-        ...(passcode ? { passcode } : {}),
+        ...(configuredPasscode ? { passcode: configuredPasscode } : {}),
       }),
     });
     const body = (await res.json().catch(() => ({}))) as {
