@@ -3169,83 +3169,40 @@ export class KnowledgeGateway {
       };
     }
 
-    // Derive structure-dependent physicochemical descriptors from actual SMILES / sequence
-    const primaryMol = resolvedMols[0];
-    const smiles = primaryMol?.smilesOrSeq || params.moleculeIds.join(',');
-    const heavyChars = smiles.replace(/[^A-Za-z]/g, '').length;
-    const heteroCount = (smiles.match(/[NOSnos]/g) || []).length;
-    const halogenCount = (smiles.match(/F|Cl|Br|I/g) || []).length;
-    const ringDigits = (smiles.match(/[0-9]/g) || []).length;
-    const hasDeuterium = smiles.includes('[2H]') || smiles.includes('D');
-    const structDigest = parseInt(sha256Hex(`${space.projectId}:${smiles}`).slice(0, 6), 16);
-    const structFine = ((structDigest % 100) - 50) / 100; // -0.50 .. +0.49
-
-    const ic50Base = primaryMol ? (primaryMol.ic50WetNm ?? primaryMol.ic50PredNm) : 12;
-    const dockingScoreKcal = Number(
-      Math.max(
-        -13.6,
-        Math.min(-6.4, -7.8 - Math.log10(Math.max(0.2, 80 / Math.max(0.3, ic50Base))) * 1.45 - halogenCount * 0.14 + structFine * 0.45),
-      ).toFixed(2),
-    );
-    const rmsdAngstrom = Number(
-      Math.max(0.58, Math.min(2.35, 0.72 + Math.max(0, heavyChars - 24) * 0.014 + Math.abs(structFine) * 0.35)).toFixed(2),
-    );
-    const hbonds = Math.max(1, Math.min(6, Math.round(heteroCount / 3)));
-    const safetyBase = primaryMol?.radar?.safety ?? 76;
-    const hergIc50PredUm = Number(
-      Math.max(6.5, Math.min(68.0, 14 + (safetyBase - 55) * 0.85 - Math.max(0, ringDigits - 6) * 0.8 + structFine * 3.5)).toFixed(1),
-    );
-    const microsomalT12Min = Math.round(
-      Math.max(22, Math.min(180, 48 + (primaryMol?.radar?.metabolicStability ?? 74) * 0.75 + (hasDeuterium ? 24 : 0) + structFine * 14)),
-    );
-    const uncertaintyPct = Number(
-      Math.max(2.4, Math.min(18.5, (primaryMol?.scoreUncertainty ?? 4.2) * 1.35 + Math.abs(structFine) * 1.6)).toFixed(1),
-    );
-    const totalSteps = Math.max(3, Math.min(9, Math.round((primaryMol?.saScore ?? 3.6) * 1.25)));
-    const overallYieldPct = Number(
-      Math.max(14.0, Math.min(68.0, 66 - totalSteps * 6.4 + structFine * 4.2)).toFixed(1),
-    );
-    const avgQED = Number(
-      Math.max(0.38, Math.min(0.89, 0.86 - Math.max(0, heavyChars - 28) * 0.008 - halogenCount * 0.015 + structFine * 0.04)).toFixed(2),
-    );
-
+    const unavailableSummary = `未连接 AI4S_MODEL_GATEWAY_URL，未对 ${params.moleculeIds.join(', ') || space.pipelineCode} 执行对接、FEP、ADMET 或重训。此作业没有科学计算结果。`;
     const engineMeta: Record<
       Ai4sModelTaskType,
       { engineName: string; modelVersion: string; metrics: Record<string, string | number>; summary: string }
     > = {
       molecular_docking_3d: {
-        engineName: 'NexDock-3D / Descriptor-Surrogate Kernel',
-        modelVersion: 'v1.4-local-sim',
-        metrics: { dockingScoreKcal, pocketHbonds: hbonds, rmsdAngstrom, smilesHeavyTokens: heavyChars },
-        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')}（SMILES 长度 ${smiles.length}）完成构效代理对接估算：ΔG ≈ ${dockingScoreKcal} kcal/mol，氢键 ${hbonds} 处，估算 RMSD ${rmsdAngstrom} Å。`,
+        engineName: 'scientific-engine-not-connected',
+        modelVersion: 'none',
+        metrics: {},
+        summary: unavailableSummary,
       },
       admet_herg_predict: {
-        engineName: 'NexADMET Descriptor-Surrogate Kernel',
-        modelVersion: 'v1.4-local-sim',
-        metrics: { hergIc50PredUm, microsomalT12Min, uncertaintyPct, halogenCount },
-        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')} 完成 ADMET/hERG 代理估算：预测 hERG IC50 ≈ ${hergIc50PredUm} μM，微粒体 t1/2 ≈ ${microsomalT12Min} min（不确定度 ±${uncertaintyPct}%）。`,
+        engineName: 'scientific-engine-not-connected',
+        modelVersion: 'none',
+        metrics: {},
+        summary: unavailableSummary,
       },
       retrosynthesis_plan: {
-        engineName: 'NexRetro Route Heuristic Kernel',
-        modelVersion: 'v2.1-local-sim',
-        metrics: { totalSteps, overallYieldPct, feasibleRoutes: Math.max(1, 6 - Math.floor(totalSteps / 2)) },
-        summary: `[本地科学模拟核 · 非远端 GPU 实算] 对 ${params.moleculeIds.join(', ')} 完成逆合成复杂度评估：估算最优路线 ${totalSteps} 步、总收率 ≈ ${overallYieldPct}%（仅供参考，未连接真实逆合成求解器）。`,
+        engineName: 'scientific-engine-not-connected',
+        modelVersion: 'none',
+        metrics: {},
+        summary: unavailableSummary,
       },
       active_learning_retrain: {
-        engineName: 'NexAL-Bayesian Surrogate Retrainer',
-        modelVersion: 'v1.4-local-sim',
-        metrics: {
-          potencyRmseLog: Number(Math.max(0.18, 0.34 - resolvedMols.length * 0.02 + Math.abs(structFine) * 0.04).toFixed(2)),
-          admetMae: Number(Math.max(0.11, 0.21 - resolvedMols.length * 0.015).toFixed(2)),
-          uncertaintyDropPct: Math.min(32, 14 + resolvedMols.length * 3),
-        },
-        summary: `[本地科学模拟核 · 非远端 GPU 实算] 主动学习代理模拟重训完成（${space.pipelineCode}，覆盖 ${resolvedMols.length || availableMolecules.length} 个候选分子）。`,
+        engineName: 'scientific-engine-not-connected',
+        modelVersion: 'none',
+        metrics: {},
+        summary: unavailableSummary,
       },
       molecule_generation: {
-        engineName: 'NexDiff-3D Structure-Based Generator',
-        modelVersion: 'v2.0-local-sim',
-        metrics: { generatedCount: 80 + (structDigest % 60), tppPassedCount: 8 + (structDigest % 12), avgQED },
-        summary: `[本地科学模拟核 · 非远端 GPU 实算] 基于种子 ${params.moleculeIds.join(', ')} 完成结构衍生模拟，估算平均 QED ≈ ${avgQED}。`,
+        engineName: 'scientific-engine-not-connected',
+        modelVersion: 'none',
+        metrics: {},
+        summary: unavailableSummary,
       },
     };
 
@@ -3417,7 +3374,7 @@ export class KnowledgeGateway {
       botName: 'OpenBot 药化 SAR 设计数字人',
       moleculeIds: [targetMol.id],
       title: `自动巡检提案：基于 ${job.jobId} 优化 ${targetMol.id} 代谢稳定性并锁定 R2 修饰位点`,
-      rationale: `全自动巡检完成：灵犀药枢 AI4S 作业 ${job.jobId}（${job.engineName} ${job.modelVersion}）输出 ${targetMol.id} 预测微粒体半衰期 92 min、hERG IC50 = 31.2 μM。建议在分子证据舱写入药化修饰结论并推进下一轮湿实验验证。`,
+      rationale: `全自动巡检完成：灵犀药枢 AI4S 作业 ${job.jobId}（${job.engineName}）没有返回可引用的对接或 ADMET 数值。${job.outputSummary} 在计算网关连接前，不能据此修改结构或派发湿实验。`,
       confidenceScore: 0.94,
       citations: [`${job.jobId}@${job.modelVersion}`, `${space.spaceId}`],
       actionPayload: {

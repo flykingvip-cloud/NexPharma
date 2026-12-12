@@ -400,51 +400,27 @@ export function createNexPharmaApp(): express.Express {
   app.get('/api/auth/policy', (_req, res) => {
     const adminStatus = authPolicyStore.isAdminPasscodeConfigured();
     const sigStatus = authPolicyStore.isSignaturePasscodeConfigured();
-    const strictAuth =
-      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminStatus.configured;
     res.json({
       ok: true,
       tokenScheme: 'HMAC-SHA256 Bearer (nxp1)',
-      strictAuth,
+      strictAuth: true,
       adminPasscode: adminStatus,
       signaturePasscode: sigStatus,
       canonicalRoles: CANONICAL_ROLES,
     });
   });
 
-  app.post('/api/auth/claim-passcode', (req, res) => {
-    if (IS_PROD) {
-      res.status(403).json({
-        error: 'PASSCODE_CLAIM_DISABLED',
-        message: '生产环境禁止通过接口抢注管理员或签章口令。请预先配置 NEXPHARMA_ADMIN_PASSCODE 与 NEXPHARMA_SIGNATURE_PASSCODE。',
-      });
-      return;
-    }
-    const target = req.body?.target === 'admin' ? 'admin' : 'signature';
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const claimedBy =
-      typeof req.body?.actor === 'string' && req.body.actor.trim()
-        ? req.body.actor.trim().slice(0, 80)
-        : '系统初始化管理员';
-    const result =
-      target === 'admin'
-        ? authPolicyStore.claimAdminPasscode(passcode, claimedBy)
-        : authPolicyStore.claimSignaturePasscode(passcode, claimedBy);
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.status(201).json({
-      ok: true,
-      target,
-      message: target === 'admin' ? '管理员口令已完成服务端加盐哈希认领。' : '电子签章二次认证口令已完成服务端加盐哈希认领。',
+  app.post('/api/auth/claim-passcode', (_req, res) => {
+    res.status(403).json({
+      error: 'PASSCODE_CLAIM_DISABLED',
+      message:
+        '禁止通过接口抢注管理员或签章口令。开发与生产都必须预先配置 NEXPHARMA_ADMIN_PASSCODE、NEXPHARMA_SIGNATURE_PASSCODE 和 NEXPHARMA_ACTOR_DIRECTORY。',
     });
   });
 
   app.post('/api/auth/session', (req, res) => {
     const rawActor = typeof req.body?.actor === 'string' ? req.body.actor.trim() : '';
     const rawRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
-    const rawSub = typeof req.body?.sub === 'string' ? req.body.sub.trim() : undefined;
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : undefined;
     const allowedPipelines = Array.isArray(req.body?.allowedPipelines)
       ? req.body.allowedPipelines.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
@@ -463,48 +439,35 @@ export function createNexPharmaApp(): express.Express {
       return;
     }
 
-    const adminCfg = authPolicyStore.isAdminPasscodeConfigured();
-    const strictAuth =
-      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminCfg.configured;
-    if (IS_PROD) {
-      if (!authPolicyStore.verifyProductionAdminPasscode(passcode)) {
-        res.status(401).json({
-          error: 'ADMIN_PASSCODE_REQUIRED',
-          message: '生产环境签发令牌只接受环境变量 NEXPHARMA_ADMIN_PASSCODE，不接受未预设的口令。',
-        });
-        return;
-      }
-      const directory = (process.env.NEXPHARMA_ACTOR_DIRECTORY || '')
-        .split(',')
-        .map((row) => row.trim())
-        .filter(Boolean);
-      if (directory.length === 0) {
-        res.status(403).json({
-          error: 'ACTOR_DIRECTORY_REQUIRED',
-          message: '生产环境必须配置 NEXPHARMA_ACTOR_DIRECTORY（actor|role 逗号分隔），请求不能自行指定角色。',
-        });
-        return;
-      }
-      const allowed = directory.some((row) => row === `${rawActor}|${rawRole}`);
-      if (!allowed) {
-        res.status(403).json({
-          error: 'ACTOR_NOT_LISTED',
-          message: '该身份和角色不在服务端名录中，不能签发令牌。',
-        });
-        return;
-      }
-    } else if (strictAuth) {
-      if (!authPolicyStore.verifyAdminPasscode(passcode)) {
-        res.status(401).json({
-          error: 'ADMIN_PASSCODE_REQUIRED',
-          message: '当前环境已启用严格身份鉴权，签发服务端签名会话令牌必须通过口令核验。',
-        });
-        return;
-      }
+    if (!authPolicyStore.verifyProductionAdminPasscode(passcode)) {
+      res.status(401).json({
+        error: 'ADMIN_PASSCODE_REQUIRED',
+        message:
+          '开发与生产签发令牌都只接受环境变量 NEXPHARMA_ADMIN_PASSCODE。未配置或口令不匹配时不能签发，也不能通过接口抢注。',
+      });
+      return;
+    }
+    const directory = (process.env.NEXPHARMA_ACTOR_DIRECTORY || '')
+      .split(',')
+      .map((row) => row.trim())
+      .filter(Boolean);
+    if (directory.length === 0) {
+      res.status(403).json({
+        error: 'ACTOR_DIRECTORY_REQUIRED',
+        message: '必须配置 NEXPHARMA_ACTOR_DIRECTORY（actor|role 逗号分隔）。请求不能自行指定角色。',
+      });
+      return;
+    }
+    const allowed = directory.some((row) => row === `${rawActor}|${rawRole}`);
+    if (!allowed) {
+      res.status(403).json({
+        error: 'ACTOR_NOT_LISTED',
+        message: '该身份和角色不在服务端名录中，不能签发令牌。',
+      });
+      return;
     }
 
     const issued = signSessionToken({
-      sub: IS_PROD ? undefined : rawSub,
       actor: rawActor,
       role: rawRole,
       allowedPipelines,
