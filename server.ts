@@ -60,7 +60,14 @@ import {
   isValidEscalationDesign,
   phase5ClinicalIpStore,
 } from './src/server/phase5ClinicalIpStore.ts';
-import { getProductionConnectorStatuses } from './src/server/productionConnectors.ts';
+import { potencyJobStore } from './src/server/potencyJobStore.ts';
+import {
+  appendChampionRound,
+  applyChampionScores,
+  decidePotencyRetrain,
+  toEvalMetrics,
+  type HoldoutMetrics,
+} from './src/server/potencyRetrain.ts';
 import {
   runCopilotChat,
   type CopilotWorkflowMode,
@@ -393,44 +400,27 @@ export function createNexPharmaApp(): express.Express {
   app.get('/api/auth/policy', (_req, res) => {
     const adminStatus = authPolicyStore.isAdminPasscodeConfigured();
     const sigStatus = authPolicyStore.isSignaturePasscodeConfigured();
-    const strictAuth =
-      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminStatus.configured;
     res.json({
       ok: true,
       tokenScheme: 'HMAC-SHA256 Bearer (nxp1)',
-      strictAuth,
+      strictAuth: true,
       adminPasscode: adminStatus,
       signaturePasscode: sigStatus,
       canonicalRoles: CANONICAL_ROLES,
     });
   });
 
-  app.post('/api/auth/claim-passcode', (req, res) => {
-    const target = req.body?.target === 'admin' ? 'admin' : 'signature';
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const claimedBy =
-      typeof req.body?.actor === 'string' && req.body.actor.trim()
-        ? req.body.actor.trim().slice(0, 80)
-        : '系统初始化管理员';
-    const result =
-      target === 'admin'
-        ? authPolicyStore.claimAdminPasscode(passcode, claimedBy)
-        : authPolicyStore.claimSignaturePasscode(passcode, claimedBy);
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.status(201).json({
-      ok: true,
-      target,
-      message: target === 'admin' ? '管理员口令已完成服务端加盐哈希认领。' : '电子签章二次认证口令已完成服务端加盐哈希认领。',
+  app.post('/api/auth/claim-passcode', (_req, res) => {
+    res.status(403).json({
+      error: 'PASSCODE_CLAIM_DISABLED',
+      message:
+        '禁止通过接口抢注管理员或签章口令。开发与生产都必须预先配置 NEXPHARMA_ADMIN_PASSCODE、NEXPHARMA_SIGNATURE_PASSCODE 和 NEXPHARMA_ACTOR_DIRECTORY。',
     });
   });
 
   app.post('/api/auth/session', (req, res) => {
     const rawActor = typeof req.body?.actor === 'string' ? req.body.actor.trim() : '';
     const rawRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
-    const rawSub = typeof req.body?.sub === 'string' ? req.body.sub.trim() : undefined;
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : undefined;
     const allowedPipelines = Array.isArray(req.body?.allowedPipelines)
       ? req.body.allowedPipelines.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
@@ -449,21 +439,35 @@ export function createNexPharmaApp(): express.Express {
       return;
     }
 
-    const adminCfg = authPolicyStore.isAdminPasscodeConfigured();
-    const strictAuth =
-      IS_PROD || process.env.NEXPHARMA_STRICT_AUTH === 'true' || adminCfg.configured;
-    if (strictAuth) {
-      if (!authPolicyStore.verifyAdminPasscode(passcode)) {
-        res.status(401).json({
-          error: 'ADMIN_PASSCODE_REQUIRED',
-          message: '当前环境已启用严格身份鉴权，签发服务端签名会话令牌必须通过口令核验。',
-        });
-        return;
-      }
+    if (!authPolicyStore.verifyProductionAdminPasscode(passcode)) {
+      res.status(401).json({
+        error: 'ADMIN_PASSCODE_REQUIRED',
+        message:
+          '开发与生产签发令牌都只接受环境变量 NEXPHARMA_ADMIN_PASSCODE。未配置或口令不匹配时不能签发，也不能通过接口抢注。',
+      });
+      return;
+    }
+    const directory = (process.env.NEXPHARMA_ACTOR_DIRECTORY || '')
+      .split(',')
+      .map((row) => row.trim())
+      .filter(Boolean);
+    if (directory.length === 0) {
+      res.status(403).json({
+        error: 'ACTOR_DIRECTORY_REQUIRED',
+        message: '必须配置 NEXPHARMA_ACTOR_DIRECTORY（actor|role 逗号分隔）。请求不能自行指定角色。',
+      });
+      return;
+    }
+    const allowed = directory.some((row) => row === `${rawActor}|${rawRole}`);
+    if (!allowed) {
+      res.status(403).json({
+        error: 'ACTOR_NOT_LISTED',
+        message: '该身份和角色不在服务端名录中，不能签发令牌。',
+      });
+      return;
     }
 
     const issued = signSessionToken({
-      sub: rawSub,
       actor: rawActor,
       role: rawRole,
       allowedPipelines,
@@ -481,8 +485,15 @@ export function createNexPharmaApp(): express.Express {
     const p = req.path;
     const isPublicEndpoint =
       (req.method === 'GET' && (p === '/health' || p === '/auth/policy' || p === '/knowledge/status')) ||
-      (req.method === 'POST' && (p === '/auth/session' || p === '/auth/claim-passcode')) ||
-      p.startsWith('/mcp/');
+      (req.method === 'POST' && (p === '/auth/session' || p === '/auth/claim-passcode'));
+
+    if (p.startsWith('/mcp/') && OPENBOT_MCP_TOKEN) {
+      const mcpAuth = verifyMcpCallerAuth(req, { allowSameOriginUi: false });
+      if (mcpAuth.ok) {
+        next();
+        return;
+      }
+    }
 
     const bearer = extractBearerToken(req.header('Authorization'));
     if (bearer) {
@@ -3642,6 +3653,141 @@ export function createNexPharmaApp(): express.Express {
     res.status(201).json({ ok: true, model, audit: audit.body });
   });
 
+  app.post('/api/nexpharma/potency/retrain', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const projectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    if (!projectId) {
+      res.status(400).json({ error: 'PROJECT_REQUIRED', message: '请提供 projectId。' });
+      return;
+    }
+    if (role === '外部 CRO' || role === 'QA 合规官' || role === 'unauthenticated') {
+      res.status(403).json({
+        error: 'RETRAIN_FORBIDDEN',
+        message: '当前身份不能提交活性模型重训。',
+      });
+      return;
+    }
+    const molecules = workbenchStore.getState().molecules.filter((m) => m.projectId === projectId);
+    const decision = decidePotencyRetrain(molecules);
+    if (decision.action === 'assay_gap') {
+      res.status(422).json({
+        ok: false,
+        error: 'ASSAY_GAP',
+        action: decision.action,
+        pairedCount: decision.pairedCount,
+        rSquared: decision.rSquared,
+        message: decision.message,
+      });
+      return;
+    }
+    if (decision.action === 'skipped_insufficient_labels') {
+      res.status(202).json({
+        ok: true,
+        action: decision.action,
+        measuredCount: decision.measuredCount,
+        assayCandidateIds: decision.assayCandidateIds,
+        message: decision.message,
+      });
+      return;
+    }
+    const gatewayConnected = Boolean(process.env.AI4S_MODEL_GATEWAY_URL?.trim());
+    const job = potencyJobStore.enqueue({
+      jobId: `POT-${Date.now().toString(36).toUpperCase()}`,
+      projectId,
+      status: 'queued',
+      datasetSha256: decision.datasetSha256,
+      measuredCount: decision.measuredCount,
+      gatewayConnected,
+      createdBy: actor,
+      createdAt: new Date().toISOString(),
+    });
+    res.status(202).json({
+      ok: true,
+      action: 'queue',
+      job,
+      message: gatewayConnected
+        ? '计算网关已配置。作业保持排队，直到网关回传留出集指标。'
+        : '计算网关未连接。作业保持排队，不会生成 Champion，也不会改写预测值。',
+    });
+  });
+
+  app.post('/api/nexpharma/potency/jobs/:jobId/result', (req, res) => {
+    const role = getRole(req);
+    const actor = getActor(req);
+    const jobId = String(req.params.jobId || '').trim();
+    const job = potencyJobStore.getJob(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'JOB_NOT_FOUND', message: '未找到重训作业。' });
+      return;
+    }
+    if (role !== '项目负责人' && role !== '研发评审负责人') {
+      res.status(403).json({
+        error: 'HOLDOUT_RESULT_FORBIDDEN',
+        message: '只有项目负责人或研发评审负责人可以回放计算网关的留出集结果。',
+      });
+      return;
+    }
+    const holdout = req.body?.holdout as Partial<HoldoutMetrics> | undefined;
+    const scaffoldSplitR2 = Number(holdout?.scaffoldSplitR2);
+    const temporalSplitRmse = Number(holdout?.temporalSplitRmse);
+    const eceCalibrationError = Number(holdout?.eceCalibrationError);
+    if (![scaffoldSplitR2, temporalSplitRmse, eceCalibrationError].every((n) => Number.isFinite(n))) {
+      res.status(400).json({
+        error: 'HOLDOUT_REQUIRED',
+        message: '回放结果必须包含留出集 scaffoldSplitR2、temporalSplitRmse、eceCalibrationError。',
+      });
+      return;
+    }
+    const scores = Array.isArray(req.body?.scores)
+      ? req.body.scores
+          .filter(
+            (row: unknown): row is { moleculeId: string; ic50PredNm: number; scoreUncertainty: number } =>
+              !!row &&
+              typeof row === 'object' &&
+              typeof (row as { moleculeId?: unknown }).moleculeId === 'string' &&
+              typeof (row as { ic50PredNm?: unknown }).ic50PredNm === 'number' &&
+              typeof (row as { scoreUncertainty?: unknown }).scoreUncertainty === 'number',
+          )
+          .map((row: { moleculeId: string; ic50PredNm: number; scoreUncertainty: number }) => ({
+            moleculeId: row.moleculeId,
+            ic50PredNm: row.ic50PredNm,
+            scoreUncertainty: row.scoreUncertainty,
+          }))
+      : [];
+    const record = modelRegistryStore.registerHoldoutChallenger({
+      projectId: job.projectId,
+      name: `活性模型留出集 Challenger · ${job.jobId}`,
+      taskDomain: 'potency_selectivity',
+      datasetId: `DS-${job.jobId}`,
+      datasetSha256: job.datasetSha256,
+      sampleCount: job.measuredCount,
+      metrics: toEvalMetrics({ scaffoldSplitR2, temporalSplitRmse, eceCalibrationError }),
+      createdBy: actor,
+    });
+    potencyJobStore.markRegistered(job.jobId, {
+      modelId: record.modelId,
+      gatePassed: record.gatePassed,
+    });
+    if (record.gatePassed) {
+      potencyJobStore.stageScores({
+        modelId: record.modelId,
+        projectId: job.projectId,
+        holdoutRmse: temporalSplitRmse,
+        measuredCount: job.measuredCount,
+        scores,
+      });
+    }
+    res.status(201).json({
+      ok: true,
+      gatePassed: record.gatePassed,
+      model: record,
+      message: record.gatePassed
+        ? '留出集过线。预测值要等项目负责人晋升 Champion 之后才重算。'
+        : '留出集未过发布门控。Challenger 不能晋升，分子预测值保持不变。',
+    });
+  });
+
   app.post('/api/nexpharma/models/:modelId/promote', (req, res) => {
     const role = getRole(req);
     const actor = getActor(req);
@@ -3718,6 +3864,28 @@ export function createNexPharmaApp(): express.Express {
         message: promotedRes.message,
       });
       return;
+    }
+
+    const pendingScores = potencyJobStore.takePending(promotedRes.promoted.modelId);
+    if (pendingScores && pendingScores.projectId === existing.projectId) {
+      const current = workbenchStore.getState();
+      const scored = applyChampionScores({
+        molecules: current.molecules,
+        projectId: pendingScores.projectId,
+        scores: pendingScores.scores,
+        modelVersion: promotedRes.promoted.version,
+      });
+      if (scored.updatedIds.length > 0) {
+        const dmtaRounds = appendChampionRound({
+          rounds: current.dmtaRounds,
+          projectId: pendingScores.projectId,
+          modelVersion: promotedRes.promoted.version,
+          holdoutRmse: pendingScores.holdoutRmse,
+          measuredCount: pendingScores.measuredCount,
+          actor,
+        });
+        workbenchStore.saveState({ molecules: scored.molecules, dmtaRounds });
+      }
     }
 
     const audit = knowledgeGateway.ingestAsset({
@@ -4277,7 +4445,12 @@ export function createNexPharmaApp(): express.Express {
       return;
     }
 
-    const connectors = getProductionConnectorStatuses();
+    const connectors: Array<{ id: string; mode: 'live_connected' | 'not_configured' }> = [
+      {
+        id: 'potency-gateway',
+        mode: process.env.AI4S_MODEL_GATEWAY_URL?.trim() ? 'live_connected' : 'not_configured',
+      },
+    ];
     const liveCount = connectors.filter((c) => c.mode === 'live_connected').length;
     res.json({
       ok: true,

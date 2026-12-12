@@ -32,7 +32,10 @@ async function issueToken(payload: {
   const res = await fetch(`${baseUrl}/api/auth/session`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      passcode: payload.passcode ?? process.env.NEXPHARMA_ADMIN_PASSCODE,
+    }),
   });
   assert.equal(res.status, 201, `expected 201 issuing token for ${payload.actor}/${payload.role}`);
   const body = (await res.json()) as { token?: string };
@@ -43,6 +46,14 @@ async function issueToken(payload: {
 before(async () => {
   process.chdir(tmpDir);
   process.env.NEXPHARMA_SIGNATURE_PASSCODE = 'TestSign#2026!';
+  process.env.NEXPHARMA_ADMIN_PASSCODE = 'TestAdmin#2026!';
+  process.env.NEXPHARMA_ACTOR_DIRECTORY = [
+    '王强 (CRO 协调员)|外部 CRO',
+    '陈明远 博士|药物化学',
+    '陈明远|研发评审负责人',
+    '周安琪 QA|QA 合规官',
+    '林致远 总监|项目负责人',
+  ].join(',');
   process.env.KNOWLEDGE_AUDIT_HMAC_SECRET = 'test-audit-hmac-key-0123456789abcdef';
   const serverMod = await import('../../server.ts');
   const gwMod = await import('./knowledgeGateway.ts');
@@ -63,6 +74,8 @@ after(async () => {
     await new Promise<void>((resolve) => server!.close(() => resolve()));
   }
   delete process.env.NEXPHARMA_SIGNATURE_PASSCODE;
+  delete process.env.NEXPHARMA_ADMIN_PASSCODE;
+  delete process.env.NEXPHARMA_ACTOR_DIRECTORY;
   delete process.env.KNOWLEDGE_AUDIT_HMAC_SECRET;
   process.chdir(origCwd);
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -400,11 +413,10 @@ test('P0-1a: AI4S compute returns distinct structure-dependent outputs for MF-10
 
   assert.equal(job1.executionMode, 'local_scientific_kernel');
   assert.equal(job1.provenance, 'simulated');
-  assert.notDeepEqual(
-    job1.metricsSummary,
-    job2.metricsSummary,
-    'MF-108 and TY-204 MUST NOT return identical hardcoded docking metrics',
-  );
+  assert.equal(job1.metricsSummary.dockingScoreKcal, undefined);
+  assert.equal(job2.metricsSummary.dockingScoreKcal, undefined);
+  assert.match(JSON.stringify(job1), /未连接 AI4S_MODEL_GATEWAY_URL/);
+  assert.match(JSON.stringify(job2), /未连接 AI4S_MODEL_GATEWAY_URL/);
 
   // Unknown molecule ID MUST fail with 404 MOLECULE_NOT_FOUND
   const ghostRes = await fetch(`${baseUrl}/api/ai4s/jobs`, {
@@ -516,4 +528,62 @@ test('P0-1c: Simulated AutoLab ingest does not pollute Tier-1 Gold Standard and 
   assert.equal(signoffRes.status, 422);
   const signoffBody = (await signoffRes.json()) as { error?: string };
   assert.equal(signoffBody.error, 'SIMULATED_DATA_BLOCKED_FOR_IND');
+});
+
+test('dev and production both refuse passcode claim, passwordless session, unlisted role, and unauthenticated MCP', async () => {
+  const claim = await fetch(`${baseUrl}/api/auth/claim-passcode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'admin', passcode: 'AttackerAdmin99', actor: 'anon' }),
+  });
+  assert.equal(claim.status, 403);
+  assert.equal(((await claim.json()) as { error?: string }).error, 'PASSCODE_CLAIM_DISABLED');
+
+  const noPass = await fetch(`${baseUrl}/api/auth/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ actor: '陈明远 博士', role: '研发评审负责人' }),
+  });
+  assert.equal(noPass.status, 401);
+  assert.equal(((await noPass.json()) as { error?: string }).error, 'ADMIN_PASSCODE_REQUIRED');
+
+  const unlisted = await fetch(`${baseUrl}/api/auth/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      actor: '不在名录的人',
+      role: '研发评审负责人',
+      passcode: process.env.NEXPHARMA_ADMIN_PASSCODE,
+    }),
+  });
+  assert.equal(unlisted.status, 403);
+  assert.equal(((await unlisted.json()) as { error?: string }).error, 'ACTOR_NOT_LISTED');
+
+  const mcp = await fetch(`${baseUrl}/api/mcp/tools`);
+  assert.equal(mcp.status, 401);
+  const invoke = await fetch(`${baseUrl}/api/mcp/invoke`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ toolName: 'get_molecule_evidence', arguments: { moleculeId: 'MF-108' } }),
+  });
+  assert.equal(invoke.status, 401);
+});
+
+test('seed MF-108 without measured provenance cannot be IND-approved', async () => {
+  const token = await issueToken({ actor: '陈明远 博士', role: '药物化学' });
+  const signoff = await fetch(`${baseUrl}/api/nexpharma/translational/ind-dossier/signoff`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      projectId: 'PRJ-KRAS-G12D',
+      moleculeId: 'MF-108',
+      moduleCode: 'M2.4_Nonclinical_Overview',
+      decision: 'approved',
+      comment: '试图把种子湿实验签成正式 IND 批准',
+    }),
+  });
+  assert.equal(signoff.status, 422);
+  const body = (await signoff.json()) as { error?: string; blockReasons?: string[] };
+  assert.equal(body.error, 'SIMULATED_DATA_BLOCKED_FOR_IND');
+  assert.ok((body.blockReasons ?? []).some((reason) => reason.includes('没有 measured') || reason.includes('simulated')));
 });

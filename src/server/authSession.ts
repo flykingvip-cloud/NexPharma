@@ -309,6 +309,14 @@ export class AuthPolicyStore {
     return { ok: true };
   }
 
+  public verifyProductionAdminPasscode(passcode: string | undefined | null): boolean {
+    const envPass = process.env.NEXPHARMA_ADMIN_PASSCODE?.trim();
+    if (!envPass) return false;
+    const provided = typeof passcode === 'string' ? passcode.trim() : '';
+    if (!provided) return false;
+    return constantTimeStringMatch(provided, envPass);
+  }
+
   public verifyAdminPasscode(passcode: string | undefined | null): boolean {
     const provided = typeof passcode === 'string' ? passcode.trim() : '';
     if (!provided) return false;
@@ -331,7 +339,7 @@ export class AuthPolicyStore {
    */
   public verifyOrClaimSignaturePasscode(
     passcode: string | undefined | null,
-    actor: string,
+    _actor: string,
   ): { ok: true; newlyClaimed?: boolean } | { ok: false; error: string; message: string } {
     const provided = typeof passcode === 'string' ? passcode.trim() : '';
     if (!provided) {
@@ -339,6 +347,17 @@ export class AuthPolicyStore {
         ok: false,
         error: 'REAUTH_REQUIRED',
         message: '依据 21 CFR Part 11 §11.200 要求，执行电子签章或二审复核必须提供二次认证口令 (reauthPasscode)。',
+      };
+    }
+    if (
+      process.env.NODE_ENV === 'production' &&
+      !process.env.NEXPHARMA_SIGNATURE_PASSCODE?.trim() &&
+      !this.data.signatureCredential
+    ) {
+      return {
+        ok: false,
+        error: 'REAUTH_REQUIRED',
+        message: '生产环境签章口令必须由 NEXPHARMA_SIGNATURE_PASSCODE 预先配置，不能由请求抢注。',
       };
     }
     const envPass = process.env.NEXPHARMA_SIGNATURE_PASSCODE?.trim();
@@ -362,16 +381,11 @@ export class AuthPolicyStore {
       }
       return { ok: true };
     }
-    if (provided.length < 6) {
-      return {
-        ok: false,
-        error: 'REAUTH_INVALID',
-        message: '首次初始化电子签章二次认证口令不得少于 6 位字符。',
-      };
-    }
-    const claimed = this.claimSignaturePasscode(provided, actor);
-    if (!claimed.ok) return claimed;
-    return { ok: true, newlyClaimed: true };
+    return {
+      ok: false,
+      error: 'REAUTH_REQUIRED',
+      message: '签章口令尚未由 NEXPHARMA_SIGNATURE_PASSCODE 配置，不能在请求里首次认领。',
+    };
   }
 
   public resetForTests(): void {
