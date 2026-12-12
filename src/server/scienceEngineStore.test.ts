@@ -52,17 +52,29 @@ test('Physics synthetic data generation gates RMSD/ΔG QC and live-increments Da
     linkedDatasetId: before.datasetId,
   });
   assert.equal(batch.requestedCount, 400);
-  assert.ok(batch.passedQcCount > 0 && batch.passedQcCount <= 400);
-  assert.ok(batch.passRatePct > 0 && batch.passRatePct <= 100);
+  assert.equal(batch.status, 'queued');
+  assert.equal(batch.passedQcCount, 0);
+  assert.equal(batch.meanDeltaG, null);
+
+  const ingested = scienceStore.ingestSyntheticRecords({
+    batchId: batch.batchId,
+    records: [
+      { moleculeId: 'MF-108', deltaG: -10.2, rmsdAngstrom: 0.8, confidence: 0.91 },
+      { moleculeId: 'MF-104', deltaG: -8.1, rmsdAngstrom: 1.4, confidence: 0.6 },
+    ],
+  });
+  assert.ok(ingested);
+  assert.equal(ingested.status, 'ingested');
+  assert.equal(ingested.passedQcCount, 1);
 
   const after = datasetStore.augmentTierCounts({
     projectId: 'PRJ-KRAS-G12D',
-    syntheticDelta: batch.passedQcCount,
+    syntheticDelta: ingested.passedQcCount,
     molecules: projectMols,
     rounds: projectRounds,
   });
   assert.ok(after);
-  assert.equal(after.sourceBreakdown.physicsSyntheticCount, beforeTier2 + batch.passedQcCount);
+  assert.equal(after.sourceBreakdown.physicsSyntheticCount, beforeTier2 + ingested.passedQcCount);
   assert.notEqual(after.sha256, beforeHash);
 });
 
@@ -86,18 +98,27 @@ test('External ETL ingestion runs 4-step pipeline and live-increments DatasetReg
     createdBy: 'Dr. Lin (Chem)',
     linkedDatasetId: before.datasetId,
   });
-  assert.ok(job.rawFetchedCount > 0);
-  assert.ok(job.deduplicatedCount <= job.rawFetchedCount);
-  assert.ok(job.qualityPassedCount > 0 && job.qualityPassedCount <= job.deduplicatedCount);
+  assert.equal(job.status, 'queued');
+  assert.equal(job.rawFetchedCount, 0);
+  const ingested = scienceStore.ingestExternalRecords({
+    jobId: job.jobId,
+    records: [
+      { compoundId: 'CHEMBL1', smiles: 'CCO', activityNm: 12, sourceRecordId: 'CHEMBL1' },
+      { compoundId: 'CHEMBL1-DUP', smiles: 'CCO', activityNm: 12, sourceRecordId: 'DUP' },
+    ],
+  });
+  assert.ok(ingested);
+  assert.equal(ingested.deduplicatedCount, 1);
+  assert.equal(ingested.qualityPassedCount, 1);
 
   const after = datasetStore.augmentTierCounts({
     projectId: 'PRJ-KRAS-G12D',
-    externalDelta: job.qualityPassedCount,
+    externalDelta: ingested.qualityPassedCount,
     molecules: projectMols,
     rounds: projectRounds,
   });
   assert.ok(after);
-  assert.equal(after.sourceBreakdown.externalCuratedCount, beforeTier3 + job.qualityPassedCount);
+  assert.equal(after.sourceBreakdown.externalCuratedCount, beforeTier3 + ingested.qualityPassedCount);
 });
 
 test('WorkbenchStore initiates ADC and Antibody pipelines with rich biologicsProfile candidates', () => {

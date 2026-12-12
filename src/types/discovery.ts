@@ -426,6 +426,15 @@ export interface ModelBenchmarkReport {
   gateNote: string;
 }
 
+export interface DatasetEvidenceRow {
+  rowId: string;
+  moleculeOrCompoundId: string;
+  structure: string;
+  label: string;
+  source: 'measured' | 'computed' | 'curated';
+  sourceRef: string;
+}
+
 export interface ScientificDatasetSnapshot {
   datasetId: string;
   projectId: string;
@@ -441,6 +450,7 @@ export interface ScientificDatasetSnapshot {
   notes: string;
   benchmark: ModelBenchmarkReport;
   biasDiagnostic: DataBiasDiagnostic;
+  rows?: DatasetEvidenceRow[];
 }
 
 export interface PipelineRoiSummary {
@@ -525,9 +535,10 @@ export interface PhysicsSyntheticBatch {
   passedQcCount: number;
   passRatePct: number;
   confidenceThreshold: number; // 0-1
-  meanRmsdAngstrom: number;
-  meanDeltaG: number; // kcal/mol
-  status: 'ingested' | 'completed';
+  meanRmsdAngstrom: number | null;
+  meanDeltaG: number | null; // kcal/mol
+  status: 'queued' | 'running' | 'ingested' | 'completed' | 'failed';
+  provenance?: 'computed';
   linkedDatasetId: string | null;
   createdAt: string;
   createdBy: string;
@@ -547,7 +558,8 @@ export interface ExternalDataIngestionJob {
   unitStandardizedCount: number;
   qualityPassedCount: number;
   avgQualityScore: number; // 0-100
-  status: 'ingested';
+  status: 'queued' | 'running' | 'ingested' | 'failed';
+  provenance?: 'curated';
   linkedDatasetId: string | null;
   createdAt: string;
   createdBy: string;

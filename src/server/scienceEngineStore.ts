@@ -414,16 +414,6 @@ export class ScienceEngineStore {
       0.55,
       Math.min(0.95, Number((params.confidenceThreshold ?? 0.8).toFixed(2))),
     );
-    // Stricter confidence threshold reduces pass rate slightly but improves RMSD
-    const thresholdPenalty = (threshold - 0.78) * 0.45;
-    const effectivePassRate = Math.max(0.45, Math.min(0.92, meta.basePassRate - thresholdPenalty));
-    const passedQcCount = Math.max(4, Math.round(requested * effectivePassRate));
-    const passRatePct = Number(((passedQcCount / requested) * 100).toFixed(1));
-    const meanRmsdAngstrom = Number(
-      Math.max(0.55, meta.baseRmsd - (threshold - 0.75) * 0.4).toFixed(2),
-    );
-    const meanDeltaG = Number((meta.baseDeltaG - (threshold - 0.75) * 1.1).toFixed(1));
-
     const shortPrj = params.projectId.replace(/^PRJ-/, '').slice(0, 6).toUpperCase();
     const seq = this.state.syntheticBatches.filter((b) => b.projectId === params.projectId).length + 1;
     const batch: PhysicsSyntheticBatch = {
@@ -433,22 +423,53 @@ export class ScienceEngineStore {
       methodLabel: meta.label,
       targetBiasGap: params.targetBiasGap.trim().slice(0, 180) || '定向补齐数据盲区与高不确定度构象空间',
       requestedCount: requested,
-      generatedCount: requested,
-      passedQcCount,
-      passRatePct,
+      generatedCount: 0,
+      passedQcCount: 0,
+      passRatePct: 0,
       confidenceThreshold: threshold,
-      meanRmsdAngstrom,
-      meanDeltaG,
-      status: 'ingested',
+      meanRmsdAngstrom: null,
+      meanDeltaG: null,
+      status: 'queued',
+      provenance: 'computed',
       linkedDatasetId: params.linkedDatasetId ?? null,
       createdAt: nowIso(),
       createdBy: params.createdBy,
-      notes: `已完成 ${requested} 条 ${meta.label} 批量生成，经可信度门槛 ≥ ${threshold} 与构象收敛（平均 RMSD ${meanRmsdAngstrom} Å）质控过滤后，${passedQcCount} 条高质量物理合成样本已自动并入 Tier-2 科学数据集。`,
+      notes: `已排队 ${requested} 条 ${meta.label}。计算网关返回逐分子 ΔG / RMSD 之前，不写入 Tier-2。`,
     };
 
     this.state.syntheticBatches.unshift(batch);
     this.persist();
     return batch;
+  }
+
+  public ingestSyntheticRecords(params: {
+    batchId: string;
+    records: Array<{ moleculeId: string; deltaG: number; rmsdAngstrom: number; confidence: number }>;
+  }): PhysicsSyntheticBatch | null {
+    const idx = this.state.syntheticBatches.findIndex((b) => b.batchId === params.batchId);
+    if (idx < 0) return null;
+    const current = this.state.syntheticBatches[idx];
+    const passed = params.records.filter((r) => r.confidence >= current.confidenceThreshold);
+    const mean = (values: number[]) =>
+      values.length === 0
+        ? null
+        : Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2));
+    const updated: PhysicsSyntheticBatch = {
+      ...current,
+      generatedCount: params.records.length,
+      passedQcCount: passed.length,
+      passRatePct:
+        params.records.length === 0
+          ? 0
+          : Number(((passed.length / params.records.length) * 100).toFixed(1)),
+      meanRmsdAngstrom: mean(passed.map((r) => r.rmsdAngstrom)),
+      meanDeltaG: mean(passed.map((r) => r.deltaG)),
+      status: 'ingested',
+      notes: `计算网关返回 ${params.records.length} 条逐分子结果，置信度 ≥ ${current.confidenceThreshold} 的 ${passed.length} 条已可并入 Tier-2。`,
+    };
+    this.state.syntheticBatches[idx] = updated;
+    this.persist();
+    return updated;
   }
 
   public listExternalJobs(projectId?: string): ExternalDataIngestionJob[] {
@@ -466,14 +487,6 @@ export class ScienceEngineStore {
     linkedDatasetId?: string | null;
   }): ExternalDataIngestionJob {
     const meta = EXTERNAL_SOURCE_META[params.source];
-    // Deterministic variation from query topic length so different queries produce distinct realistic stats
-    const seedOffset = (params.queryTopic.trim().length % 19) * 3;
-    const rawFetchedCount = meta.baseRaw + seedOffset;
-    const deduplicatedCount = Math.max(12, Math.round(rawFetchedCount * meta.dedupRatio));
-    const unitStandardizedCount = deduplicatedCount;
-    const qualityPassedCount = Math.max(8, Math.round(deduplicatedCount * meta.qcRatio));
-    const removedDup = rawFetchedCount - deduplicatedCount;
-
     const shortPrj = params.projectId.replace(/^PRJ-/, '').slice(0, 6).toUpperCase();
     const seq = this.state.externalJobs.filter((j) => j.projectId === params.projectId).length + 1;
     const job: ExternalDataIngestionJob = {
@@ -482,25 +495,57 @@ export class ScienceEngineStore {
       source: params.source,
       sourceLabel: meta.label,
       queryTopic: params.queryTopic.trim().slice(0, 180),
-      rawFetchedCount,
-      deduplicatedCount,
-      unitStandardizedCount,
-      qualityPassedCount,
-      avgQualityScore: meta.avgQuality,
-      status: 'ingested',
+      rawFetchedCount: 0,
+      deduplicatedCount: 0,
+      unitStandardizedCount: 0,
+      qualityPassedCount: 0,
+      avgQualityScore: 0,
+      status: 'queued',
+      provenance: 'curated',
       linkedDatasetId: params.linkedDatasetId ?? null,
       createdAt: nowIso(),
       createdBy: params.createdBy,
-      highlights: [
-        `基于 InChIKey / 规范 SMILES 自动去重 ${removedDup} 条冗余记录`,
-        `已完成 ${unitStandardizedCount} 条活性的 μM/nM → 标准 pIC50 与测定条件标准化`,
-        `剔除低置信度/异常测定条目 ${deduplicatedCount - qualityPassedCount} 条，${qualityPassedCount} 条高质量记录已并入 Tier-3 外部清洗集`,
-      ],
+      highlights: ['外部数据网关尚未返回化合物或文献记录，未写入 Tier-3。'],
     };
 
     this.state.externalJobs.unshift(job);
     this.persist();
     return job;
+  }
+
+  public ingestExternalRecords(params: {
+    jobId: string;
+    records: Array<{ compoundId: string; smiles?: string; activityNm?: number; sourceRecordId: string }>;
+  }): ExternalDataIngestionJob | null {
+    const idx = this.state.externalJobs.findIndex((j) => j.jobId === params.jobId);
+    if (idx < 0) return null;
+    const current = this.state.externalJobs[idx];
+    const seen = new Set<string>();
+    const unique = params.records.filter((record) => {
+      const key = record.smiles?.trim() || record.compoundId;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const standardized = unique.filter(
+      (record) => typeof record.activityNm === 'number' && record.activityNm > 0,
+    );
+    const updated: ExternalDataIngestionJob = {
+      ...current,
+      rawFetchedCount: params.records.length,
+      deduplicatedCount: unique.length,
+      unitStandardizedCount: standardized.length,
+      qualityPassedCount: standardized.length,
+      avgQualityScore: standardized.length === 0 ? 0 : 80,
+      status: 'ingested',
+      highlights: [
+        `外部数据网关返回 ${params.records.length} 条，按结构去重后 ${unique.length} 条。`,
+        `${standardized.length} 条带有 nM 活性，已可写入 Tier-3。`,
+      ],
+    };
+    this.state.externalJobs[idx] = updated;
+    this.persist();
+    return updated;
   }
 
   public reset(): void {

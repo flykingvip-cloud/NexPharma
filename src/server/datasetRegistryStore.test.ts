@@ -54,9 +54,14 @@ test('DatasetRegistryStore creates a new frozen dataset snapshot with distinct v
       createdBy: '陈明远 博士',
       molecules: INITIAL_MOLECULES,
       rounds: DMTA_ROUNDS,
+      physicsIngestedCount: 0,
+      externalIngestedCount: 0,
     });
 
     assert.equal(created.version, 'v1.1');
+    assert.equal(created.sourceBreakdown.physicsSyntheticCount, 0);
+    assert.equal(created.sourceBreakdown.externalCuratedCount, 0);
+    assert.equal(created.sourceBreakdown.wetGoldCount, 0);
     assert.equal(created.status, 'frozen_release');
     assert.equal(
       created.totalSamples,
