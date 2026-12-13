@@ -49,11 +49,29 @@ interface AuthPolicyFile {
 const TOKEN_PREFIX = 'nxp1';
 const DEFAULT_TTL_SEC = 12 * 60 * 60; // 12 hours
 const FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let persistedSessionSecret: string | null = null;
+
+function readOrCreateSessionSecret(): string {
+  const filePath = path.resolve(process.cwd(), '.nexpharma-state', 'session-secret');
+  try {
+    if (fs.existsSync(filePath)) {
+      const existing = fs.readFileSync(filePath, 'utf8').trim();
+      if (existing.length >= 16) return existing;
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const created = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(filePath, `${created}\n`, { mode: 0o600 });
+    return created;
+  } catch {
+    return FALLBACK_SESSION_SECRET;
+  }
+}
 
 function getSessionSecret(): string {
   const configured = process.env.NEXPHARMA_SESSION_SECRET?.trim();
   if (configured && configured.length >= 16) return configured;
-  return FALLBACK_SESSION_SECRET;
+  if (!persistedSessionSecret) persistedSessionSecret = readOrCreateSessionSecret();
+  return persistedSessionSecret;
 }
 
 /**

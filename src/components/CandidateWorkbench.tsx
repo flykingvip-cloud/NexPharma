@@ -461,7 +461,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                 }`}
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-sky-700" />
-                管线 TPP / MPO 规则
+                本管线的成药目标
               </button>
               <span className="text-xs text-slate-500 font-mono tabular-nums">
                 命中 {filteredMolecules.length} / {projectMolecules.length} 个候选物
@@ -488,7 +488,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
                 <div>
                   <div className="font-semibold text-slate-900">
-                    管线级 TPP（目标产品概况）阈值与 MPO 多参数优化权重
+                    本管线要达到的成药目标，以及各项指标的权重
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5 font-mono">
                     最近更新：{tppProfile.updatedBy} ({tppProfile.updatedAt}) · 实时联动列表、R-Group 矩阵与 PCC 评审报告
@@ -507,7 +507,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                     onClick={() => onSaveTppProfile(tppDraft)}
                     className="px-3 py-1.5 rounded bg-slate-900 hover:bg-slate-800 text-white font-medium"
                   >
-                    保存 TPP 并入库审计
+                    保存成药目标
                   </button>
                 </div>
               </div>
@@ -889,14 +889,14 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                             {mol.compositeScore.toFixed(1)}
                           </div>
                           <div className="text-slate-500 mt-0.5">
-                            ± {mol.scoreUncertainty} · MPO {tppEval.mpoScore}
+                            浮动 ±{mol.scoreUncertainty} · 多指标 {tppEval.mpoScore}
                           </div>
                           <div
                             className={`text-[11px] font-medium mt-0.5 ${
                               tppEval.allPassed ? 'text-emerald-700' : 'text-amber-700'
                             }`}
                           >
-                            TPP {tppEval.passedCount}/{tppEval.totalCount}
+                            目标达成 {tppEval.passedCount}/{tppEval.totalCount}
                           </div>
                         </td>
                         <td className="py-3 px-3 text-right align-top font-mono tabular-nums">
@@ -912,7 +912,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                           >
                             {mol.ic50WetNm !== null ? `实 ${mol.ic50WetNm} nM` : '待实测'}
                           </div>
-                          <div className="text-slate-400 mt-0.5">SA {mol.saScore}</div>
+                          <div className="text-slate-400 mt-0.5">合成难度 {mol.saScore}/10</div>
                         </td>
                         <td className="py-3 px-3 align-top">
                           <div className="grid grid-cols-5 gap-1.5 font-mono text-[11px]">
@@ -1016,7 +1016,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] font-sans text-slate-500">IC50</div>
+                        <div className="text-[11px] font-sans text-slate-500">活性 IC50</div>
                         <div className="font-semibold text-slate-900">
                           {mol.ic50WetNm ?? mol.ic50PredNm} nM
                         </div>
@@ -1196,7 +1196,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                       <td className="py-2.5 pr-3 font-sans text-slate-600">合成难度 / 可行性</td>
                       {comparedMolecules.map((m) => (
                         <td key={m.id} className="py-2.5 px-3 text-slate-800">
-                          SA {m.saScore} · {m.feasibilityPct}%
+                          合成难度 {m.saScore}/10 · 把握 {m.feasibilityPct}%
                         </td>
                       ))}
                     </tr>
@@ -1224,7 +1224,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                       ))}
                     </tr>
                     <tr>
-                      <td className="py-2.5 pr-3 font-sans text-slate-600">管线 TPP / MPO 达标</td>
+                      <td className="py-2.5 pr-3 font-sans text-slate-600">是否达到成药目标</td>
                       {comparedMolecules.map((m) => {
                         const evalRes = evaluateTppCompliance(m, tppDraft);
                         return (
@@ -1237,7 +1237,7 @@ export const CandidateWorkbench: React.FC<CandidateWorkbenchProps> = ({
                               {evalRes.passedCount}/{evalRes.totalCount} ({evalRes.passRatePct}%)
                             </div>
                             <div className="text-slate-500 text-[11px]">
-                              MPO {evalRes.mpoScore}
+                              多指标 {evalRes.mpoScore}
                             </div>
                           </td>
                         );

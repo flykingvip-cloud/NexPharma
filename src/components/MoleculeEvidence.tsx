@@ -1027,7 +1027,7 @@ export const MoleculeEvidence: React.FC<MoleculeEvidenceProps> = ({
               </div>
             </div>
             <div className="px-4 py-3">
-              <div className="text-[11px] text-slate-500">可合成性 SA / 综合可行度</div>
+              <div className="text-[11px] text-slate-500">合成难度（1 容易，10 难）</div>
               <div className="mt-1 flex items-baseline gap-1.5">
                 <span className="text-xl font-semibold font-mono tabular-nums text-slate-900">
                   {molecule.saScore.toFixed(1)}
