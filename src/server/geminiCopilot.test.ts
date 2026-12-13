@@ -97,7 +97,7 @@ test('POST /api/copilot/chat gracefully falls back with HTTP 200 and verifiable 
     assert.equal(body.ok, true);
     assert.equal(body.engine, 'deterministic-fallback');
     assert.equal(body.redacted, true);
-    assert.ok(body.fallbackReason && body.fallbackReason.includes('GEMINI_API_KEY'));
+    assert.equal(body.fallbackReason, '当前使用本地分析，没有调用外部模型。');
     assert.ok(body.summaryLines.length >= 2);
     assert.ok(body.citations.length >= 1);
     assert.ok(body.toolTraces.length >= 3);
@@ -150,7 +150,7 @@ test('PRIVATE_VPC_ONLY / CONFIDENTIAL_IP blocks outbound Gemini unless COPILOT_A
   assert.equal(geminiCalled, false);
   assert.equal(res.engine, 'deterministic-fallback');
   assert.equal(res.redacted, true);
-  assert.ok(res.fallbackReason && res.fallbackReason.includes('PRIVATE_VPC_ONLY'));
+  assert.equal(res.fallbackReason, '未公开结构留在本地分析，没有送出内网。');
   assert.equal(res.complianceStatus.llmChannelPolicy, 'PRIVATE_VPC_ONLY');
 });
 
@@ -286,7 +286,7 @@ test('Gemini upstream failure gracefully degrades to deterministic-fallback with
   assert.equal(res.ok, true);
   assert.equal(res.engine, 'deterministic-fallback');
   assert.equal(res.redacted, true);
-  assert.ok(res.fallbackReason && res.fallbackReason.includes('503'));
+  assert.equal(res.fallbackReason, '外部模型暂时不可用，已改用本地分析。');
   assert.ok(res.citations.length >= 1);
 });
 

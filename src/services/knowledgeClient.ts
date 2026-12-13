@@ -421,6 +421,14 @@ export function clearInMemorySessionTokens(): void {
   inMemorySessionTokens.clear();
 }
 
+export async function refreshOpenBotAuthorization(identity: OpenBotIdentity): Promise<void> {
+  inMemorySessionTokens.clear();
+  if (!identity.actor.includes('@') || identity.role === '外部 CRO') {
+    throw new Error('请刷新页面后重新登录。');
+  }
+  await loginWithOpenBotBridge(identity.actor);
+}
+
 export function rememberSessionToken(
   identity: OpenBotIdentity,
   token: string,
@@ -591,19 +599,7 @@ export async function disableCroAccount(username: string): Promise<void> {
   if (!res.ok) throw new Error(body.message || '停用失败');
 }
 
-export async function loginWithDirectory(input: {
-  audience: 'internal' | 'cro';
-  username: string;
-  passcode: string;
-}): Promise<StoredLogin> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'NexPharma-UI',
-    },
-    body: JSON.stringify(input),
-  });
+async function readLoginResponse(res: Response): Promise<StoredLogin> {
   const body = (await res.json().catch(() => ({}))) as {
     token?: string;
     message?: string;
@@ -648,6 +644,34 @@ export async function loginWithDirectory(input: {
   rememberSessionToken(identity, body.token, expiresAtMs);
   writeStoredLogin(stored);
   return stored;
+}
+
+export async function loginWithDirectory(input: {
+  audience: 'internal' | 'cro';
+  username: string;
+  passcode: string;
+}): Promise<StoredLogin> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'NexPharma-UI',
+    },
+    body: JSON.stringify(input),
+  });
+  return readLoginResponse(res);
+}
+
+export async function loginWithOpenBotBridge(email: string): Promise<StoredLogin> {
+  const res = await fetch('/api/auth/openbot-bridge', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'NexPharma-UI',
+    },
+    body: JSON.stringify({ email }),
+  });
+  return readLoginResponse(res);
 }
 
 export async function ensureSessionToken(
@@ -1193,9 +1217,9 @@ export const knowledgeClient = {
     return res.json();
   },
 
-  async getMcpTools(): Promise<{ tools: McpToolInfo[] }> {
+  async getMcpTools(identity?: OpenBotIdentity): Promise<{ tools: McpToolInfo[] }> {
     const res = await fetch('/api/mcp/tools', {
-      headers: { 'X-Requested-With': 'NexPharma-UI' },
+      headers: await buildAuthHeaders(identity),
     });
     if (!res.ok) throw new Error('加载 MCP 工具列表失败');
     return res.json();

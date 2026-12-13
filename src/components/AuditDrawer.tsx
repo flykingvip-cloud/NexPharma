@@ -589,21 +589,13 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                       </div>
                       <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
                         <span>{asset.title}</span>
-                        {asset.ipClassification === 'CONFIDENTIAL_IP' && (
-                          <span className="font-mono text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
-                            CONFIDENTIAL_IP · PRIVATE_VPC_ONLY
-                          </span>
-                        )}
                         {asset.smilesRedacted && (
                           <span className="font-mono text-[10px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                            SMILES 已脱敏
+                            结构已脱敏
                           </span>
                         )}
                       </div>
                       <p className="text-slate-600 leading-relaxed">{asset.excerpt}</p>
-                      <div className="font-mono text-[10px] text-slate-400 break-all pt-0.5">
-                        {asset.uri} · sha256:{asset.sha256.slice(0, 14)}…
-                      </div>
                     </div>
                   ))}
                 </div>

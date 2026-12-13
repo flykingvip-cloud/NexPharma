@@ -19,7 +19,11 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import { buildAuthHeaders, type OpenBotIdentity } from '../services/knowledgeClient';
+import {
+  buildAuthHeaders,
+  refreshOpenBotAuthorization,
+  type OpenBotIdentity,
+} from '../services/knowledgeClient';
 import { CroCommGovernancePanel } from './CroCommGovernancePanel';
 
 export type WorkerExecutionState = 'executing' | 'awaiting_human' | 'standby' | 'error';
@@ -341,7 +345,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
   };
 
   const fetchTelemetry = useCallback(async () => {
-    try {
+    const load = async (allowRefresh: boolean): Promise<void> => {
       const scopeParam = scopeMode === 'ALL' ? 'ALL' : activeProjectId;
       const headers = await buildAuthHeaders(identity);
       const [res, polRes, bridgeRes] = await Promise.all([
@@ -354,7 +358,11 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
       ]);
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
-        setError(body.message || `HTTP ${res.status}`);
+        if (allowRefresh && res.status === 401 && identity.actor.includes('@')) {
+          await refreshOpenBotAuthorization(identity);
+          return load(false);
+        }
+        setError(body.message || '数字人状态暂时没有加载出来，请刷新页面。');
         return;
       }
       const data = (await res.json()) as WorkerTelemetrySnapshot;
@@ -372,12 +380,15 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
         }
       }
       setError(null);
+    };
+    try {
+      await load(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '遥测服务连接失败');
+      setError(err instanceof Error ? err.message : '数字人状态暂时没有加载出来。');
     } finally {
       setLoading(false);
     }
-  }, [scopeMode, activeProjectId, identity.actor, identity.role]);
+  }, [scopeMode, activeProjectId, identity]);
 
   const handleQuickPollCroMail = async (handoffId: string) => {
     setPollingCroHandoffId(handoffId);
@@ -1465,7 +1476,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                 <span>MCP JSON-RPC ({bridgeStatus.mcpEndpoints.jsonRpc}) {bridgeStatus.mcpEndpoints.toolCount} 工具</span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  PostMessage 双向协议 ({bridgeStatus.postMessageProtocol.inbound.join(' / ')})
+                  PostMessage 双向协议 ({(bridgeStatus.postMessageProtocol?.inbound ?? []).join(' / ') || '未登记'})
                 </span>
               </div>
             </div>
@@ -1542,7 +1553,7 @@ export const DigitalWorkerCommandCenter: React.FC<DigitalWorkerCommandCenterProp
                 >
                   <div className="space-y-1">
                     <div className={`font-semibold ${titleTextClass}`}>{item.label}</div>
-                    <div className={`text-[11px] leading-relaxed ${subClass}`}>{item.desc}</div>
+                    <div className={`text-[11px] leading-relaxed ${subTextClass}`}>{item.desc}</div>
                   </div>
                   <button
                     type="button"

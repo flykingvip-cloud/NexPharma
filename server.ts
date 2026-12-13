@@ -90,6 +90,7 @@ import { verifyOpenBotEmployeeLogin } from './src/server/openbotEmployeeLogin.ts
 import { croAccountStore } from './src/server/croAccountStore.ts';
 import {
   assignPersonnelRole,
+  findActiveOpenBotEmployee,
   listDigitalWorkers,
   isOpenBotPlatformAdmin,
   listOpenBotPersonnel,
@@ -446,6 +447,31 @@ export function createNexPharmaApp(): express.Express {
     });
   });
 
+  const issueKnownEmployeeSession = (email: string) => {
+    const person = findActiveOpenBotEmployee(email);
+    if (!person) return null;
+    const platformAdmin = isOpenBotPlatformAdmin(person.email);
+    const assigned = person.roleSource === 'assigned';
+    return signSessionToken({
+      actor: person.email,
+      role: assigned ? person.role : platformAdmin ? '项目负责人' : '药物化学',
+      allowedPipelines: person.allPipelines ? null : person.pipelines.length ? person.pipelines : ['__none__'],
+    });
+  };
+
+  app.post('/api/auth/openbot-bridge', (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    const issued = issueKnownEmployeeSession(email);
+    if (!issued) {
+      res.status(403).json({
+        error: 'OPENBOT_USER_REQUIRED',
+        message: '这个身份不是已登录的 OpenBot 员工，不能直接进入灵犀药枢。',
+      });
+      return;
+    }
+    res.status(201).json({ ok: true, token: issued.token, claims: issued.claims });
+  });
+
   app.post('/api/auth/login', async (req, res) => {
     const audience = req.body?.audience === 'cro' ? 'cro' : req.body?.audience === 'internal' ? 'internal' : '';
     const username = typeof req.body?.username === 'string' ? req.body.username : '';
@@ -689,14 +715,26 @@ export function createNexPharmaApp(): express.Express {
     const isPublicEndpoint =
       (req.method === 'GET' && (p === '/health' || p === '/auth/policy' || p === '/knowledge/status')) ||
       (req.method === 'POST' &&
-        (p === '/auth/session' || p === '/auth/login' || p === '/auth/claim-passcode'));
+        (p === '/auth/session' ||
+          p === '/auth/login' ||
+          p === '/auth/openbot-bridge' ||
+          p === '/auth/claim-passcode'));
 
-    if (p.startsWith('/mcp/') && OPENBOT_MCP_TOKEN) {
-      const mcpAuth = verifyMcpCallerAuth(req, { allowSameOriginUi: false });
-      if (mcpAuth.ok) {
-        next();
-        return;
-      }
+    // The gateway presents OPENBOT_MCP_TOKEN as Bearer on both MCP and integration routes.
+    // That service token is not a user session; rejecting it here surfaces a false "令牌过期".
+    // Knowledge-space reads use the same token so project documents can enter the matching library.
+    const openBotKnowledgeRead =
+      req.method === 'GET' &&
+      (p === '/knowledge/v2/spaces' ||
+        p === '/knowledge/v2/assets' ||
+        p.startsWith('/knowledge/v2/assets/'));
+    if (
+      OPENBOT_MCP_TOKEN &&
+      (p.startsWith('/mcp/') || p.startsWith('/integration/') || openBotKnowledgeRead) &&
+      verifyMcpCallerAuth(req, { allowSameOriginUi: false }).ok
+    ) {
+      next();
+      return;
     }
 
     const bearer = extractBearerToken(req.header('Authorization'));
@@ -710,7 +748,7 @@ export function createNexPharmaApp(): express.Express {
       if (!isPublicEndpoint) {
         res.status(401).json({
           error: verified.error,
-          message: '身份令牌无效或已过期，请重新获取服务端签名的 Bearer 会话令牌。',
+          message: '登录状态已失效。页面会用当前 OpenBot 账号重新进入。',
         });
         return;
       }
@@ -5592,11 +5630,55 @@ export function createNexPharmaApp(): express.Express {
       return;
     }
 
-    const connectors: Array<{ id: string; mode: 'live_connected' | 'not_configured' }> = [
-      {
+    const describeConnector = (input: {
+      id: string;
+      name: string;
+      domain: string;
+      urlEnv: string;
+      secretEnv?: string;
+      notes: string;
+    }) => {
+      const raw = process.env[input.urlEnv]?.trim() || '';
+      let sanitizedHost: string | null = null;
+      let urlValid = false;
+      if (raw) {
+        try {
+          const parsed = new URL(raw);
+          urlValid = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+          sanitizedHost = parsed.host;
+        } catch {
+          urlValid = false;
+        }
+      }
+      return {
+        id: input.id,
+        name: input.name,
+        domain: input.domain,
+        mode: urlValid ? ('live_connected' as const) : ('builtin_closed_loop' as const),
+        endpointConfigured: Boolean(raw),
+        credentialConfigured: input.secretEnv ? Boolean(process.env[input.secretEnv]?.trim()) : true,
+        sanitizedHost,
+        urlValid,
+        envVars: input.secretEnv ? [input.urlEnv, input.secretEnv] : [input.urlEnv],
+        notes: input.notes,
+      };
+    };
+    const connectors = [
+      describeConnector({
+        id: 'knowledge-sdk',
+        name: 'KnowledgeOS 知识库',
+        domain: '受控知识与审计',
+        urlEnv: 'KNOWLEDGE_SDK_BASE_URL',
+        secretEnv: 'KNOWLEDGE_SDK_HMAC_SECRET',
+        notes: '地址未配置或服务未启动时，使用本机已有知识记录。',
+      }),
+      describeConnector({
         id: 'potency-gateway',
-        mode: process.env.AI4S_MODEL_GATEWAY_URL?.trim() ? 'live_connected' : 'not_configured',
-      },
+        name: 'AI4S 模型网关',
+        domain: '活性预测与重训',
+        urlEnv: 'AI4S_MODEL_GATEWAY_URL',
+        notes: '未配置时不执行真实对接或重训。',
+      }),
     ];
     const liveCount = connectors.filter((c) => c.mode === 'live_connected').length;
     res.json({
@@ -7061,21 +7143,16 @@ export function createNexPharmaApp(): express.Express {
   app.get('/api/knowledge/v2/spaces', async (req, res) => {
     try {
       const proxied = await knowledgeGateway.proxyLiveIfEnabled('GET', '/v2/spaces', getActor(req));
-      if (proxied.proxied) {
-        const status = proxied.status || 200;
-        if (status >= 200 && status < 300) {
-          const normalized = normalizeSpacesPayload(proxied.data);
-          knowledgeGateway.syncSpacesFromUpstream(normalized.spaces);
-          res.status(status).json(normalized);
-          return;
-        }
-        res.status(status).json(proxied.data);
+      if (proxied.proxied && proxied.status && proxied.status >= 200 && proxied.status < 300) {
+        const normalized = normalizeSpacesPayload(proxied.data);
+        knowledgeGateway.syncSpacesFromUpstream(normalized.spaces);
+        res.status(proxied.status).json(normalized);
         return;
       }
-      res.json({ spaces: knowledgeGateway.listSpaces() });
     } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '无法连接配置的 knowledge-sdk 服务，请检查网络或切换高仿真模式' });
+      // The configured knowledge service is unreachable. Keep the local records.
     }
+    res.json({ spaces: knowledgeGateway.listSpaces() });
   });
 
   // POST /api/knowledge/v2/spaces/:spaceId/freeze
@@ -7395,16 +7472,12 @@ export function createNexPharmaApp(): express.Express {
         spaceId ? `/v2/assets?space_id=${encodeURIComponent(spaceId)}` : '/v2/assets',
         actor,
       );
-      if (proxied.proxied) {
-        const status = proxied.status || 200;
-        res.status(status).json(
-          status >= 200 && status < 300 ? normalizeAssetsPayload(proxied.data, spaceId || '') : proxied.data,
-        );
+      if (proxied.proxied && proxied.status && proxied.status >= 200 && proxied.status < 300) {
+        res.status(proxied.status).json(normalizeAssetsPayload(proxied.data, spaceId || ''));
         return;
       }
     } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游受控资产查询失败' });
-      return;
+      // The configured knowledge service is unreachable. Keep the local records.
     }
     res.json({ assets: knowledgeGateway.listAssets(spaceId) });
   });
@@ -7673,16 +7746,12 @@ export function createNexPharmaApp(): express.Express {
         spaceId ? `/v2/audit/events?space_id=${encodeURIComponent(spaceId)}` : '/v2/audit/events',
         actor,
       );
-      if (proxied.proxied) {
-        const status = proxied.status || 200;
-        res.status(status).json(
-          status >= 200 && status < 300 ? normalizeAuditEventsPayload(proxied.data) : proxied.data,
-        );
+      if (proxied.proxied && proxied.status && proxied.status >= 200 && proxied.status < 300) {
+        res.status(proxied.status).json(normalizeAuditEventsPayload(proxied.data));
         return;
       }
     } catch {
-      res.status(502).json({ error: 'UPSTREAM_UNAVAILABLE', message: '上游审计流查询失败' });
-      return;
+      // The configured knowledge service is unreachable. Keep the local audit log.
     }
 
     res.json(knowledgeGateway.listAuditEvents(spaceId));

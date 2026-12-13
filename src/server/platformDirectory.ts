@@ -111,6 +111,17 @@ function readAssignments(): Record<string, PersonnelAssignment> {
   return assignments;
 }
 
+export function findActiveOpenBotEmployee(
+  email: string,
+  storePath = openBotAuthStorePath(),
+): OpenBotPersonnel | null {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized.includes('@')) return null;
+  const person = listOpenBotPersonnel(storePath).find((item) => item.email === normalized);
+  if (!person || person.status !== 'active') return null;
+  return person;
+}
+
 export function listOpenBotPersonnel(storePath = openBotAuthStorePath()): OpenBotPersonnel[] {
   const assignments = readAssignments();
   const raw = readJson<{ users?: Record<string, { email?: string; displayName?: string; status?: string }> }>(

@@ -156,7 +156,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
 
   useEffect(() => {
     knowledgeClient
-      .getMcpTools()
+      .getMcpTools(identity)
       .then((res) => setMcpTools(res.tools))
       .catch(() => setMcpTools([]));
     knowledgeClient
@@ -660,7 +660,7 @@ export const ArchitectureBlueprint: React.FC<ArchitectureBlueprintProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
-                      {conn.envVars.join(' · ')}
+                      {(conn.envVars ?? []).join(' · ') || '未登记'}
                     </td>
                   </tr>
                 ))}

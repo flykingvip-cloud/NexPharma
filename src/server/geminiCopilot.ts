@@ -710,10 +710,9 @@ export async function runCopilotChat(params: {
   let finalDispatchDraft: CopilotDispatchDraft | undefined = baselineDraft;
 
   if (isVpcOrConfidential && !allowGeminiDemo) {
-    fallbackReason =
-      '当前空间受 PRIVATE_VPC_ONLY / CONFIDENTIAL_IP 策略保护，未开启 COPILOT_ALLOW_GEMINI_DEMO=true，已自动降级为本地确定性副驾引擎。';
+    fallbackReason = '未公开结构留在本地分析，没有送出内网。';
   } else if (!hasUsableApiKey) {
-    fallbackReason = '服务端未配置 GEMINI_API_KEY，已自动降级为本地确定性副驾引擎。';
+    fallbackReason = '当前使用本地分析，没有调用外部模型。';
   } else {
     const systemInstruction = [
       '你是灵犀药枢-NexPharma 的双脑科研副驾，服务于创新药发现团队。',
@@ -851,7 +850,7 @@ export async function runCopilotChat(params: {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '未知上游错误';
-      fallbackReason = `Gemini (${targetModel}) 调用异常，已自动降级为确定性副驾引擎：${msg.slice(0, 120)}`;
+      fallbackReason = '外部模型暂时不可用，已改用本地分析。';
     }
   }
 

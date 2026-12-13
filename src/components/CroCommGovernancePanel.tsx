@@ -194,7 +194,15 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
           mailStats?: CroMailStats;
         };
         if (Array.isArray(msgData.messages)) setMessages(msgData.messages);
-        if (Array.isArray(msgData.handoffs)) setHandoffs(msgData.handoffs);
+        if (Array.isArray(msgData.handoffs)) {
+          setHandoffs(
+            msgData.handoffs.map((handoff) => ({
+              ...handoff,
+              moleculeIds: Array.isArray(handoff.moleculeIds) ? handoff.moleculeIds : [],
+              dueDate: handoff.dueDate || '未定',
+            })),
+          );
+        }
         if (msgData.mailStats) setMailStats(msgData.mailStats);
       }
     } catch {
@@ -764,7 +772,7 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
                         </span>
                       </div>
                       <div className={`font-mono text-[11px] ${subClass}`}>
-                        盲样 {h.moleculeIds.map((id) => `LOT-MASKED-${id}`).join(', ')} · 截止 {h.dueDate}
+                        盲样 {(h.moleculeIds ?? []).map((id) => `LOT-MASKED-${id}`).join('、') || '未标注'} · 截止 {h.dueDate || '未定'}
                       </div>
                     </div>
                     {canAdvance && (
@@ -817,8 +825,8 @@ export const CroCommGovernancePanel: React.FC<CroCommGovernancePanelProps> = ({
                   </div>
                   <div className={`font-mono text-[11px] ${subClass}`}>
                     {m.direction === 'outbound'
-                      ? `发件 ${m.from} → ${m.to.join(', ')}`
-                      : `回信 ${m.from} → ${m.to.join(', ')}`}
+                      ? `发件 ${m.from} → ${(m.to ?? []).join('、')}`
+                      : `回信 ${m.from} → ${(m.to ?? []).join('、')}`}
                     {' · '}
                     {m.taskId}
                     {m.linkedProposalId ? ` · 关联提案 ${m.linkedProposalId}` : ''}

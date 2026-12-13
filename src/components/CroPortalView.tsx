@@ -483,7 +483,7 @@ export const CroPortalView: React.FC<CroPortalViewProps> = ({
                       <td className="py-3 px-4 font-mono font-medium text-slate-900">{task.id}</td>
                       <td className="py-3 px-4 text-slate-800">{task.taskType}</td>
                       <td className="py-3 px-4 font-mono text-sky-800">
-                        {task.moleculeIds.map((id) => `LOT-MASKED-${id}`).join(', ')}
+                        {(task.moleculeIds ?? []).map((id) => `LOT-MASKED-${id}`).join('、') || '未标注'}
                       </td>
                       <td className="py-3 px-4 text-slate-700">
                         {handoff ? (

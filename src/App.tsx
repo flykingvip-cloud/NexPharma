@@ -60,6 +60,7 @@ import {
   clearInMemorySessionTokens,
   clearStoredLogin,
   knowledgeClient,
+  loginWithOpenBotBridge,
   readStoredLogin,
   rememberSessionToken,
   type AgentProposalRecord,
@@ -247,6 +248,10 @@ export default function App() {
     return saved;
   });
   const [signedIn, setSignedIn] = useState(Boolean(restoredLogin));
+  const [bridgePending, setBridgePending] = useState(
+    () => Boolean(!restoredLogin && initNav.embedded && initNav.ssoIdentity?.actor.includes('@')),
+  );
+  const bridgeStarted = useRef(false);
   const [croAdminOpen, setCroAdminOpen] = useState(false);
   const [loginPrefill, setLoginPrefill] = useState<{
     audience: 'internal' | 'cro';
@@ -262,6 +267,12 @@ export default function App() {
     const startProfile = initNav.ssoIdentity ?? OPENBOT_PROFILES[0];
     return Boolean(startProfile.readOnlyQa || startProfile.role === 'QA 合规官');
   });
+  const applyBridgeSession = useCallback(async (email: string) => {
+    const session = await loginWithOpenBotBridge(email);
+    setIdentity(session.identity);
+    setQaDeskMode(Boolean(session.identity.readOnlyQa || session.identity.role === 'QA 合规官'));
+    setSignedIn(true);
+  }, []);
   const [isEmbeddedMode] = useState<boolean>(initNav.embedded);
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('simulation');
   const [liveConfigured, setLiveConfigured] = useState<boolean>(false);
@@ -435,9 +446,11 @@ export default function App() {
           username: synced.actor,
         });
         if (!signedIn) {
-          showNotice(
-            `已带入 OpenBot 用户名「${synced.actor}」。请使用同一用户名登录，无需另行注册。`,
-          );
+          if (synced.actor.includes('@') && !bridgeStarted.current) {
+            bridgeStarted.current = true;
+            setBridgePending(true);
+            void applyBridgeSession(synced.actor).catch(() => setBridgePending(false));
+          }
           return;
         }
         if (synced.actor !== identity.actor) {
@@ -611,7 +624,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [allowedPostMessageOrigins, emitContextChangedToOpenBot, identity, openBotOriginsEnv, showNotice, signedIn]);
+  }, [allowedPostMessageOrigins, applyBridgeSession, emitContextChangedToOpenBot, identity, openBotOriginsEnv, showNotice, signedIn]);
 
   const refreshKnowledgeState = useCallback(
     async (targetSpaceId?: string) => {
@@ -2031,6 +2044,23 @@ export default function App() {
     clearInMemorySessionTokens();
     setSignedIn(false);
   };
+
+  useEffect(() => {
+    if (signedIn || bridgeStarted.current || !initNav.embedded) return;
+    const actor = initNav.ssoIdentity?.actor ?? '';
+    if (!actor.includes('@')) return;
+    bridgeStarted.current = true;
+    setBridgePending(true);
+    void applyBridgeSession(actor).catch(() => setBridgePending(false));
+  }, [applyBridgeSession, initNav.embedded, initNav.ssoIdentity, signedIn]);
+
+  if (!signedIn && bridgePending) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-600">
+        正在使用已登录的 OpenBot 账号进入灵犀药枢
+      </div>
+    );
+  }
 
   if (!signedIn) {
     return (

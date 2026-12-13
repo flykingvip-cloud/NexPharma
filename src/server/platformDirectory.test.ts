@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   assignPersonnelRole,
+  findActiveOpenBotEmployee,
   isOpenBotPlatformAdmin,
   listOpenBotPersonnel,
   saveDigitalWorkerPrompt,
@@ -27,6 +28,8 @@ test('personnel roles are assigned onto OpenBot emails without copying passwords
   assert.equal(listed.length, 1);
   assert.equal(listed[0]?.email, 'scientist@example.com');
   assert.equal(listed[0]?.role, '药物化学');
+  assert.equal(findActiveOpenBotEmployee('Scientist@Example.com', store)?.email, 'scientist@example.com');
+  assert.equal(findActiveOpenBotEmployee('enterprise-admin', store), null);
   assert.equal(JSON.stringify(listed).includes('secret'), false);
   assert.equal(isOpenBotPlatformAdmin('scientist@example.com', store), false);
   fs.writeFileSync(
