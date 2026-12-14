@@ -1,0 +1,71 @@
+# Isolated deployment overlay for NexPharma on 1+3 Node B (botser3).
+#
+# Isolation invariants:
+#   - Standalone product (NOT an OpenBot sidecar).
+#   - Uses dedicated host directories under /var/lib/nexpharma/* on Node B;
+#     MUST NOT mount /var/lib/openbot/t247-a-gateway or any NFS export from Node A.
+#   - Binds loopback (127.0.0.1) or Node B private LAN (10.21.88.6) only via NEXPHARMA_BIND_IP;
+#     MUST NOT bind 0.0.0.0 or expose public NAT 103.155.77.194.
+#   - Production refuses unpinned tags; NEXPHARMA_IMAGE must be digest-pinned (@sha256:<64-hex>).
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.b-isolated.yml --env-file /etc/nexpharma/b-isolated.env up -d
+
+services:
+  nexpharma:
+    container_name: ${NEXPHARMA_CONTAINER_NAME:-nexpharma-b-isolated}
+    image: ${NEXPHARMA_IMAGE:?set NEXPHARMA_IMAGE to a digest-pinned reference (repository@sha256:<64-hex>)}
+    ports:
+      - "${NEXPHARMA_BIND_IP:-127.0.0.1}:${NEXPHARMA_HOST_PORT:-3000}:${PORT:-3000}"
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "${PORT:-3000}"
+      APP_URL: "${APP_URL:-http://127.0.0.1:3000}"
+      COPILOT_ALLOW_GEMINI_DEMO: "${COPILOT_ALLOW_GEMINI_DEMO:-false}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_COPILOT_MODEL: "${GEMINI_COPILOT_MODEL:-gemini-flash-latest}"
+      GEMINI_COPILOT_FALLBACK_MODEL: "${GEMINI_COPILOT_FALLBACK_MODEL:-gemini-4-hydrogen}"
+      KNOWLEDGE_SDK_BASE_URL: "${KNOWLEDGE_SDK_BASE_URL:-}"
+      KNOWLEDGE_SDK_HMAC_SECRET: "${KNOWLEDGE_SDK_HMAC_SECRET:-}"
+      KNOWLEDGE_SDK_TENANT_ID: "${KNOWLEDGE_SDK_TENANT_ID:-}"
+      KNOWLEDGE_SDK_DEFAULT_ACTOR: "${KNOWLEDGE_SDK_DEFAULT_ACTOR:-}"
+      OPENBOT_ALLOWED_ORIGINS: "${OPENBOT_ALLOWED_ORIGINS:-}"
+      OPENBOT_MCP_TOKEN: "${OPENBOT_MCP_TOKEN:-}"
+      OPENBOT_CRO_BOT_WEBHOOK_URL: "${OPENBOT_CRO_BOT_WEBHOOK_URL:-}"
+      OPENBOT_CRO_BOT_ID: "${OPENBOT_CRO_BOT_ID:-openbot-cro-coordinator}"
+      OPENBOT_EVENT_WEBHOOK_URL: "${OPENBOT_EVENT_WEBHOOK_URL:-}"
+      AI4S_MODEL_GATEWAY_URL: "${AI4S_MODEL_GATEWAY_URL:-}"
+      EXTERNAL_DATA_GATEWAY_URL: "${EXTERNAL_DATA_GATEWAY_URL:-}"
+      NEXPHARMA_ADMIN_PASSCODE: "${NEXPHARMA_ADMIN_PASSCODE:?set NEXPHARMA_ADMIN_PASSCODE}"
+      NEXPHARMA_SIGNATURE_PASSCODE: "${NEXPHARMA_SIGNATURE_PASSCODE:?set NEXPHARMA_SIGNATURE_PASSCODE}"
+      NEXPHARMA_ACTOR_DIRECTORY: "${NEXPHARMA_ACTOR_DIRECTORY:-}"
+      KNOWLEDGE_AUDIT_HMAC_SECRET: "${KNOWLEDGE_AUDIT_HMAC_SECRET:?set KNOWLEDGE_AUDIT_HMAC_SECRET}"
+      NEXPHARMA_ALLOW_LOCAL_BYOM: "${NEXPHARMA_ALLOW_LOCAL_BYOM:-false}"
+    volumes:
+      - "${NEXPHARMA_STATE_DIR:-/var/lib/nexpharma/state}:/app/.nexpharma-state"
+      - "${NEXPHARMA_DATA_DIR:-/var/lib/nexpharma/data}:/app/.bionexus-data"
+    init: true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "${NEXPHARMA_CPU_LIMIT:-2.0}"
+          memory: "${NEXPHARMA_MEM_LIMIT:-1536M}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || '3000') + '/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+      - NET_ADMIN
