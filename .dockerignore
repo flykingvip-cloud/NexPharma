@@ -1,0 +1,13 @@
+.git
+.gitignore
+node_modules
+dist
+build
+coverage
+.nexpharma-state
+.bionexus-data
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
