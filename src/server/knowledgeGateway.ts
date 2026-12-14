@@ -1907,7 +1907,6 @@ export class KnowledgeGateway {
     const maskedSampleCodes = params.moleculeIds.map((id) => `LOT-MASKED-${id}`);
     const safeGradient = redactSensitiveSmiles(params.concentrationGradient, params.moleculeIds).redactedText;
     const safeControl = redactSensitiveSmiles(params.controlGroup, params.moleculeIds).redactedText;
-    const safeNotes = redactSensitiveSmiles(params.notes || '', params.moleculeIds).redactedText;
     const handoffId = `OB-CRO-${params.taskId.replace(/^EXP-\d+-/, '') || crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     const senderIdentity = croCommGovernanceStore.getSenderIdentity();
@@ -1918,14 +1917,22 @@ export class KnowledgeGateway {
         : this.resolveCroRecipientHint(params.croPartner);
     const subject = `[灵犀药枢-NexPharma 盲样派单] ${params.taskId} · ${params.taskType} (${maskedSampleCodes.join(', ')})`;
     const bodyPreview = [
-      `您好，OpenBot CRO 外协跟进机器人 (${this.croBotId}) 已受托移交实验工单 ${params.taskId}。`,
-      `盲样样品编码：${maskedSampleCodes.join(', ')}${params.lotId ? `（实体出库批号 ${params.lotId}）` : ''}，单分子样本量 ${params.sampleAmountMg} mg（未公开 SMILES 结构已按 CONFIDENTIAL_IP 脱敏）。`,
-      `方案要求：${safeGradient}；对照组：${safeControl}；交付截止：${params.dueDate}（优先级：${params.priority}）。`,
-      safeNotes ? `补充说明：${safeNotes}` : '',
-      `请通过「外部 CRO 合作方受限工作台」确认接单回执并在完成后回传测定表。`,
-    ]
-      .filter(Boolean)
-      .join(' ');
+      `${params.croPartner}，您好：`,
+      '',
+      `灵犀药枢向贵方派发盲样实验工单 ${params.taskId}。`,
+      `盲样编号：${maskedSampleCodes.join('、')}`,
+      `测定类型：${params.taskType}`,
+      `测定要求：${safeGradient || '按双方约定的方案执行'}`,
+      `对照：${safeControl || '按约定对照执行'}`,
+      `样本量：每分子 ${params.sampleAmountMg} mg`,
+      `期望完成日期：${params.dueDate}`,
+      '',
+      `请直接回复本邮件，并保留工单号 ${params.taskId}。`,
+      '确认收样时，请写明预计完成日期。',
+      "测定完成后，请写明 IC50、Z' 和质控是否通过。",
+      '',
+      `授权人：${params.actor}`,
+    ].join('\n');
 
     const nextFollowUpDate = new Date(Date.now() + 48 * 3600 * 1000);
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -4982,17 +4989,28 @@ export class KnowledgeGateway {
       }
       case 'report_cro_bot_followup': {
         const handoffId = typeof args.handoffId === 'string' ? args.handoffId.trim() : '';
-        const actionRaw = typeof args.action === 'string' ? args.action.trim() : 'send_reminder';
+        const taskIdArg = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+        const actionRaw = (typeof args.action === 'string' ? args.action : typeof args.actionType === 'string' ? args.actionType : 'send_reminder').trim();
+        const replyNote = typeof args.note === 'string' ? args.note : '';
+        const replyLooksLikeResults = /ic50|z['’′]|测定结果|质控|plate qc/i.test(replyNote);
+        const normalizedAction =
+          actionRaw === 'cro_replied'
+            ? replyLooksLikeResults
+              ? 'results_received'
+              : 'cro_ack'
+            : actionRaw;
         const allowedAction: 'send_email' | 'send_reminder' | 'cro_ack' | 'results_received' | 'close' =
-          actionRaw === 'send_email' ||
-          actionRaw === 'cro_ack' ||
-          actionRaw === 'results_received' ||
-          actionRaw === 'close'
-            ? actionRaw
+          normalizedAction === 'send_email' ||
+          normalizedAction === 'cro_ack' ||
+          normalizedAction === 'results_received' ||
+          normalizedAction === 'close'
+            ? normalizedAction
             : 'send_reminder';
         const note = typeof args.note === 'string' ? args.note : undefined;
         const found = this.croHandoffs.find(
-          (h) => h.handoffId === handoffId || h.taskId === handoffId,
+          (h) =>
+            (handoffId && (h.handoffId === handoffId || h.taskId === handoffId)) ||
+            (taskIdArg && h.taskId.toUpperCase() === taskIdArg.toUpperCase()),
         );
         if (!found) {
           return {
@@ -5001,7 +5019,7 @@ export class KnowledgeGateway {
           };
         }
         const now = formatNow();
-        found.status =
+        const nextStatus: CroHandoffStatus =
           allowedAction === 'close'
             ? 'closed'
             : allowedAction === 'results_received'
@@ -5011,6 +5029,19 @@ export class KnowledgeGateway {
                 : allowedAction === 'send_email'
                   ? 'email_sent'
                   : 'followup_sent';
+        const rank: Record<string, number> = {
+          queued_for_bot: 0,
+          delivery_failed: 0,
+          bot_accepted: 1,
+          email_sent: 2,
+          followup_sent: 2,
+          cro_acked: 3,
+          results_received: 4,
+          closed: 5,
+        };
+        if ((rank[nextStatus] ?? 0) >= (rank[found.status] ?? 0)) {
+          found.status = nextStatus;
+        }
         if (allowedAction === 'send_email' || allowedAction === 'send_reminder') {
           found.followUpCount += 1;
         }

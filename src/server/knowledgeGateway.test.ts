@@ -654,6 +654,10 @@ test('OpenBot CRO Coordinator Bot takes over WuXi dispatch with SMILES redaction
   assert.deepEqual(handoff.maskedSampleCodes, ['LOT-MASKED-MF-108']);
   assert.equal(handoff.emailDraft.smilesRedacted, true);
   assert.ok(!handoff.emailDraft.bodyPreview.includes(rawSmiles));
+  assert.ok(handoff.emailDraft.bodyPreview.includes('LOT-MASKED-MF-108'));
+  assert.ok(handoff.emailDraft.bodyPreview.includes('请直接回复本邮件'));
+  assert.equal(handoff.emailDraft.bodyPreview.includes('CONFIDENTIAL_IP'), false);
+  assert.equal(handoff.emailDraft.bodyPreview.includes('openbot-cro-coordinator'), false);
   assert.equal(audit.eventType, 'CRO_BOT_HANDOFF');
   assert.equal(audit.v21Trace.actor_type, 'HUMAN_CONFIRMED_AGENT');
   assert.equal(audit.v21Trace.agent_id, 'openbot-cro-coordinator');
@@ -692,6 +696,22 @@ test('OpenBot CRO Coordinator Bot takes over WuXi dispatch with SMILES redaction
   });
   assert.equal(ackRes.status, 200);
   assert.equal((ackRes.body as { handoff: { status: string } }).handoff.status, 'cro_acked');
+
+  const resultsViaReply = gw.invokeMcpTool({
+    toolName: 'report_cro_bot_followup',
+    args: {
+      taskId: 'EXP-2026-099',
+      actionType: 'cro_replied',
+      note: "IC50 = 18.4 nM，Z'=0.82，Plate QC PASS",
+    },
+    actor: 'openbot-cro-coordinator',
+    role: 'OpenBot Bot',
+  });
+  assert.equal(resultsViaReply.status, 200);
+  assert.equal(
+    (resultsViaReply.body as unknown as { result: { status: string } }).result.status,
+    'results_received',
+  );
 
   // Frozen space blocks new CRO bot handoff with 409
   gw.freezeSpace('SPC-KRAS-G12D', 'IND legal hold', '赵谨言 (QA)', 'QA 合规官');
