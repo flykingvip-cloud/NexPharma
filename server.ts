@@ -38,7 +38,7 @@ import {
   type WorkerTelemetryReportInput,
 } from './src/server/workerTelemetry.ts';
 import { delegationPolicyStore } from './src/server/delegationPolicyStore.ts';
-import { croCommGovernanceStore } from './src/server/croCommGovernanceStore.ts';
+import { buildBlindSampleLetter, croCommGovernanceStore } from './src/server/croCommGovernanceStore.ts';
 import { datasetRegistryStore } from './src/server/datasetRegistryStore.ts';
 import {
   EXTERNAL_SOURCE_META,
@@ -1813,63 +1813,80 @@ export function createNexPharmaApp(): express.Express {
 
     const existingHandoffs = knowledgeGateway.listCroHandoffs({ projectId });
     const explicitTaskId = typeof req.body?.taskId === 'string' && req.body.taskId.trim() ? req.body.taskId.trim() : '';
+    const matchedByTask = explicitTaskId
+      ? existingHandoffs.find((h) => h.taskId === explicitTaskId)
+      : existingHandoffs.find((h) => h.status === 'email_sent' || h.status === 'followup_sent' || h.status === 'cro_acked');
     const taskId =
       explicitTaskId ||
-      existingHandoffs.find((h) => h.status === 'email_sent' || h.status === 'followup_sent')?.taskId ||
+      matchedByTask?.taskId ||
       `EXP-2026-${projectId.replace(/^PRJ-/, '').slice(0, 6)}-${String(existingHandoffs.length + 1).padStart(2, '0')}`;
-    const maskedSampleCode = `LOT-MASKED-${projectId.replace(/^PRJ-/, '')}-001`;
+    const requestedMoleculeIds = Array.isArray(req.body?.moleculeIds)
+      ? req.body.moleculeIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    const maskedSampleCodes = requestedMoleculeIds.length
+      ? requestedMoleculeIds.map((id: string) => (id.startsWith('LOT-') ? id : `LOT-MASKED-${id}`))
+      : matchedByTask?.maskedSampleCodes?.length
+        ? matchedByTask.maskedSampleCodes
+        : [`LOT-MASKED-${projectId.replace(/^PRJ-/, '')}-001`];
     const subject =
       typeof req.body?.subject === 'string' && req.body.subject.trim()
         ? req.body.subject.trim()
-        : `[灵犀药枢-NexPharma 盲样派单] ${taskId} · ${projectId} 湿实验外协协同`;
-    const bodyText =
-      typeof req.body?.bodyText === 'string' && req.body.bodyText.trim()
-        ? req.body.bodyText.trim()
-        : [
-            `您好（${validation.allowed.map((e) => `${e.contactName}/${e.croPartner}`).join('、')}）：`,
-            ``,
-            `灵犀药枢项目 ${projectId} 已通过内部审批并由 CRO 外协协调数字人（openbot-cro-coordinator）向您派发盲样实验工单 ${taskId}。`,
-            `- 盲样编码：${maskedSampleCode}（未公开 SMILES 已按 CONFIDENTIAL_IP 强制脱敏）`,
-            `- 发件授权邮箱：${senderIdentity.authorizedSenderEmail}（授权人：${senderIdentity.grantorActor || '项目负责人'}）`,
-            `- 请直接回复本邮件确认收样、告知预计交付日期，或在实验完成后直接回复测定结果（请保留主题中的工单号 ${taskId}），我们的数字人将自动收信审查并推送给项目负责人复核。`,
-          ].join('\n');
+        : `[灵犀药枢盲样派单] ${taskId}`;
+    const customBody = typeof req.body?.bodyText === 'string' && req.body.bodyText.trim() ? req.body.bodyText.trim() : '';
+    const authorizer = actor || senderIdentity.grantorActor || '项目负责人';
+    const taskType = matchedByTask?.taskType || (typeof req.body?.taskType === 'string' ? req.body.taskType : '按约定测定');
+    const dueDate = matchedByTask?.dueDate || '';
 
-    const payload = {
-      senderIdentity,
-      recipients: validation.allowed.map((e) => e.email),
-      projectId,
-      taskId,
-      subject,
-      bodyText,
-      traceId,
-    };
-    const bodyStr = JSON.stringify(payload);
     const hmacSecret = process.env.KNOWLEDGE_SDK_HMAC_SECRET?.trim() || '';
-    const fwdHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (hmacSecret) {
-      fwdHeaders['X-NexPharma-Signature'] = crypto
-        .createHmac('sha256', hmacSecret)
-        .update(bodyStr)
-        .digest('hex');
-    }
-
+    const gwBase = resolveOpenBotGatewayBaseUrl();
     let liveGatewayReachable = false;
     let gatewayResponse: Record<string, unknown> | null = null;
-    try {
-      const gwBase = resolveOpenBotGatewayBaseUrl();
-      const gwRes = await fetch(`${gwBase}/webhooks/cro-mail/send`, {
-        method: 'POST',
-        headers: fwdHeaders,
-        body: bodyStr,
-        signal: AbortSignal.timeout(4000),
-      });
-      if (gwRes.ok) {
-        liveGatewayReachable = true;
-        gatewayResponse = (await gwRes.json().catch(() => ({}))) as Record<string, unknown>;
+    const sentBodies: string[] = [];
+    for (const recipient of validation.allowed) {
+      const letter =
+        customBody ||
+        buildBlindSampleLetter({
+          contactName: recipient.contactName,
+          croPartner: recipient.croPartner,
+          projectId,
+          taskId,
+          maskedSampleCodes,
+          taskType,
+          dueDate,
+          senderEmail: senderIdentity.authorizedSenderEmail,
+          authorizer,
+        });
+      sentBodies.push(letter);
+      const payload = {
+        senderIdentity,
+        recipients: [recipient.email],
+        projectId,
+        taskId,
+        subject,
+        bodyText: letter,
+        traceId,
+      };
+      const bodyStr = JSON.stringify(payload);
+      const fwdHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (hmacSecret) {
+        fwdHeaders['X-NexPharma-Signature'] = crypto.createHmac('sha256', hmacSecret).update(bodyStr).digest('hex');
       }
-    } catch {
-      liveGatewayReachable = false;
+      try {
+        const gwRes = await fetch(`${gwBase}/webhooks/cro-mail/send`, {
+          method: 'POST',
+          headers: fwdHeaders,
+          body: bodyStr,
+          signal: AbortSignal.timeout(20000),
+        });
+        if (gwRes.ok) {
+          liveGatewayReachable = true;
+          gatewayResponse = (await gwRes.json().catch(() => ({}))) as Record<string, unknown>;
+        }
+      } catch {
+        // Keep going so one slow mailbox does not drop the others.
+      }
     }
+    const bodyText = sentBodies[0] || subject;
 
     // Ensure a matching CRO handoff exists or is updated in KnowledgeGateway
     let matchedHandoff = knowledgeGateway

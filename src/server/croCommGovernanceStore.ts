@@ -177,6 +177,43 @@ export function parseCroInboundReplyContent(input: {
   };
 }
 
+/** Customer-facing blind-sample letter. One recipient, no internal ids, no structure. */
+export function buildBlindSampleLetter(input: {
+  contactName?: string;
+  croPartner?: string;
+  projectId: string;
+  taskId: string;
+  maskedSampleCodes: string[];
+  taskType?: string;
+  requirements?: string;
+  dueDate?: string;
+  senderEmail: string;
+  authorizer: string;
+}): string {
+  const greeting = input.contactName?.trim()
+    ? `${input.contactName.trim()}，您好：`
+    : '您好：';
+  const partner = input.croPartner?.trim() ? `向${input.croPartner.trim()}` : '';
+  const codes = input.maskedSampleCodes.filter(Boolean).join('、') || '见工单';
+  return [
+    greeting,
+    '',
+    `灵犀药枢${partner}派发盲样实验工单 ${input.taskId}。`,
+    `项目：${input.projectId}`,
+    `盲样编号：${codes}`,
+    `测定类型：${input.taskType?.trim() || '按约定测定'}`,
+    `测定要求：${input.requirements?.trim() || '按双方约定的方案执行'}`,
+    `期望完成日期：${input.dueDate?.trim() || '按约定周期'}`,
+    '',
+    `请直接回复本邮件，并保留工单号 ${input.taskId}。`,
+    '确认收样时，请写明预计完成日期。',
+    "测定完成后，请写明 IC50、Z' 和质控是否通过。",
+    '',
+    `发件邮箱：${input.senderEmail}`,
+    `授权人：${input.authorizer}`,
+  ].join('\n');
+}
+
 function buildDefaultState(): PersistedCroCommState {
   const now = new Date().toISOString();
   return {

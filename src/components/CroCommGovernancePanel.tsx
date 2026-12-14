@@ -114,8 +114,8 @@ const HANDOFF_STATUS_META: Record<
   queued_for_bot: { label: '待外发', glyph: '○', tone: 'text-slate-500' },
   email_sent: { label: '已发盲样待回执', glyph: '△', tone: 'text-amber-600' },
   followup_sent: { label: '已催办跟进中', glyph: '△', tone: 'text-amber-600' },
-  cro_acked: { label: 'CRO 已接单测定', glyph: '●', tone: 'text-sky-600' },
-  results_received: { label: '结果已回传待核准', glyph: '●', tone: 'text-emerald-600' },
+  cro_acked: { label: '已接单', glyph: '●', tone: 'text-sky-600' },
+  results_received: { label: '结果已回传', glyph: '●', tone: 'text-emerald-600' },
   closed: { label: '已闭环入库', glyph: '●', tone: 'text-emerald-700' },
 };
 
